@@ -69,7 +69,7 @@ vi.mock('../../lib/update-service', () => ({
     }),
     compareVersions: vi.fn(() => 0),
     normalizeInstallSource: vi.fn((value: string) => value),
-    verifyDownloadChecksum: vi.fn().mockResolvedValue(true),
+    downloadCheckedUpdate: vi.fn().mockResolvedValue({ outcome: 'unavailable' }),
 }));
 
 vi.mock('./settings/SettingsUpdateModal', () => ({
@@ -375,7 +375,7 @@ describe('SettingsView', () => {
         fireEvent.click(getByText('Continue setup'));
         expect(onResumeOnboarding).toHaveBeenCalledTimes(1);
 
-        fireEvent.click(getByLabelText('Dismiss onboarding hint'));
+        fireEvent.click(getByLabelText('Dismiss'));
 
         expect(queryByText('Recommended sync path')).not.toBeInTheDocument();
         expect(isDesktopOnboardingHintDismissed('sync')).toBe(true);

@@ -1,7 +1,7 @@
 {
   "name": "@mindwtr/core",
   "license": "AGPL-3.0-only",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "main": "src/index.ts",
   "types": "src/index.ts",
   "exports": {
@@ -100,7 +100,7 @@
     "picomatch": "4.0.4",
     "postcss": "8.5.25",
     "rollup": "4.59.0",
-    "vite": "7.3.7",
+    "vite": "7.3.8",
     "source-map-js": "1.2.2"
   }
 }

@@ -18,7 +18,7 @@ import { SyncRemoteWriteConflict, type SyncEncryptionPosture, type SyncFollowUpR
 import { createSyncBackendIO, type FileSyncReadResult, type SyncBackendContext, type SyncTransport } from './sync-backend-io';
 import type { SyncBackendIO } from './sync-run-ports';
 import { createSyncOrchestrator } from './sync-orchestrator';
-import { syncResultCycleStartChangeAt, syncResultUploadedChangeAt } from './mobile-sync-triggers';
+import { syncResultCycleStartChangeAt, syncResultsStoppedByDatabaseChange, syncResultUploadedChangeAt } from './mobile-sync-triggers';
 import { NativeAttachmentCleanupUnconfirmedError } from './native-attachment-cleanup';
 import { runSerializedSyncDocumentOperation } from './data-transfer-transaction';
 import { isRetryableError, isRetryableWebdavReadError, isWebdavInvalidJsonError, withRetry } from './retry-utils';
@@ -26,6 +26,9 @@ import { cloudGetJson, cloudHeadJson, cloudPutJson } from './cloud';
 import { probeWebdavSyncCompatibility, webdavGetSyncDocument, webdavHeadFile, webdavPutSyncDocument } from './webdav';
 import { deleteDropboxFileVersioned, downloadDropboxAppData, DropboxFileNotFoundError, getDropboxAppDataMetadata, getDropboxFileMetadata, isDropboxUnauthorizedError, uploadDropboxAppData } from './dropbox';
 import { hasPendingSyncSideEffects, injectExternalCalendars as injectExternalCalendarsForSync, normalizeCloudUrl, normalizeWebdavUrl, persistExternalCalendars as persistExternalCalendarsForSync } from './sync-helpers';
+import { forgetCheckedSyncLibrary } from './sync-checked-library';
+import { CLOUDKIT_LIBRARY_SIZE_STORAGE_KEY } from './cloudkit-library-size';
+import { CLOUDKIT_READ_POSITION_STORAGE_KEY } from './cloudkit-write-baseline';
 import { buildFastSyncScope, parseFastSyncState, serializeFastSyncState, type FastSyncState } from './sync-fast-sync';
 import { CLOUD_PROVIDER_DROPBOX, CLOUD_PROVIDER_SELF_HOSTED, applySyncedDataToStore, captureInMemoryAppDataSnapshot, createAbortableFetch, getInMemoryAppDataSnapshot, loadLeavesStorePass, prepareSyncedDataPublishPass, normalizeCloudProvider as normalizeCoreCloudProvider, type CloudProvider } from './sync-client-helpers';
 import { buildSyncPayloadSurfaceTraceExtra, buildSyncPayloadTraceExtra, isSyncPayloadTraceEnabled, SYNC_TRACE_EVENT_MESSAGES } from './sync-payload-trace';
@@ -287,6 +290,7 @@ export type MobileSyncAttachmentCleanupOptions = {
   cloudConfig: MobileCloudSyncConfig | null;
   cloudProvider: CloudProvider;
   fetcher: typeof fetch;
+  signal?: AbortSignal;
   ensureLocalSnapshotFresh: () => void;
   assertRemoteMutationFenceHeld?: (minRemainingMs?: number) => Promise<void>;
   deleteDropboxAttachment: (cloudKey: string, ensureBeforeProviderDelete: () => void) => Promise<void>;
@@ -303,6 +307,7 @@ export type MobileSyncAttachmentsPort = {
     phase?: 'prepare' | 'post-merge';
     assertRemoteMutationFenceHeld?: (minRemainingMs?: number) => Promise<void>;
     onTransferBatchDeferred?: () => void;
+    onDownloadBlocked?: () => void;
     material?: SyncKeyMaterial;
     transferAdmission?: AttachmentTransferAdmission;
   }): AttachmentPassResult;
@@ -310,6 +315,7 @@ export type MobileSyncAttachmentsPort = {
     activationProbe: boolean;
     assertCurrent: () => void;
     assertRemoteMutationFenceHeld?: (minRemainingMs?: number) => Promise<void>;
+    onDownloadBlocked?: () => void;
     phase?: 'prepare' | 'post-merge';
     signal: AbortSignal;
     transferAdmission?: AttachmentTransferAdmission;
@@ -320,6 +326,7 @@ export type MobileSyncAttachmentsPort = {
     resolveAccessToken: (forceRefresh: boolean) => Promise<string>;
     signal: AbortSignal;
     assertRemoteMutationFenceHeld?: (minRemainingMs?: number) => Promise<void>;
+    onDownloadBlocked?: () => void;
     material?: SyncKeyMaterial;
     transferAdmission?: AttachmentTransferAdmission;
   }): AttachmentPassResult;
@@ -342,8 +349,8 @@ export type MobileSyncAttachmentsPort = {
 export type MobileSyncCloudKitPort = {
   isAvailable(): boolean;
   ensureReady(options: { signal: AbortSignal }): Promise<void>;
-  read(options: { signal: AbortSignal }): Promise<AppData | null>;
-  write(data: AppData, options: { signal: AbortSignal }): Promise<void>;
+  read(options: { signal: AbortSignal; activationProbe?: boolean }): Promise<AppData | null>;
+  write(data: AppData, options: { signal: AbortSignal; activationProbe?: boolean }): Promise<void>;
   commitReadPosition?(): Promise<void>;
   syncAttachments(data: AppData, signal: AbortSignal, options: {
     activationProbe: boolean;
@@ -532,12 +539,21 @@ export const createMobileSyncService = <Lease>(host: MobileSyncServiceHost<Lease
 
   const redactSyncStatus = <T extends Partial<Pick<AppData['settings'], 'lastSyncError' | 'lastSyncHistory'>>>(settings: T): T => {
     if (cycleSecrets.size === 0) return settings;
-    const next = { ...settings };
-    if (typeof next.lastSyncError === 'string') next.lastSyncError = redactFailure(next.lastSyncError);
-    if (Array.isArray(next.lastSyncHistory)) {
-      next.lastSyncHistory = next.lastSyncHistory.map((entry) => (typeof entry?.error === 'string' ? { ...entry, error: redactFailure(entry.error) } : entry));
-    }
-    return next;
+    const lastSyncError = typeof settings.lastSyncError === 'string'
+      ? redactFailure(settings.lastSyncError)
+      : settings.lastSyncError;
+    let historyChanged = false;
+    const lastSyncHistory = Array.isArray(settings.lastSyncHistory)
+      ? settings.lastSyncHistory.map((entry) => {
+        if (typeof entry?.error !== 'string') return entry;
+        const redactedError = redactFailure(entry.error);
+        if (redactedError === entry.error) return entry;
+        historyChanged = true;
+        return { ...entry, error: redactedError };
+      })
+      : settings.lastSyncHistory;
+    if (lastSyncError === settings.lastSyncError && !historyChanged) return settings;
+    return { ...settings, lastSyncError, lastSyncHistory };
   };
   const redactSyncData = (data: AppData): AppData => {
     const settings = data?.settings ? redactSyncStatus(data.settings) : data?.settings;
@@ -929,6 +945,7 @@ export const createMobileSyncService = <Lease>(host: MobileSyncServiceHost<Lease
 
     private lastPreparedPublish: { data: AppData; storeData: readonly unknown[] } | null = null;
     uploadedChangeAt: number | null = null;
+    stoppedByDatabaseChange = false;
     private cloudKitReadPositionPending = false;
     private readonly syncDiagnosticStartedAt = Date.now();
     private syncDiagnosticPhaseStartedAt = this.syncDiagnosticStartedAt;
@@ -1437,6 +1454,18 @@ export const createMobileSyncService = <Lease>(host: MobileSyncServiceHost<Lease
         writeFastSyncState: (state) => writeFastSyncState(state),
         readUnreachableAttachments: () => host.storage.getItem(UNREACHABLE_ATTACHMENTS_KEY),
         writeUnreachableAttachments: (raw) => host.storage.setItem(UNREACHABLE_ATTACHMENTS_KEY, raw),
+        cloudKitLibrarySize: {
+          load: () => host.storage.getItem(CLOUDKIT_LIBRARY_SIZE_STORAGE_KEY).catch(() => null),
+          save: async (size) => {
+            try {
+              await host.storage.setItem(CLOUDKIT_LIBRARY_SIZE_STORAGE_KEY, size);
+            } catch (error) {
+              this.cloudKitReadPositionPending = false;
+              logSyncWarning('Failed to save the iCloud library size', error);
+            }
+          },
+          forgetReadPosition: () => host.storage.removeItem(CLOUDKIT_READ_POSITION_STORAGE_KEY),
+        },
         injectExternalCalendars: (data) => injectExternalCalendars(data),
         persistExternalCalendars: (data) => persistExternalCalendars(data),
       };
@@ -1498,6 +1527,7 @@ export const createMobileSyncService = <Lease>(host: MobileSyncServiceHost<Lease
       const backend = this.backend;
       if (event.event === 'follow-up-requested' && event.followUpReason) {
         const extra: Record<string, string> = {};
+        if (event.followUpReason === 'stale-db') this.stoppedByDatabaseChange = true;
         if (event.followUpReason === 'server-contribution') {
           this.requestedServerContribution = true;
           if (allowQueuedFollowUp && previousCycleRequestedContribution && !contributionComparisonCaptured && event.data) {
@@ -1880,6 +1910,7 @@ export const createMobileSyncService = <Lease>(host: MobileSyncServiceHost<Lease
             cloudConfig: this.cloudConfig,
             cloudProvider: this.cloudProvider,
             fetcher: this.fetchWithAbort,
+            signal: this.requestAbortController.signal,
             ensureLocalSnapshotFresh: () => context.ensureLocalSnapshotFresh(),
             assertRemoteMutationFenceHeld: context.assertRemoteMutationFenceHeld,
             deleteDropboxAttachment: (cloudKey, ensureBeforeProviderDelete) =>
@@ -2123,7 +2154,7 @@ export const createMobileSyncService = <Lease>(host: MobileSyncServiceHost<Lease
           }),
           { ownerId: 'mindwtr-mobile', purpose: 'ordinary-sync' },
         ),
-        webdavGet: async () => {
+        webdavGet: async (options) => {
           const webdavConfig = this.webdavConfig!;
           const requestOptions = {
             ...getMobileWebDavRequestOptions(webdavConfig.allowInsecureHttp),
@@ -2143,6 +2174,7 @@ export const createMobileSyncService = <Lease>(host: MobileSyncServiceHost<Lease
                 ...requestOptions,
                 material: this.encryptionMaterial ?? undefined,
                 cryptoPrims: host.crypto,
+                ifNoneMatch: options?.ifNoneMatch,
               }),
               this.webdavRetryOptions(true)
             );
@@ -2316,11 +2348,11 @@ export const createMobileSyncService = <Lease>(host: MobileSyncServiceHost<Lease
         },
         cloudKitRead: async () => {
           this.cloudKitReadPositionPending = true;
-          return cloudKit.read({ signal: this.requestAbortController.signal });
+          return cloudKit.read({ signal: this.requestAbortController.signal, activationProbe: this.activationProbe });
         },
         cloudKitWrite: async (sanitized) => {
           this.cloudKitReadPositionPending = true;
-          await cloudKit.write(sanitized, { signal: this.requestAbortController.signal });
+          await cloudKit.write(sanitized, { signal: this.requestAbortController.signal, activationProbe: this.activationProbe });
         },
         resolveDropboxToken: (forceRefresh) => this.runDropboxTransientRetry(
           () => this.resolveDropboxAccessToken(forceRefresh),
@@ -2411,6 +2443,7 @@ export const createMobileSyncService = <Lease>(host: MobileSyncServiceHost<Lease
             phase: helpers.phase,
             assertRemoteMutationFenceHeld: helpers.assertRemoteMutationFenceHeld,
             onTransferBatchDeferred: helpers.onTransferBatchDeferred,
+            onDownloadBlocked: helpers.onDownloadBlocked,
             transferAdmission: helpers.transferAdmission,
             ...(this.encryptionMaterial ? { material: this.encryptionMaterial } : {}),
           });
@@ -2426,6 +2459,7 @@ export const createMobileSyncService = <Lease>(host: MobileSyncServiceHost<Lease
             activationProbe: helpers.activationProbe,
             assertCurrent: () => helpers.ensureLocalSnapshotFresh(),
             assertRemoteMutationFenceHeld: helpers.assertRemoteMutationFenceHeld,
+            onDownloadBlocked: helpers.onDownloadBlocked,
             phase: helpers.phase,
             signal: this.requestAbortController.signal,
             transferAdmission: helpers.transferAdmission,
@@ -2439,6 +2473,7 @@ export const createMobileSyncService = <Lease>(host: MobileSyncServiceHost<Lease
             resolveAccessToken: (forceRefresh) => this.resolveDropboxAccessToken(forceRefresh),
             signal: this.requestAbortController.signal,
             assertRemoteMutationFenceHeld: helpers.assertRemoteMutationFenceHeld,
+            onDownloadBlocked: helpers.onDownloadBlocked,
             transferAdmission: helpers.transferAdmission,
             ...(this.encryptionMaterial ? { material: this.encryptionMaterial } : {}),
           });
@@ -2586,7 +2621,7 @@ export const createMobileSyncService = <Lease>(host: MobileSyncServiceHost<Lease
         if (!result.skipped || result.skipped === 'unchanged') {
           syncResultCycleStartChangeAt.set(result, changeAtStart);
           if (syncRun.uploadedChangeAt !== null) syncResultUploadedChangeAt.set(result, syncRun.uploadedChangeAt);
-        }
+        } else if (result.skipped === 'requeued' && syncRun.stoppedByDatabaseChange) syncResultsStoppedByDatabaseChange.add(result);
         return result;
       } finally {
 
@@ -2687,6 +2722,7 @@ export const createMobileSyncService = <Lease>(host: MobileSyncServiceHost<Lease
 
 
       clearIdleSyncCycleSnapshot();
+      forgetCheckedSyncLibrary();
       clearMobileSyncConfigCache();
       mobileSyncActivityListeners.clear();
       mobileSyncDrainListeners.clear();

@@ -1,5 +1,9 @@
-import { MINDWTR_CSV_COLUMNS, MINDWTR_CSV_FLUID_RECURRENCE_TOKEN } from './mindwtr-csv-columns';
-import { buildRRuleString, normalizeRecurrenceForLoad, parseRRuleString } from './recurrence';
+import {
+    MINDWTR_CSV_COLUMNS,
+    MINDWTR_CSV_FLUID_RECURRENCE_TOKEN,
+    guardMindwtrCsvCell,
+} from './mindwtr-csv-columns';
+import { recurrenceToRRule } from './recurrence';
 import type { AppData, Task } from './types';
 
 
@@ -28,20 +32,9 @@ const formatChecklist = (task: Task): string => (task.checklist ?? [])
 
 
 const formatRecurrence = (task: Task): string => {
-    const recurrence = normalizeRecurrenceForLoad(task.recurrence);
-    if (!recurrence) return '';
-    const rrule = buildRRuleString(
-        recurrence.rule,
-        recurrence.byDay,
-        parseRRuleString(recurrence.rrule ?? '').interval,
-        {
-            byMonthDay: recurrence.byMonthDay,
-            weekStart: recurrence.weekStart,
-            count: recurrence.count,
-            until: recurrence.until,
-        },
-    );
-    return recurrence.strategy === 'fluid' ? `${rrule};${MINDWTR_CSV_FLUID_RECURRENCE_TOKEN}` : rrule;
+    const rrule = recurrenceToRRule(task.recurrence);
+    const isFluid = typeof task.recurrence === 'object' && task.recurrence?.strategy === 'fluid';
+    return rrule && isFluid ? `${rrule};${MINDWTR_CSV_FLUID_RECURRENCE_TOKEN}` : rrule;
 };
 
 export function serializeMindwtrCsv(data: AppData, options: MindwtrCsvExportOptions = {}): string {
@@ -75,6 +68,7 @@ export function serializeMindwtrCsv(data: AppData, options: MindwtrCsvExportOpti
             'Review Date': task.reviewAt ?? '',
             'Completed At': task.completedAt ?? '',
             'Cancelled At': task.cancelledAt ?? '',
+            'Waiting Since': task.waitingSince ?? '',
             'Checklist': formatChecklist(task),
             'Location': task.location ?? '',
             'Order': String(task.order ?? 0),
@@ -88,7 +82,9 @@ export function serializeMindwtrCsv(data: AppData, options: MindwtrCsvExportOpti
         .filter(isLive)
         .map((task) => {
             const cells = cellsFor(task);
-            return MINDWTR_CSV_COLUMNS.map((column) => escapeCell(cells[column] ?? '', delimiter)).join(delimiter);
+            return MINDWTR_CSV_COLUMNS
+                .map((column) => escapeCell(guardMindwtrCsvCell(column, cells[column] ?? ''), delimiter))
+                .join(delimiter);
         });
 
     return [MINDWTR_CSV_COLUMNS.join(delimiter), ...rows].join('\n');

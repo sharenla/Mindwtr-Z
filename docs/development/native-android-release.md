@@ -4,26 +4,28 @@ This page explains how the release workflows build Android while the native Kotl
 
 ## Which client each workflow builds
 
-- **RC tags (`release-rc.yml`) always build the native app.** The workflow passes `android_client: native` to `release-android.yml` and `release-android-foss.yml`.
-- **Stable tags (`release.yml`) build the native app from 1.4.0.** The `validate` job sets `mobile_client` from the tag version with `scripts/ci/rn-release-allowed.sh`: `native` for 1.4.0 and later, `rn` for 1.3.x. It passes that value as `android_client` to `release-android.yml` and `release-android-foss.yml`, and as `ios_client` to `release-ios-appstore.yml`. No input can override it. A native stable release goes to Play production, the GitHub release, the App Store review and the `external_testing` TestFlight group.
-- **A manual run of `release-android.yml` or `release-android-foss.yml` builds native by default.** The dispatch form has an `android_client` choice. Pick `rn` only for a 1.3.x build.
+- **Every release workflow builds only the native app.** `release-rc.yml`, `release.yml`, `release-android.yml`, `release-android-foss.yml` and `release-ios-appstore.yml` have no client choice. The React Native (RN) release jobs are gone.
+- **A tag below 1.4.0 stops in the `validate` job** of `release.yml` and `release-rc.yml`, before any build. So the workflows on `main` can no longer rebuild a 1.3.x tag.
+- **A native stable release goes to** Play production, the GitHub release, the App Store review and the `external_testing` TestFlight group. RC tags go to Play internal and beta, the GitHub prerelease and TestFlight.
 
 A native RC makes three files:
 
 | File | Gradle task | ABIs | Signing key | Where it goes |
 | --- | --- | --- | --- | --- |
-| `mindwtr-<version>.aab` | `:app:bundlePlayRelease` | arm64-v8a, armeabi-v7a | EAS upload key | Play internal and beta |
-| `mindwtr-<version>.apk` | `:app:assemblePlayRelease` | arm64-v8a, armeabi-v7a | EAS upload key | GitHub prerelease |
+| `mindwtr-<version>.aab` | `:app:bundlePlayRelease` | arm64-v8a, armeabi-v7a | Play upload key | Play internal and beta |
+| `mindwtr-<version>.apk` | `:app:assemblePlayRelease` | arm64-v8a, armeabi-v7a | Play upload key | GitHub prerelease |
 | `mindwtr-<version>-foss.apk` | `:app:assembleFossRelease`, through `apps/android-native/scripts/build-foss-apk.sh` | arm64-v8a | Maintainer release key, applied by `apksigner` after the unsigned build | GitHub prerelease |
 
 An ABI (application binary interface) is a processor type that a native library is built for. The sets match what RN ships today.
 
 `scripts/ci/build-android-native-release.sh <aab|apk|foss> <output-dir>` builds and checks each file. It first checks that `RELEASE_VERSION` (the tag without `v`) and `RELEASE_VERSION_CODE` equal the committed native version (see **Version source** below). For the AAB and the APK, it runs Gradle in `apps/android-native/android` with the signing key. For FOSS, it runs the FOSS entry point (see **FOSS build** below) and then signs the unsigned APK with `apksigner`. Then it checks:
 
-- the signer certificate SHA-256 equals `EXPECTED_SIGNER_SHA256` (the workflow sets the known EAS or maintainer certificate);
+- the signer certificate SHA-256 equals `EXPECTED_SIGNER_SHA256` (the workflow sets the known Play upload or maintainer certificate; in a fork, the FOSS workflow reads it from the repository variable `FOSS_EXPECTED_SIGNER_SHA256`, and the build stops if it is not set);
 - the APK package name, versionCode, and versionName (with `aapt2 dump badging`);
 - 16 KB alignment of the 64-bit native libraries;
 - for FOSS, that no Google Play library class is in the APK.
+
+The release build runs R8. R8 shrinks the code and removes unused resources. In the Play build (the AAB and the GitHub APK), R8 also renames classes and methods to short names (obfuscation). The FOSS build keeps the original names: only the FOSS flavor adds `apps/android-native/android/app/proguard-foss.pro`, which holds `-dontobfuscate`. We promised IzzyOnDroid this in #682. For each APK, the script also writes R8's mapping file next to it, compressed with gzip: `mindwtr-<version>-mapping.txt.gz` and `mindwtr-<version>-foss-mapping.txt.gz`. The mapping file lists the original name of each renamed class and method, and the original line numbers of code that R8 moved. These files are public release assets. The AAB carries its own mapping, and Play reads it from there.
 
 The Play AAB and the GitHub APK need different diagnostic heartbeat channels. So the workflow runs Gradle twice in one job. The second run reuses the first run's compiled outputs.
 
@@ -48,7 +50,7 @@ versionName=1.4.0-rc.1
 versionCode=177
 ```
 
-- **Gradle reads only this file** for the release versionCode and versionName. `apps/mobile/app.json` keeps the RN code.
+- **Gradle reads only this file** for the release versionCode and versionName.
 - **`scripts/bump-version.sh` writes it** for every version at 1.4.0 or later. It sets versionName to the tag without `v` (for example `1.4.0-rc.2`). It sets versionCode to the larger of (committed code + 1) and the policy minimum below. So two bumps in a row always go up, even without Play data.
 - **CI uses the committed value.** It never computes or overrides the code. A requested `version_code` must equal the committed code.
 - **F-Droid reads it** for automatic updates: `UpdateCheckData: apps/android-native/version.properties|versionCode=(\d+)|.|versionName=([\d.]+)`.
@@ -57,48 +59,41 @@ We chose a properties file because one line per key is easy to read for Gradle (
 
 ## Version codes
 
-`scripts/ci/android-version-code-policy.js` holds every Android versionCode rule. `ANDROID_CLIENT` selects the rule. `NATIVE_RC_LEAD` (15) is defined only in that file.
+`scripts/ci/android-version-code-policy.js` holds every Android versionCode rule.
 
-- **Native:** the committed code in `apps/android-native/version.properties`. The policy checks that it is at least the larger of (highest RN code + 15) and (highest code on any Play track + 1). The highest RN code also counts the tracked `app.json` code. When the committed code is lower, the workflow fails and names the lowest allowed code. With `WRITE_NATIVE_VERSION_NAME`, the policy writes the next native version instead; `scripts/bump-version.sh` uses this.
-- **RN stable:** the tracked `app.json` code. It must be above every RN code on Play and below the newest native RC code on Play. When it would reach the RC code, the workflow fails and asks for a new native RC first. Play gives a tester the highest code they are eligible for, so this keeps RC testers on native.
+- **The release code** is the committed code in `apps/android-native/version.properties`. The policy checks that it is at least one above the highest code on Google Play. That highest code is the largest of: every code in every release on every track (whatever the release name), the `maxVersionCode` that `google-play-edit.py max-version-code` reports, and `PLAY_MAX_VERSION_CODE`. When the committed code is lower, the workflow fails and names the lowest allowed code. With `WRITE_NATIVE_VERSION_NAME`, the policy writes the next native version instead; `scripts/bump-version.sh` uses this.
+- **The RN code in `apps/mobile/app.json` plays no part.** `bump-version.sh` no longer changes it.
 - **One code per release.** The Play AAB, the GitHub APK, and the FOSS APK of one release share the code.
 
-The policy reads the Play track releases from `google-play-edit.py max-version-code`. It sorts each release like this:
+Example: production holds 1.4.0 at 179 (also copied to beta and internal by `promote-play-testing.yml`), so the next native code is 180.
 
-1. A release on `production` named with a bare version of 1.4.0 or later (for example `1.4.0`) is native. Any other release on `production` is RN. So after 1.4.0, the next native code is one above production. Once a native release is on production, the policy refuses every RN build that would go to Play.
-2. A release named `<version> native testing` on a testing track is a native RC. Only native RC publication uses this name.
-3. A release with a name the RN workflows have used is RN: a bare `<version>`, `<version> testing` (any version, for example `1.3.9-beta.1 testing`), `<version> stable <track>`, `<version> release candidate`, `<version> internal diagnostic <n>`, and `<version> (internal)`.
-4. Any other release is ignored when all its codes are at or below the highest production code. A release with no name and no codes is ignored too.
-5. Any other release above production stops the workflow. The policy never guesses whether it is native. Rename or replace that release in Play Console.
+`max-version-code` reads only the track releases. A bundle uploaded to Play but never assigned to a track is not counted.
 
-An RC dispatch with `run_play_testing` off cannot read the codes from Play. It uses the committed code and checks only the RN lead. `android_version_code` is optional; when you give it, it must equal the committed code.
+An RC dispatch with `run_play_testing` off cannot read the codes from Play. It uses the committed code as is. `android_version_code` is optional; when you give it, it must equal the committed code.
 
-**After v1.3.9, RN stable releases publish to Play production only.** v1.3.9 is the final RN release shared with open and internal testing. Native testing begins at v1.4.0. Replacing those native RCs with a later RN stable release would remove the native RC from every track, and the policy could no longer see its code. The release planner rejects RN testing versions above 1.3.9 and native testing versions below 1.4.0.
+The release planner (`scripts/ci/android-play-release-plan.py`) refuses any version below 1.4.0, on every track. It names every testing-track release `<version> native testing`.
 
-`scripts/bump-version.sh` with `ANDROID_REMOTE_MAX_VERSION_CODE` uses that number in two ways. For a 1.3.x bump, it is an RN code: `app.json` goes above it. For a 1.4.0 or later bump, it is the highest code on any Play track (`PLAY_MAX_VERSION_CODE`), with no 15-code lead, and `app.json` only goes up by one. So for 1.4.0, passing the production code 161 or the rc.2 code 178 both give 179.
+`scripts/bump-version.sh` with `ANDROID_REMOTE_MAX_VERSION_CODE` passes that number as `PLAY_MAX_VERSION_CODE`. So for 1.4.1, passing the production code 179 gives 180.
 
 ## Secrets
 
 | Secret | Used for |
 | --- | --- |
-| `ANDROID_UPLOAD_KEYSTORE_BASE64` | EAS upload keystore, base64 |
+| `ANDROID_UPLOAD_KEYSTORE_BASE64` | Play upload keystore, base64 |
 | `ANDROID_UPLOAD_KEY_ALIAS` | its key alias |
 | `ANDROID_UPLOAD_STORE_PASSWORD` | its keystore password |
 | `ANDROID_UPLOAD_KEY_PASSWORD` | its key password |
-| `ANDROID_RELEASE_KEYSTORE_BASE64`, `ANDROID_RELEASE_KEY_ALIAS`, `ANDROID_RELEASE_STORE_PASSWORD`, `ANDROID_RELEASE_KEY_PASSWORD` | maintainer FOSS key, the same secrets the RN FOSS build uses |
+| `ANDROID_RELEASE_KEYSTORE_BASE64`, `ANDROID_RELEASE_KEY_ALIAS`, `ANDROID_RELEASE_STORE_PASSWORD`, `ANDROID_RELEASE_KEY_PASSWORD` | maintainer FOSS key, the same secrets the RN FOSS build used |
 
-The `validate` job of `release-rc.yml` checks all eight secrets. When one is missing, the RC stops before any platform builds or publishes.
+The `validate` jobs of `release-rc.yml` and `release.yml` check all eight secrets. When one is missing, the RC stops before any platform builds or publishes.
 
-`eas-cli` 21.5.0 cannot download the keystore without prompts. Export it once by hand:
+The upload keystore lives only in these secrets and in the maintainer's own backup. GitHub cannot read a secret back. To restore the secrets from the backup:
 
-1. Run `tools/eas-cli/node_modules/.bin/eas credentials -p android` in `apps/mobile`.
-2. Choose the `production` build profile.
-3. Choose **Keystore: Manage everything needed to build your project**, then **Download existing keystore**.
-4. Note the keystore password, key alias, and key password that it prints. It saves a `.jks` file in the current folder.
-5. Check the certificate: `keytool -list -v -keystore <file>.jks` must show SHA256 `09:90:2A:7F:33:AE:C0:74:A1:FA:56:42:EF:36:0F:34:9D:AE:6E:8B:67:38:7D:36:B5:23:F9:66:A3:22:0E:F8`.
-6. Run `base64 -w0 <file>.jks | gh secret set ANDROID_UPLOAD_KEYSTORE_BASE64`.
-7. Run `gh secret set` for `ANDROID_UPLOAD_KEY_ALIAS`, `ANDROID_UPLOAD_STORE_PASSWORD`, and `ANDROID_UPLOAD_KEY_PASSWORD`.
-8. Delete the `.jks` file.
+1. Check the certificate: `keytool -list -v -keystore <file>.jks` must show SHA256 `09:90:2A:7F:33:AE:C0:74:A1:FA:56:42:EF:36:0F:34:9D:AE:6E:8B:67:38:7D:36:B5:23:F9:66:A3:22:0E:F8`.
+2. Run `base64 -w0 <file>.jks | gh secret set ANDROID_UPLOAD_KEYSTORE_BASE64`.
+3. Run `gh secret set` for `ANDROID_UPLOAD_KEY_ALIAS`, `ANDROID_UPLOAD_STORE_PASSWORD`, and `ANDROID_UPLOAD_KEY_PASSWORD`.
+
+If the key is lost, request an upload key reset on the App integrity page in Play Console. Google re-signs every Play install with its own app signing key, so a new upload key keeps Play updates working. The GitHub `mindwtr-<version>.apk` is signed with the upload key itself, so a new key means users of that APK must uninstall it before they can update.
 
 ## FOSS build (F-Droid and IzzyOnDroid)
 
@@ -118,7 +113,7 @@ The core bundle and the generated widget and shortcut files are byte-identical b
 
 **CI signs with `apksigner sign --alignment-preserved`.** Without that flag, apksigner realigns the APK. Then IzzyOnDroid cannot copy our signature onto its unsigned rebuild with `apksigcopier`, and the reproducibility check fails.
 
-**The build-tools lock overrides two transitive packages.** `uuid` is 14.0.0, the same override as the root and mobile. `glob` is 13.0.6. `@expo/config-plugins` 54 needs `glob ^13`, and no 13.x release is free of the glob advisories. 13.0.6 is the version the mobile and EAS locks already use, so the `android-native` profile in `scripts/ci/validate-npm-audit.js` accepts the same reviewed glob and minimatch advisories. These tools run only at build time and do not ship in the APK.
+**The build-tools lock overrides three transitive packages.** `uuid` is 14.0.0, the same override as the root and mobile. `plist` is 5.0.1, the first release without GHSA-rwwr-mcmf-whxp; only `xcode` loads it, through `simple-plist`, and the Android build never does. `glob` is 13.0.6. `@expo/config-plugins` 54 needs `glob ^13`, and no 13.x release is free of the glob advisories. 13.0.6 is the version the mobile lock already uses, so the `android-native` profile in `scripts/ci/validate-npm-audit.js` accepts the same reviewed glob and minimatch advisories. These tools run only at build time and do not ship in the APK.
 
 The React Native Android build (`apps/mobile/scripts/android_build.sh`) refuses version 1.4.0 and later. So an old store recipe fails loudly instead of shipping a React Native 1.4.x.
 
@@ -135,6 +130,21 @@ RELEASE_VERSION=1.4.0-rc.1 RELEASE_VERSION_CODE=177 \
 ```
 
 For the FOSS APK alone, run `bash apps/android-native/scripts/build-foss-apk.sh` in a clean clone.
+
+## Read an obfuscated stack trace
+
+R8 renames classes and methods in the Play build. A crash in logcat then shows names such as `a.b.c(SourceFile:12)`. Play Console shows readable crash reports, because Play reads the mapping from the AAB. For a GitHub Play APK, download the mapping file of the same version from the GitHub release, then run:
+
+```sh
+gunzip mindwtr-<version>-mapping.txt.gz
+$ANDROID_HOME/cmdline-tools/latest/bin/retrace mindwtr-<version>-mapping.txt trace.txt
+```
+
+A FOSS stack trace shows the original class and method names. R8 still inlines small methods into their callers, so a FOSS trace can lack the inlined frames and show changed line numbers. Run `retrace` with `mindwtr-<version>-foss-mapping.txt` to get them back. IzzyOnDroid ships the GitHub FOSS APK only when its own rebuild matches it byte for byte, so the FOSS mapping file fits the IzzyOnDroid APK. F-Droid builds and signs its own APK. The FOSS mapping file fits that APK only when F-Droid's build matches ours.
+
+The Diagnostics log has no stack traces. Its `error=` fields hold exception class names. `apps/android-native/android/app/proguard-rules.pro` keeps the names of exception classes, so these fields stay readable without a mapping file.
+
+The FOSS build keeps class names, so the dex scan in `verify_foss_no_google_services.py` sees every Google Play library class by its real name. The Gradle task `checkFossDependencies` also checks the FOSS dependency list.
 
 ## Update checks in a native RC
 

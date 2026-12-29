@@ -7,8 +7,10 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 
 import type { AppData } from '@mindwtr/core';
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 import { createCloudService } from './cloud-service.js';
+import { registerMindwtrTools } from './index.js';
 import { createLocalApiService } from './local-api-service.js';
 import type { ListTasksInput, Task } from './queries.js';
 import { createService, type MindwtrService } from './service.js';
@@ -170,6 +172,34 @@ describe('MindwtrService conformance: local SQLite vs cloud REST vs desktop Loca
     });
   }
 
+  test('each backend advertises only the tools it can serve', () => {
+    const registeredToolNames = (service: MindwtrService, localApiMode = false): string[] => {
+      const names: string[] = [];
+      const server = { registerTool: (name: string) => { names.push(name); } } as unknown as McpServer;
+      registerMindwtrTools(server, service, false, { localApi: localApiMode });
+      return names.sort();
+    };
+    const sharedTools = [
+      'mindwtr_add_area', 'mindwtr_add_project', 'mindwtr_add_task', 'mindwtr_complete_task',
+      'mindwtr_delete_project', 'mindwtr_delete_task', 'mindwtr_get_project', 'mindwtr_get_review_summary', 'mindwtr_get_task',
+      'mindwtr_list_areas', 'mindwtr_list_people', 'mindwtr_list_projects', 'mindwtr_list_sections',
+      'mindwtr_list_tasks', 'mindwtr_update_project', 'mindwtr_update_task',
+    ];
+    const sectionAndAreaTools = [
+      'mindwtr_add_section', 'mindwtr_delete_area', 'mindwtr_delete_section', 'mindwtr_get_person',
+      'mindwtr_get_section', 'mindwtr_list_view_sections', 'mindwtr_update_area', 'mindwtr_update_section',
+    ];
+    const personWriteTools = ['mindwtr_add_person', 'mindwtr_delete_person', 'mindwtr_rename_person', 'mindwtr_update_person'];
+
+    expect(registeredToolNames(local)).toEqual(
+      [...sharedTools, ...sectionAndAreaTools, ...personWriteTools, 'mindwtr_restore_task'].sort(),
+    );
+    expect(registeredToolNames(cloud)).toEqual([...sharedTools, ...sectionAndAreaTools].sort());
+    expect(registeredToolNames(localApi, true)).toEqual(
+      [...sharedTools, 'mindwtr_reopen_task', 'mindwtr_restore_task'].sort(),
+    );
+  });
+
   test('regression guard: priority desc must not fall back to lexicographic order on the raw TEXT column', async () => {
 
 
@@ -210,6 +240,7 @@ describe('MindwtrService conformance: local SQLite vs cloud REST vs desktop Loca
       order: 0, tagIds: [], isSequential: true, createdAt: iso('01'), updatedAt: iso('01'),
     }];
 
+    const finishedAt = new Date().toISOString();
     const viewFixtureTasks: Task[] = [
       { id: 'view-available', title: 'Available task', status: 'next', tags: [], contexts: [], createdAt: iso('01'), updatedAt: iso('01') },
 
@@ -220,6 +251,11 @@ describe('MindwtrService conformance: local SQLite vs cloud REST vs desktop Loca
 
 
       { id: 'view-date-boundary', title: 'Late night cutover task', status: 'next', tags: [], contexts: [], dueDate: '2026-03-10T02:00:00+05:00', createdAt: iso('01'), updatedAt: iso('01') },
+      ...(['done', 'archived', 'reference'] as const).flatMap((status): Task[] => [
+        { id: `${status}-past-review`, title: `Past review, ${status}`, status, reviewAt: '2026-01-01', tags: [], contexts: [], createdAt: finishedAt, updatedAt: finishedAt, completedAt: finishedAt },
+        { id: `${status}-future-start`, title: `Future start, ${status}`, status, startTime: '2099-01-01', tags: [], contexts: [], createdAt: finishedAt, updatedAt: finishedAt, completedAt: finishedAt },
+        { id: `${status}-later-step`, title: `Later step, ${status}`, status, projectId: 'proj-seq', order: 2, tags: [], contexts: [], createdAt: finishedAt, updatedAt: finishedAt, completedAt: finishedAt },
+      ]),
     ];
 
     const viewFixtureData: AppData = {
@@ -233,17 +269,17 @@ describe('MindwtrService conformance: local SQLite vs cloud REST vs desktop Loca
 
     const viewCases: ConformanceCase[] = [
       {
-        name: "view:'available' returns eligible tasks (unblocked, not deferred) across the whole set",
+        name: "view:'available' returns eligible tasks (unblocked, not deferred, not finished) across the whole set",
         input: { view: 'available', sortBy: 'title', sortOrder: 'asc' },
         expected: ['view-available', 'view-date-boundary', 'view-search-meeting', 'view-seq-first'],
       },
       {
-        name: "view:'deferred' returns only tasks whose start is in the future",
+        name: "view:'deferred' returns only open tasks whose start is in the future",
         input: { view: 'deferred', sortBy: 'title', sortOrder: 'asc' },
         expected: ['view-deferred'],
       },
       {
-        name: "view:'blocked' returns only the non-first task of a sequential project",
+        name: "view:'blocked' returns only the open non-first task of a sequential project",
         input: { view: 'blocked', sortBy: 'title', sortOrder: 'asc' },
         expected: ['view-seq-blocked'],
       },

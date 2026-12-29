@@ -1,5 +1,5 @@
 import { addDays, addWeeks, addMonths, addYears, format } from 'date-fns';
-import { hasRecurrenceRule } from '../recurrence';
+import { hasRecurrenceRule, normalizeRecurrenceForLoad } from '../recurrence';
 import { isProjectCalendarReference } from '../project-calendar-reference-schema';
 import { retainProjectTaxonomy, retainTaxonomyEffects } from '../taxonomy-catalog';
 import { getAttachmentUnrecoverablePatch } from '../mobile-attachment-availability';
@@ -105,9 +105,10 @@ export const projectDuplicateEffect = (scope: PreparedProjectDuplicate['scope'],
             .filter((attachment) => !attachment.deletedAt)
             .map((attachment) => duplicateProjectAttachmentCopy(attachment, now, nextId('attachment', attachment.id, task.id), keepFileSource));
         const nextSectionId = task.sectionId ? sectionIdMap.get(task.sectionId) : undefined;
+        const id = nextId('task', task.id);
         const result: Task = {
             ...task,
-            id: nextId('task', task.id),
+            id,
             projectId: project.id,
             sectionId: nextSectionId,
             status: (task.status === 'reference' ? 'reference' : 'next') as TaskStatus,
@@ -119,6 +120,11 @@ export const projectDuplicateEffect = (scope: PreparedProjectDuplicate['scope'],
             archivedAt: undefined,
             isFocusedToday: false,
             pushCount: 0,
+            timeSpentMinutes: undefined,
+            waitingSince: undefined,
+            recurrence: typeof task.recurrence === 'object' && task.recurrence
+                ? normalizeRecurrenceForLoad({ ...task.recurrence, seriesId: id, completedOccurrences: undefined })
+                : task.recurrence,
             checklist,
             attachments: attachments.length > 0 ? attachments : undefined,
             createdAt: now,

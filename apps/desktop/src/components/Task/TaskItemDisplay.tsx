@@ -1,6 +1,6 @@
-import { AlertTriangle, AlignLeft, Folder, Calendar as CalendarIcon, Tag, Trash2, ArrowRight, Repeat, Check, Circle, CheckCircle2, Clock, Timer, Link2, ListChecks, Paperclip, RotateCcw, Copy, Flag, MapPin, History, Hourglass, Play, Zap, MoreHorizontal, XCircle, ChevronDown } from 'lucide-react';
+import { AlertTriangle, AlignLeft, Folder, Calendar as CalendarIcon, Tag, Trash2, ArrowRight, Repeat, Check, Circle, CheckCircle2, Clock, Timer, Link2, ListChecks, Paperclip, RotateCcw, Copy, Flag, MapPin, History, Hourglass, Play, Zap, MoreHorizontal, X, XCircle, ChevronDown } from 'lucide-react';
 import type { AppTheme, Area, Attachment, Project, RangeSelectionOptions, Section, Task, TaskStatus, RecurrenceRule, RecurrenceStrategy, Language } from '@mindwtr/core';
-import { DEFAULT_AREA_COLOR, getTaskPriorityColors, resolveThemeStatusPreset, themeAccentDisplayColor, formatRecurrenceLabel, formatTimeEstimateLabel, formatTimeSpentLabel, getChecklistProgress, getContextColor, getInlineMarkdownPreview, getRecurringTaskPreviewDate, getTaskAgeLabel, getTaskDateCoherenceIssues, getTaskStaleness, getTaskUrgency, hasTimeComponent, formatTaskScheduleDisplay, getDateFormattingConfig, isTaskActionable, isTaskCancelled, isTaskCompleted, isTaskFinished, isNeverUploadedAttachmentRefusedHere, safeFormatDate, resolveTaskTextDirection, tFallback } from '@mindwtr/core';
+import { DEFAULT_AREA_COLOR, getTaskPriorityColors, resolveThemeStatusPreset, themeAccentDisplayColor, formatRecurrenceLabel, formatTimeEstimateLabel, formatTimeSpentLabel, getChecklistProgress, getContextColor, getInlineMarkdownPreview, getRecurringTaskPreviewDate, getTaskAgeLabel, getTaskDateCoherenceIssues, getTaskUrgency, getWaitingSinceLabel, hasTimeComponent, formatTaskScheduleDisplay, getDateFormattingConfig, isTaskActionable, isTaskCancelled, isTaskCompleted, isTaskFinished, isNeverUploadedAttachmentRefusedHere, safeFormatDate, resolveTaskTextDirection, tFallback, isShownByGroup, valuesNotShownByGroup } from '@mindwtr/core';
 import { cn } from '../../lib/utils';
 import { isImeComposing } from '../../lib/ime';
 import { STATUS_PILL_CLASSES } from '../../lib/status-colors';
@@ -11,7 +11,7 @@ import { AttachmentProgressIndicator } from '../AttachmentProgressIndicator';
 import { RichMarkdown } from '../RichMarkdown';
 import { InlineMarkdown } from '../Markdown';
 import type { CSSProperties, KeyboardEvent, MouseEvent, ReactNode } from 'react';
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { isImageAttachment } from './task-item-attachment-utils';
 import { AttachmentImage } from './AttachmentImage';
 import { PriorityFlag } from './PriorityFlag';
@@ -19,6 +19,8 @@ import { FocusStarIcon } from '../FocusStarIcon';
 import { ToolbarSelect } from '../views/list/ToolbarSelect';
 import { useTaskDisplayClock } from '../../hooks/useTaskDisplayClock';
 import { copyTaskReference } from '../../lib/task-clipboard';
+import { useUiStore } from '../../store/ui-store';
+import { TaskGroupShowsContext } from './task-group-shows-context';
 import './task-item-display-z.css';
 
 interface TaskItemDisplayActions {
@@ -36,6 +38,8 @@ interface TaskItemDisplayActions {
     onOpenContextToken?: (token: string) => void;
     openAttachment: (attachment: Attachment) => void;
     onToggleChecklistItem?: (index: number) => void;
+    onAddChecklistItem?: (title: string) => void;
+    onDeleteChecklistItem?: (itemId: string) => void;
     focusToggle?: {
         isFocused: boolean;
         canToggle: boolean;
@@ -69,6 +73,8 @@ interface TaskItemDisplayProps {
     timeSpentEnabled?: boolean;
     isStagnant: boolean;
     showQuickDone: boolean;
+    onRestoreRecentlyCompleted?: () => void;
+    onReopenCompleted?: () => void;
     showStatusSelect?: boolean;
     showProjectBadgeInActions?: boolean;
     showProjectBadgeInMetadata?: boolean;
@@ -86,6 +92,8 @@ interface TaskItemDisplayProps {
     appearsAtLabel?: string;
     projectDeadlineLabel?: string;
     renameRequestToken?: number;
+    checklistAddRequestToken?: number;
+    offersChecklistAdd?: boolean;
 
     theme?: string;
     t: (key: string) => string;
@@ -108,9 +116,9 @@ const IS_MAC_PLATFORM = typeof navigator !== 'undefined' && /mac/i.test(navigato
 export const TaskItemDisplay = memo(function TaskItemDisplay({
     task,
     language,
-    project,
+    project: taskProject,
     section,
-    area,
+    area: taskArea,
     projectColor,
     selectionMode,
     isViewOpen,
@@ -122,6 +130,8 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
     timeSpentEnabled = false,
     isStagnant,
     showQuickDone,
+    onRestoreRecentlyCompleted,
+    onReopenCompleted,
     showStatusSelect = true,
     showProjectBadgeInActions = true,
     showProjectBadgeInMetadata = true,
@@ -137,10 +147,12 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
     appearsAtLabel,
     projectDeadlineLabel,
     renameRequestToken = 0,
+    checklistAddRequestToken = 0,
+    offersChecklistAdd = false,
     theme,
     t,
 }: TaskItemDisplayProps) {
-    useTaskDisplayClock(isTaskActionable(task) && Boolean(task.dueDate || showTaskAge || (relativeScheduleDates && task.startTime)));
+    useTaskDisplayClock(isTaskActionable(task) && Boolean(task.dueDate || showTaskAge || task.status === 'waiting' || (relativeScheduleDates && task.startTime)));
     const scheduleFormatting = getDateFormattingConfig();
     const resolvedThemePreset = resolveThemeStatusPreset(
         (theme ?? 'system') as AppTheme,
@@ -168,9 +180,49 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
         onOpenContextToken,
         openAttachment,
         onToggleChecklistItem,
+        onAddChecklistItem,
+        onDeleteChecklistItem,
         focusToggle,
         pomodoroQuickStart,
     } = actions;
+    const [newChecklistItemTitle, setNewChecklistItemTitle] = useState('');
+    const newChecklistInputRef = useRef<HTMLInputElement | null>(null);
+    useEffect(() => {
+        if (!isViewOpen) setNewChecklistItemTitle('');
+    }, [isViewOpen, task.id]);
+    const handledChecklistAddRequestRef = useRef(checklistAddRequestToken);
+    useEffect(() => {
+        if (!isViewOpen || checklistAddRequestToken === handledChecklistAddRequestRef.current) return;
+        const input = newChecklistInputRef.current;
+        if (!input) return;
+        handledChecklistAddRequestRef.current = checklistAddRequestToken;
+        input.scrollIntoView?.({ block: 'nearest' });
+        input.focus();
+    });
+    const checklistItems = task.checklist || [];
+    const hideDoneChecklistItems = useUiStore((state) => state.hideDoneChecklistItems);
+    const setHideDoneChecklistItems = useUiStore((state) => state.setHideDoneChecklistItems);
+    const doneChecklistItemCount = checklistItems.filter((item) => item.isCompleted).length;
+    const shownChecklistEntries = checklistItems
+        .map((item, index) => ({ item, index }))
+        .filter(({ item }) => !(hideDoneChecklistItems && item.isCompleted));
+    const hideDoneButtonRef = useRef<HTMLButtonElement | null>(null);
+    const focusHideDoneButtonWhenItemHidesRef = useRef(false);
+    useEffect(() => {
+        if (!focusHideDoneButtonWhenItemHidesRef.current) return;
+        focusHideDoneButtonWhenItemHidesRef.current = false;
+        if (document.activeElement === document.body) hideDoneButtonRef.current?.focus();
+    }, [doneChecklistItemCount]);
+    const toggleChecklistItem = (isCompleted: boolean, index: number) => {
+        if (readOnly) return;
+        focusHideDoneButtonWhenItemHidesRef.current = hideDoneChecklistItems && !isCompleted;
+        onToggleChecklistItem?.(index);
+    };
+    const canAddChecklistItem = !readOnly && Boolean(onAddChecklistItem);
+    const canDeleteChecklistItem = !readOnly && Boolean(onDeleteChecklistItem);
+    const showChecklistSection = checklistItems.length > 0 || (offersChecklistAdd && canAddChecklistItem);
+    const addChecklistItemLabel = tFallback(t, 'taskEdit.addItem', 'Add Item');
+    const deleteChecklistItemLabel = tFallback(t, 'common.delete', 'Delete');
     const pomodoroQuickStartTitle = pomodoroQuickStart
         ? tFallback(t, 'pomodoro.startForTask', 'Start focus session')
             + (pomodoroQuickStart.sessionCount > 0
@@ -178,10 +230,19 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                 : '')
         : '';
     const isReference = task.status === 'reference';
+    const groupShows = useContext(TaskGroupShowsContext);
+    const projectShownByGroup = isShownByGroup(groupShows, 'project', taskProject?.id);
+    const project = projectShownByGroup && !section ? undefined : taskProject;
+    const ungroupedArea = isShownByGroup(groupShows, 'area', taskArea?.id) ? undefined : taskArea;
+    const area = isReference || !taskProject ? ungroupedArea : undefined;
+    // The one-line summary names the area next to its project, unless the list is already grouped by that project.
+    const summaryArea = projectShownByGroup ? area : ungroupedArea;
+    const contexts = valuesNotShownByGroup(task.contexts, groupShows, 'context');
+    const tags = valuesNotShownByGroup(task.tags, groupShows, 'tag');
     const assignedTo = task.assignedTo?.trim();
     const waitingAssignee = task.status === 'waiting' ? assignedTo : undefined;
     const checklistProgress = isReference ? null : getChecklistProgress(task);
-    const recurrenceLabel = formatRecurrenceLabel({ recurrence: task.recurrence, t });
+    const recurrenceLabel = formatRecurrenceLabel({ recurrence: task.recurrence, t, locale: language });
     const projectedRecurrenceDateLabel = recurrenceLabel
         ? safeFormatDate(getRecurringTaskPreviewDate(task), 'PP')
         : '';
@@ -189,6 +250,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
         ? `${recurrenceLabel} · ${tFallback(t, 'recurrence.nextCalendarPreview', 'Next calendar preview')}: ${projectedRecurrenceDateLabel}`
         : recurrenceLabel;
     const ageLabel = getTaskAgeLabel(task.createdAt, language);
+    const waitingSince = getWaitingSinceLabel(task, t, now);
     const capturedExactLabel = tFallback(t, 'task.capturedAgo', 'Captured {{time}}')
         .replace('{{time}}', safeFormatDate(task.createdAt, 'Pp', task.createdAt));
     const isBareFileReference = useBareFileReferenceCheck();
@@ -209,6 +271,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
 
 
     const showAgeBadge = !isReference
+        && !waitingSince
         && showTaskAge
         && !isTaskFinished(task)
         && Boolean(ageLabel);
@@ -230,7 +293,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
     const hasTimedStart = Boolean(task.startTime && hasTimeComponent(task.startTime));
     const canAddDetails = !actionsOverlay && !readOnly && !selectionMode && !interactionDisabled;
     const hasMetadata = isReference
-        ? Boolean((showProjectBadgeInMetadata && project) || area || assignedTo || task.tags.length > 0)
+        ? Boolean((showProjectBadgeInMetadata && project) || area || assignedTo || tags.length > 0)
         : Boolean(
             (showProjectBadgeInMetadata && project)
             || area
@@ -245,14 +308,15 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
             || (prioritiesEnabled && task.priority)
             || task.energyLevel
             || assignedTo
-            || (task.contexts?.length ?? 0) > 0
-            || task.tags.length > 0
+            || contexts.length > 0
+            || tags.length > 0
             || checklistProgress
             || showAgeBadge
+            || waitingSince
             || (timeEstimatesEnabled && task.timeEstimate)
         );
     const hasCollapsedMetadata = isReference
-        ? Boolean((task.contexts?.length ?? 0) > 0
+        ? Boolean(contexts.length > 0
             || (!isSummaryRow && ((showProjectBadgeInMetadata && project) || area)))
         : Boolean(
             (!isSummaryRow && ((showProjectBadgeInMetadata && project)
@@ -265,10 +329,11 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
             || dateIssueLabel
             || recurrencePreviewLabel
             || (prioritiesEnabled && task.priority)
-            || (task.contexts?.length ?? 0) > 0
+            || contexts.length > 0
             || checklistProgress
             || (isSummaryRow && task.dueDate && isStagnant)
             || waitingAssignee
+            || waitingSince
             || (timeEstimatesEnabled && task.timeEstimate)
             || showAgeBadge
         );
@@ -354,7 +419,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
     };
     const renderProjectBadge = () => {
         if (!project) return null;
-        const label = section ? `${project.title} · ${section.title}` : project.title;
+        const label = projectShownByGroup && section ? section.title : section ? `${project.title} · ${section.title}` : project.title;
         if (!onOpenProject) {
             return (
                 <MetadataBadge
@@ -446,7 +511,9 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
     const readOnlyRestoreStatus: TaskStatus = task.status === 'archived' ? 'inbox' : 'next';
     const readOnlyRestoreLabel = task.status === 'archived'
         ? tFallback(t, 'archived.restoreToInbox', 'Restore to Inbox')
-        : t('waiting.moveToNext');
+        : task.status === 'done' && onReopenCompleted
+            ? tFallback(t, 'trash.restore', 'Restore')
+            : t('waiting.moveToNext');
     const renderCompletionMetadataBadge = () => {
         if (!completionLabel) return null;
         const label = `${taskIsCancelled
@@ -521,6 +588,14 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
             label={`${t('taskEdit.assignedTo')}: ${assignedTo}`}
         />
     );
+    const renderWaitingSinceBadge = () => waitingSince && (
+        <MetadataBadge
+            variant="info"
+            icon={Clock}
+            label={waitingSince.label}
+            title={waitingSince.exactLabel}
+        />
+    );
     const renderChecklistMetadataBadge = () => checklistProgress && (
         <MetadataBadge
             variant="info"
@@ -529,12 +604,12 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
             ariaLabel={`${t('checklist.progress')}: ${checklistProgress.completed}/${checklistProgress.total}`}
         />
     );
-    const renderAreaBadge = (showDot = true) => area && (
+    const renderAreaBadge = (shown: Area | undefined, showDot = true) => shown && (
         <MetadataBadge
             variant="project"
-            label={area.name}
-            title={area.name}
-            dotColor={showDot ? themeAccentDisplayColor(area.color || DEFAULT_AREA_COLOR, resolvedThemePreset) : undefined}
+            label={shown.name}
+            title={shown.name}
+            dotColor={showDot ? themeAccentDisplayColor(shown.color || DEFAULT_AREA_COLOR, resolvedThemePreset) : undefined}
         />
     );
     const showUpcomingDateAsStart = isSummaryRow && hasTimedStart && appearsAtDuplicatesStart;
@@ -575,7 +650,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
             {!(isSummaryRow && !expanded) && (
                 <>
                     {showProjectBadgeInMetadata && renderProjectBadge()}
-                    {(isReference || !project) && renderAreaBadge()}
+                    {renderAreaBadge(area)}
                     {renderDateBadges()}
                 </>
             )}
@@ -620,21 +695,22 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                 />
             )}
             {(expanded || waitingAssignee) && renderAssignedToBadge()}
-            {task.contexts?.length > 0 && (
+            {renderWaitingSinceBadge()}
+            {contexts.length > 0 && (
                 <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
-                    {(expanded ? task.contexts : task.contexts.slice(0, 3)).map((ctx) => renderContextBadge(ctx))}
-                    {!expanded && task.contexts.length > 3 && (
+                    {(expanded ? contexts : contexts.slice(0, 3)).map((ctx) => renderContextBadge(ctx))}
+                    {!expanded && contexts.length > 3 && (
                         <MetadataBadge
                             variant="context"
-                            label={`+${task.contexts.length - 3}`}
-                            ariaLabel={`${task.contexts.length - 3} ${tFallback(t, 'common.more', 'more')}`}
+                            label={`+${contexts.length - 3}`}
+                            ariaLabel={`${contexts.length - 3} ${tFallback(t, 'common.more', 'more')}`}
                         />
                     )}
                 </div>
             )}
-            {expanded && task.tags.length > 0 && (
+            {expanded && tags.length > 0 && (
                 <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
-                    {task.tags.map((tag) => renderTagBadge(tag))}
+                    {tags.map((tag) => renderTagBadge(tag))}
                 </div>
             )}
             {expanded && checklistProgress && (
@@ -656,16 +732,11 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
             {!expanded && renderChecklistMetadataBadge()}
             {(expanded || showCompactMeta) && !isReference && showAgeBadge && (
                 <MetadataBadge
-                    variant={task.status === 'someday' ? 'info' : 'age'}
+                    variant="info"
                     icon={Clock}
                     label={ageLabel!}
                     title={capturedExactLabel}
-                    className={task.status === 'someday' ? 'text-muted-foreground' : cn(
-                        getTaskStaleness(task.createdAt) === 'fresh' && 'metadata-badge--age-fresh',
-                        getTaskStaleness(task.createdAt) === 'aging' && 'metadata-badge--age-aging',
-                        getTaskStaleness(task.createdAt) === 'stale' && 'metadata-badge--age-stale',
-                        getTaskStaleness(task.createdAt) === 'very-stale' && 'metadata-badge--age-very-stale'
-                    )}
+                    className="text-muted-foreground"
                 />
             )}
             {(expanded || showCompactMeta) && !isReference && timeEstimatesEnabled && task.timeEstimate && (
@@ -693,7 +764,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
     const overlayDragHandle = actionsOverlay && !!dragHandle;
     const overlayQuickDone = actionsOverlay && (showQuickDoneButton || showCompletedIndicator);
     const inlineLeftControls = !actionsOverlay && (showQuickDoneButton || showCompletedIndicator || dragHandle);
-    const showActionTags = !isReference && !actionsOverlay && !isViewOpen && task.tags.length > 0;
+    const showActionTags = !isReference && !actionsOverlay && !isViewOpen && tags.length > 0;
 
 
     const quickActionIsPromote = task.status === 'someday';
@@ -726,14 +797,31 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
             className={cn(
                 quickActionIsPromote
                     ? "text-info hover:text-info/80 p-1 rounded hover:bg-info/20"
-                    : "text-muted-foreground hover:text-foreground p-0.5 rounded-full hover:bg-muted/50 focus:outline-none focus-visible:text-foreground focus-visible:ring-2 focus-visible:ring-primary/40",
+                    : "text-muted-foreground p-0.5 rounded-full focus:outline-none focus-visible:text-foreground focus-visible:ring-2 focus-visible:ring-primary/40",
             )}
         >
             {quickActionIsPromote ? <ArrowRight className="w-4 h-4" /> : <Circle className="w-5 h-5" strokeWidth={1.5} />}
         </button>
     );
+    const restoreRecentlyCompletedButton = onRestoreRecentlyCompleted ? (
+        <button
+            type="button"
+            role="checkbox"
+            aria-checked="true"
+            data-task-restore-completed
+            onClick={(event) => {
+                event.stopPropagation();
+                onRestoreRecentlyCompleted();
+            }}
+            title={tFallback(t, 'task.markNotDone', 'Mark as not done')}
+            aria-label={tFallback(t, 'review.markDone', 'Mark Done')}
+            className="p-0.5 rounded-full text-success hover:text-success/80 hover:bg-muted/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+        >
+            <CheckCircle2 className="w-5 h-5" />
+        </button>
+    ) : null;
     const completionControl = showCompletedIndicator
-        ? <span className="p-0.5 text-success" role="img" aria-label={t('status.done')}><CheckCircle2 className="w-5 h-5" /></span>
+        ? restoreRecentlyCompletedButton ?? <span className="p-0.5 text-success" role="img" aria-label={t('status.done')}><CheckCircle2 className="w-5 h-5" /></span>
         : quickDoneButton;
 
     return (
@@ -795,102 +883,274 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                         aria-label={t('common.edit')}
                         tabIndex={-1}
                     />
-                    {renameDraft !== null ? (
-                        <input
-                            type="text"
-                            value={renameDraft}
-                            autoFocus
-                            onFocus={(event) => event.currentTarget.select()}
-                            onChange={(event) => setRenameDraft(event.target.value)}
-                            onClick={(event) => event.stopPropagation()}
-                            onDoubleClick={(event) => event.stopPropagation()}
-                            onKeyDown={(event) => {
-                                if (isImeComposing(event)) return;
-                                if (event.key === 'Enter') {
-                                    event.preventDefault();
-                                    commitInlineRename();
-                                } else if (event.key === 'Escape') {
-                                    event.preventDefault();
-                                    event.stopPropagation();
-                                    cancelInlineRename();
-                                }
-                            }}
-                            onBlur={commitInlineRename}
-                            aria-label={tFallback(t, 'task.renameTitle', 'Rename task')}
-                            className={cn(
-                                "w-full rounded border border-border bg-background px-0.5 py-0.5 font-semibold text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40",
-                                dense ? "text-sm" : "text-base",
-                                isRtl && "text-right"
-                            )}
-                            dir={resolvedDirection}
-                        />
-                    ) : (
-                    <button
-                        type="button"
-                        data-task-view-toggle
-                        onClick={handleTitleClick}
-                        onDoubleClick={handleTitleDoubleClick}
-                        className={cn(
-                            "task-item-display__toggle block w-full text-left rounded px-0.5 py-0.5 transition-colors focus:outline-none",
-                            selectionMode ? "cursor-pointer" : "cursor-default",
-                            isRtl && "text-right"
-                        )}
-                        aria-expanded={isViewOpen}
-                        aria-label={[
-                            `${tFallback(t, 'task.toggleDetails', 'Toggle task details')}: ${task.title}`,
-                            collapsedPriorityAccessibilityLabel,
-                            !isViewOpen && !showCompactMeta && !isReference && recurrenceLabel
-                                ? `${tFallback(t, 'taskEdit.recurrenceLabel', 'Recurrence')}: ${recurrenceLabel}`
-                                : null,
-                            !isViewOpen && !showCompactMeta && !isReference && descriptionPreview
-                                ? tFallback(t, 'taskEdit.descriptionLabel', 'Description')
-                                : null,
-                        ].filter(Boolean).join('. ')}
-                        title={!selectionMode && !readOnly && showHoverHint ? hoverHintText : undefined}
-                        dir={resolvedDirection}
-                    >
-                        <div
-                            className={cn(
-                                "task-item-display__title font-semibold whitespace-normal break-words text-foreground group-hover/content:text-primary transition-colors",
-                                dense ? "text-sm" : "text-base",
-                                taskIsCompleted && "line-through text-muted-foreground",
-                                actionsOverlay && "pr-28",
-                                (overlayDragHandle || overlayQuickDone) && "pl-12"
-                            )}
-                        >
-                            {task.title}
-                            {activePriority && !ringPriority && (
-                                <PriorityFlag priority={activePriority} className="ms-1 inline-block h-3.5 w-3.5 align-[-2px]" />
-                            )}
-                            {!isViewOpen && !showCompactMeta && !isReference && recurrenceLabel && (
-                                <span title={recurrenceLabel} className="ms-1 inline-block align-[-2px]">
-                                    <Repeat aria-hidden="true" className="h-3.5 w-3.5" />
-                                </span>
-                            )}
-                            {                                                                         }
-                            {!isViewOpen && !showCompactMeta && !isReference && descriptionPreview && (
-                                <span title={tFallback(t, 'taskEdit.descriptionLabel', 'Description')} className="ms-1 inline-block align-[-2px]">
-                                    <AlignLeft aria-hidden="true" className="h-3.5 w-3.5" />
-                                </span>
-                            )}
-                            {showPinnedFocusStar && (
-                                <FocusStarIcon
-                                    filled
-                                    aria-hidden="true"
-                                    data-focus-star-pinned
-                                    className="ms-1 inline-block h-3.5 w-3.5 shrink-0 align-[-2px]"
+                    <div className="flex items-start gap-3">
+                        <div className="min-w-0 flex-1">
+                            {renameDraft !== null ? (
+                                <input
+                                    type="text"
+                                    value={renameDraft}
+                                    autoFocus
+                                    onFocus={(event) => event.currentTarget.select()}
+                                    onChange={(event) => setRenameDraft(event.target.value)}
+                                    onClick={(event) => event.stopPropagation()}
+                                    onDoubleClick={(event) => event.stopPropagation()}
+                                    onKeyDown={(event) => {
+                                        if (isImeComposing(event)) return;
+                                        if (event.key === 'Enter') {
+                                            event.preventDefault();
+                                            commitInlineRename();
+                                        } else if (event.key === 'Escape') {
+                                            event.preventDefault();
+                                            event.stopPropagation();
+                                            cancelInlineRename();
+                                        }
+                                    }}
+                                    onBlur={commitInlineRename}
+                                    aria-label={tFallback(t, 'task.renameTitle', 'Rename task')}
+                                    className={cn(
+                                        "w-full rounded border border-border bg-background px-0.5 py-0.5 font-semibold text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40",
+                                        dense ? "text-sm" : "text-base",
+                                        isRtl && "text-right"
+                                    )}
+                                    dir={resolvedDirection}
                                 />
+                            ) : (
+                            <button
+                                type="button"
+                                data-task-view-toggle
+                                onClick={handleTitleClick}
+                                onDoubleClick={handleTitleDoubleClick}
+                                className={cn(
+                                    "task-item-display__toggle block w-full text-left rounded px-0.5 py-0.5 transition-colors focus:outline-none",
+                                    selectionMode ? "cursor-pointer" : "cursor-default",
+                                    isRtl && "text-right"
+                                )}
+                                aria-expanded={isViewOpen}
+                                aria-label={[
+                                    `${tFallback(t, 'task.toggleDetails', 'Toggle task details')}: ${task.title}`,
+                                    onRestoreRecentlyCompleted ? t('status.done') : null,
+                                    collapsedPriorityAccessibilityLabel,
+                                    !isViewOpen && !showCompactMeta && !isReference && recurrenceLabel
+                                        ? `${tFallback(t, 'taskEdit.recurrenceLabel', 'Recurrence')}: ${recurrenceLabel}`
+                                        : null,
+                                    !isViewOpen && !showCompactMeta && !isReference && descriptionPreview
+                                        ? tFallback(t, 'taskEdit.descriptionLabel', 'Description')
+                                        : null,
+                                ].filter(Boolean).join('. ')}
+                                title={!selectionMode && !readOnly && showHoverHint ? hoverHintText : undefined}
+                                dir={resolvedDirection}
+                            >
+                                <div
+                                    className={cn(
+                                        "task-item-display__title font-semibold whitespace-normal break-words text-foreground group-hover/content:text-primary transition-colors",
+                                        dense ? "text-sm" : "text-base",
+                                        taskIsCompleted && "line-through text-muted-foreground",
+                                        actionsOverlay && "pr-28",
+                                        (overlayDragHandle || overlayQuickDone) && "pl-12"
+                                    )}
+                                >
+                                    {task.title}
+                                    {activePriority && !ringPriority && (
+                                        <PriorityFlag priority={activePriority} className="ms-1 inline-block h-3.5 w-3.5 align-[-2px]" />
+                                    )}
+                                    {!isViewOpen && !showCompactMeta && !isReference && recurrenceLabel && (
+                                        <span title={recurrenceLabel} className="ms-1 inline-block align-[-2px]">
+                                            <Repeat aria-hidden="true" className="h-3.5 w-3.5" />
+                                        </span>
+                                    )}
+                                    {                                                                         }
+                                    {!isViewOpen && !showCompactMeta && !isReference && descriptionPreview && (
+                                        <span title={tFallback(t, 'taskEdit.descriptionLabel', 'Description')} className="ms-1 inline-block align-[-2px]">
+                                            <AlignLeft aria-hidden="true" className="h-3.5 w-3.5" />
+                                        </span>
+                                    )}
+                                    {showPinnedFocusStar && (
+                                        <FocusStarIcon
+                                            filled
+                                            aria-hidden="true"
+                                            data-focus-star-pinned
+                                            className="ms-1 inline-block h-3.5 w-3.5 shrink-0 align-[-2px]"
+                                        />
+                                    )}
+                                </div>
+                            </button>
                             )}
                         </div>
-                    </button>
-                    )}
+                        {!selectionMode && (
+                            <div
+                                data-task-row-ignore-double-click
+                                className={cn(
+                                    "task-item-display__actions relative z-20 flex shrink-0 items-center gap-2",
+                                    actionsOverlay && "absolute top-1 right-1 z-10"
+                                )}
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onClick={(e) => e.stopPropagation()}
+                            >
+                                {showActionTags && (
+                                    <div className="task-item-display__tags flex items-center gap-1 max-w-[240px] overflow-hidden">
+                                        {tags.slice(0, 2).map((tag) => (
+                                            <MetadataBadge
+                                                key={tag}
+                                                variant="tag"
+                                                label={tag.replace(/^#/, '')}
+                                            />
+                                        ))}
+                                        {tags.length > 2 && (
+                                            <MetadataBadge
+                                                variant="tag"
+                                                label={`+${tags.length - 2}`}
+                                            />
+                                        )}
+                                    </div>
+                                )}
+                                {!isSummaryRow && !isReference && showProjectBadgeInActions && project && (
+                                    <div className="hidden md:flex items-center max-w-[180px]">
+                                        {renderProjectBadge()}
+                                    </div>
+                                )}
+                                {!isReference && pomodoroQuickStart && (
+                                    <button
+                                        type="button"
+                                        onClick={(event) => {
+                                            event.stopPropagation();
+                                            pomodoroQuickStart.onStart();
+                                        }}
+                                        title={pomodoroQuickStartTitle}
+                                        aria-label={pomodoroQuickStartTitle}
+                                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-muted-foreground hover:text-primary p-1 rounded hover:bg-muted/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 inline-flex items-center gap-0.5"
+                                    >
+                                        <Play className="w-4 h-4" />
+                                        {pomodoroQuickStart.sessionCount > 0 && (
+                                            <span className="text-[10px] font-medium tabular-nums">
+                                                {pomodoroQuickStart.sessionCount}
+                                            </span>
+                                        )}
+                                    </button>
+                                )}
+                                <button
+                                    type="button"
+                                    data-task-copy-link
+                                    onClick={(event) => {
+                                        event.stopPropagation();
+                                        void copyTaskReference(task.id, 'link', t, {
+                                            isTrusted: event.nativeEvent.isTrusted, detail: event.nativeEvent.detail,
+                                        });
+                                    }}
+                                    aria-label={tFallback(t, 'task.copyTaskLink', 'Copy Mindwtr link')}
+                                    title={tFallback(t, 'task.copyTaskLink', 'Copy Mindwtr link')}
+                                    className="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-muted-foreground hover:text-foreground p-1 rounded hover:bg-muted/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                                >
+                                    <Link2 className="w-4 h-4" />
+                                </button>
+                                {
+
+
+                                    }
+                                {onOpenQuickActions && !readOnly && (
+                                    <button
+                                        type="button"
+                                        onClick={onOpenQuickActions}
+                                        data-task-quick-actions-trigger
+                                        aria-haspopup="menu"
+                                        aria-expanded={quickActionsOpen}
+                                        aria-label={moreOptionsLabel}
+                                        title={moreOptionsLabel}
+                                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-muted-foreground hover:text-foreground p-1 rounded hover:bg-muted/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                                    >
+                                        <MoreHorizontal className="w-4 h-4" />
+                                    </button>
+                                )}
+                                {readOnly ? (interactionDisabled ? null : (
+                                    <>
+                                        <button
+                                            type="button"
+                                            onClick={onDuplicate}
+                                            aria-label={t('taskEdit.duplicateTask')}
+                                            title={t('taskEdit.duplicateTask')}
+                                            className="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-muted-foreground hover:text-foreground p-1 rounded hover:bg-muted/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                                        >
+                                            <Copy className="w-4 h-4" />
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => (task.status === 'done' && onReopenCompleted ? onReopenCompleted() : onStatusChange(readOnlyRestoreStatus))}
+                                            aria-label={readOnlyRestoreLabel}
+                                            title={readOnlyRestoreLabel}
+                                            className="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-muted-foreground hover:text-foreground p-1 rounded hover:bg-muted/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                                        >
+                                            <RotateCcw className="w-4 h-4" />
+                                        </button>
+                                        <button
+                                            onClick={onDelete}
+                                            aria-label={t('task.aria.delete')}
+                                            title={t('task.aria.delete')}
+                                            className="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-muted-foreground hover:text-muted-foreground/70 p-1 rounded hover:bg-muted/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                                        >
+                                            <Trash2 className="w-4 h-4" />
+                                        </button>
+                                    </>
+                                )) : (
+                                    <>
+                                        {!isReference && showStatusSelect && (
+                                            <ToolbarSelect
+                                                pill
+                                                value={task.status}
+                                                label={t('task.aria.status')}
+                                                pillIcon={isSummaryRow && task.status === 'next'
+                                                    ? <ChevronDown aria-hidden="true" className="h-3.5 w-3.5" />
+                                                    : undefined}
+                                                onChange={(status) => {
+                                                    if (status === 'waiting' && task.status !== 'waiting') {
+                                                        (document.activeElement as HTMLElement | null)?.blur();
+                                                    }
+                                                    onStatusChange(status as TaskStatus);
+                                                }}
+                                                triggerClassName={cn(
+                                                    'status-pill',
+                                                    isSummaryRow && task.status === 'next'
+                                                        ? 'task-item-display__status-trigger'
+                                                        : STATUS_PILL_CLASSES[task.status],
+                                                )}
+                                                options={(['inbox', 'next', 'waiting', 'someday', 'reference', 'done', 'archived'] as TaskStatus[])
+                                                    .map((status) => ({ value: status, label: t(`status.${status}`) }))}
+                                            />
+                                        )}
+                                    </>
+                                )}
+                                {!isReference && focusToggle && (
+                                    <button
+                                        type="button"
+                                        data-task-focus-toggle
+                                        onClick={(event) => {
+                                            event.stopPropagation();
+                                            focusToggle.onToggle();
+                                        }}
+                                        disabled={!focusToggle.canToggle && !focusToggle.isFocused}
+                                        title={focusToggle.title}
+                                        aria-label={focusToggle.ariaLabel}
+                                        className={cn(
+                                            "p-1.5 rounded-full transition-colors",
+                                            !focusToggle.alwaysVisible && "opacity-0 group-hover:opacity-100 focus:opacity-100",
+                                            focusToggle.isFocused
+                                                ? "text-warning hover:bg-warning/10"
+                                                : focusToggle.canToggle
+                                                    ? "text-muted-foreground hover:text-warning hover:bg-muted"
+                                                    : "text-muted-foreground/30 cursor-not-allowed"
+                                        )}
+                                    >
+                                        <FocusStarIcon className="w-4 h-4" filled={focusToggle.isFocused} />
+                                    </button>
+                                )}
+                            </div>
+                        )}
+                    </div>
                     {!isViewOpen && (
                         <div className={isSummaryRow ? "task-item-display__summary" : "contents"}>
                             {isSummaryRow && (
                                 <>
                                     {renderDateBadges()}
                                     {showsProjectBadge && renderProjectBadge()}
-                                    {renderAreaBadge(!(showsProjectBadge && project))}
+                                    {renderAreaBadge(summaryArea, !(showsProjectBadge && project))}
                                 </>
                             )}
                             {(showCompactMeta || isReference) && descriptionPreview && (
@@ -910,7 +1170,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                                 dense ? "mt-0.5" : "mt-1",
                                 (overlayDragHandle || overlayQuickDone) && "pl-12"
                             ))}
-                            {!isReference && !showCompactMeta && ((!isSummaryRow && (completionLabel || projectDeadlineLabel || appearsAtLabel || hasTimedStart)) || waitingAssignee || checklistProgress) && (
+                            {!isReference && !showCompactMeta && ((!isSummaryRow && (completionLabel || projectDeadlineLabel || appearsAtLabel || hasTimedStart)) || waitingAssignee || waitingSince || checklistProgress) && (
                                 <div className={cn(
                                     "task-item-display__secondary flex flex-wrap items-center gap-2 text-xs text-muted-foreground",
                                     dense ? "mt-0.5" : "mt-1",
@@ -933,6 +1193,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                                         </>
                                     )}
                                     {waitingAssignee && renderAssignedToBadge()}
+                                    {renderWaitingSinceBadge()}
                                     {renderChecklistMetadataBadge()}
                                 </div>
                             )}
@@ -1052,22 +1313,23 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                                 </div>
                             )}
 
-                            {(task.checklist || []).length > 0 && (
+                            {showChecklistSection && (
                                 <div
                                     className="mt-3 space-y-1 pl-1"
                                     onPointerDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onDoubleClick={(e) => e.stopPropagation()}
                                 >
-                                    {(task.checklist || []).map((item, index) => (
+                                    {shownChecklistEntries.map(({ item, index }) => (
                                         <div
                                             key={item.id || index}
                                             className={cn(
-                                                "w-full flex items-start gap-2 text-left text-xs text-muted-foreground rounded px-1.5 py-1 hover:bg-muted/60 transition-colors",
+                                                "group/checklist-item w-full flex items-start gap-2 text-left text-xs text-muted-foreground rounded px-1.5 py-1 hover:bg-muted/60 transition-colors",
                                                 readOnly ? "hover:bg-transparent" : "cursor-pointer"
                                             )}
                                             onClick={(event) => {
                                                 event.stopPropagation();
-                                                if (readOnly) return;
-                                                onToggleChecklistItem?.(index);
+                                                toggleChecklistItem(item.isCompleted, index);
                                             }}
                                         >
                                             <button
@@ -1075,8 +1337,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                                                 className="shrink-0 flex h-4 items-center justify-center"
                                                 onClick={(event) => {
                                                     event.stopPropagation();
-                                                    if (readOnly) return;
-                                                    onToggleChecklistItem?.(index);
+                                                    toggleChecklistItem(item.isCompleted, index);
                                                 }}
                                                 aria-pressed={item.isCompleted}
                                                 aria-label={item.title}
@@ -1095,184 +1356,85 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                                             </button>
                                             <InlineMarkdown
                                                 markdown={item.title}
-                                                className={cn("min-w-0 [overflow-wrap:anywhere]", item.isCompleted && "line-through")}
+                                                className={cn("min-w-0 flex-1 [overflow-wrap:anywhere]", item.isCompleted && "line-through")}
                                             />
+                                            {canDeleteChecklistItem && item.id && (
+                                                <button
+                                                    type="button"
+                                                    onPointerDown={(event) => event.stopPropagation()}
+                                                    onClick={(event) => {
+                                                        event.stopPropagation();
+                                                        onDeleteChecklistItem?.(item.id);
+                                                    }}
+                                                    aria-label={`${deleteChecklistItemLabel}: ${item.title}`}
+                                                    title={deleteChecklistItemLabel}
+                                                    className="shrink-0 ml-auto flex h-4 w-4 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:text-destructive group-hover/checklist-item:opacity-100 group-focus-within/checklist-item:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                                                >
+                                                    <X className="h-3 w-3" aria-hidden="true" />
+                                                </button>
+                                            )}
                                         </div>
                                     ))}
+                                    {doneChecklistItemCount > 0 && (
+                                        <button
+                                            ref={hideDoneButtonRef}
+                                            type="button"
+                                            onPointerDown={(event) => event.stopPropagation()}
+                                            onClick={(event) => {
+                                                event.stopPropagation();
+                                                setHideDoneChecklistItems(!hideDoneChecklistItems);
+                                            }}
+                                            className="rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                                        >
+                                            {t(hideDoneChecklistItems ? 'checklist.showDone' : 'checklist.hideDone').replace('{{count}}', String(doneChecklistItemCount))}
+                                        </button>
+                                    )}
+                                    {canAddChecklistItem && (
+                                        <div
+                                            className="flex items-center gap-2 rounded px-1.5 py-1"
+                                            onPointerDown={(event) => event.stopPropagation()}
+                                            onClick={(event) => event.stopPropagation()}
+                                        >
+                                            <span
+                                                className="w-3 h-3 shrink-0 border border-dashed border-muted-foreground/50 rounded"
+                                                aria-hidden="true"
+                                            />
+                                            <input
+                                                ref={newChecklistInputRef}
+                                                type="text"
+                                                value={newChecklistItemTitle}
+                                                onChange={(event) => setNewChecklistItemTitle(event.target.value)}
+                                                onPointerDown={(event) => event.stopPropagation()}
+                                                onClick={(event) => event.stopPropagation()}
+                                                onKeyDown={(event) => {
+                                                    event.stopPropagation();
+                                                    if (isImeComposing(event)) return;
+                                                    if (event.key === 'Escape') {
+                                                        event.preventDefault();
+                                                        event.currentTarget.blur();
+                                                        return;
+                                                    }
+                                                    if (event.key === 'Enter') {
+                                                        event.preventDefault();
+                                                        const trimmed = newChecklistItemTitle.trim();
+                                                        if (!trimmed) return;
+                                                        onAddChecklistItem?.(trimmed);
+                                                        setNewChecklistItemTitle('');
+                                                        newChecklistInputRef.current?.focus();
+                                                    }
+                                                }}
+                                                placeholder={addChecklistItemLabel}
+                                                aria-label={addChecklistItemLabel}
+                                                className="min-w-0 flex-1 bg-transparent text-xs text-foreground placeholder:text-muted-foreground/70 focus:outline-none"
+                                            />
+                                        </div>
+                                    )}
                                 </div>
                             )}
                         </div>
                     )}
                 </div>
             </div>
-
-            {!selectionMode && (
-                <div
-                    data-task-row-ignore-double-click
-                    className={cn(
-                        "task-item-display__actions relative z-20 flex shrink-0 items-center gap-2",
-                        actionsOverlay && "absolute top-1 right-1 z-10"
-                    )}
-                    onPointerDown={(e) => e.stopPropagation()}
-                    onClick={(e) => e.stopPropagation()}
-                >
-                    {showActionTags && (
-                        <div className="task-item-display__tags flex items-center gap-1 max-w-[240px] overflow-hidden">
-                            {task.tags.slice(0, 2).map((tag) => (
-                                <MetadataBadge
-                                    key={tag}
-                                    variant="tag"
-                                    label={tag.replace(/^#/, '')}
-                                />
-                            ))}
-                            {task.tags.length > 2 && (
-                                <MetadataBadge
-                                    variant="tag"
-                                    label={`+${task.tags.length - 2}`}
-                                />
-                            )}
-                        </div>
-                    )}
-                    {!isSummaryRow && !isReference && showProjectBadgeInActions && project && (
-                        <div className="hidden md:flex items-center max-w-[180px]">
-                            {renderProjectBadge()}
-                        </div>
-                    )}
-                    {!isReference && pomodoroQuickStart && (
-                        <button
-                            type="button"
-                            onClick={(event) => {
-                                event.stopPropagation();
-                                pomodoroQuickStart.onStart();
-                            }}
-                            title={pomodoroQuickStartTitle}
-                            aria-label={pomodoroQuickStartTitle}
-                            className="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-muted-foreground hover:text-primary p-1 rounded hover:bg-muted/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 inline-flex items-center gap-0.5"
-                        >
-                            <Play className="w-4 h-4" />
-                            {pomodoroQuickStart.sessionCount > 0 && (
-                                <span className="text-[10px] font-medium tabular-nums">
-                                    {pomodoroQuickStart.sessionCount}
-                                </span>
-                            )}
-                        </button>
-                    )}
-                    <button
-                        type="button"
-                        data-task-copy-link
-                        onClick={(event) => {
-                            event.stopPropagation();
-                            void copyTaskReference(task.id, 'link', t, {
-                                isTrusted: event.nativeEvent.isTrusted, detail: event.nativeEvent.detail,
-                            });
-                        }}
-                        aria-label={tFallback(t, 'task.copyTaskLink', 'Copy Mindwtr link')}
-                        title={tFallback(t, 'task.copyTaskLink', 'Copy Mindwtr link')}
-                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-muted-foreground hover:text-foreground p-1 rounded hover:bg-muted/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
-                    >
-                        <Link2 className="w-4 h-4" />
-                    </button>
-                    {
-
-
-                        }
-                    {onOpenQuickActions && !readOnly && (
-                        <button
-                            type="button"
-                            onClick={onOpenQuickActions}
-                            data-task-quick-actions-trigger
-                            aria-haspopup="menu"
-                            aria-expanded={quickActionsOpen}
-                            aria-label={moreOptionsLabel}
-                            title={moreOptionsLabel}
-                            className="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-muted-foreground hover:text-foreground p-1 rounded hover:bg-muted/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
-                        >
-                            <MoreHorizontal className="w-4 h-4" />
-                        </button>
-                    )}
-                    {readOnly ? (interactionDisabled ? null : (
-                        <>
-                            <button
-                                type="button"
-                                onClick={onDuplicate}
-                                aria-label={t('taskEdit.duplicateTask')}
-                                title={t('taskEdit.duplicateTask')}
-                                className="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-muted-foreground hover:text-foreground p-1 rounded hover:bg-muted/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
-                            >
-                                <Copy className="w-4 h-4" />
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => onStatusChange(readOnlyRestoreStatus)}
-                                aria-label={readOnlyRestoreLabel}
-                                title={readOnlyRestoreLabel}
-                                className="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-muted-foreground hover:text-foreground p-1 rounded hover:bg-muted/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
-                            >
-                                <RotateCcw className="w-4 h-4" />
-                            </button>
-                            <button
-                                onClick={onDelete}
-                                aria-label={t('task.aria.delete')}
-                                title={t('task.aria.delete')}
-                                className="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-muted-foreground hover:text-muted-foreground/70 p-1 rounded hover:bg-muted/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
-                            >
-                                <Trash2 className="w-4 h-4" />
-                            </button>
-                        </>
-                    )) : (
-                        <>
-                            {!isReference && showStatusSelect && (
-                                <ToolbarSelect
-                                    pill
-                                    value={task.status}
-                                    label={t('task.aria.status')}
-                                    pillIcon={isSummaryRow && task.status === 'next'
-                                        ? <ChevronDown aria-hidden="true" className="h-3.5 w-3.5" />
-                                        : undefined}
-                                    onChange={(status) => {
-                                        if (status === 'waiting' && task.status !== 'waiting') {
-                                            (document.activeElement as HTMLElement | null)?.blur();
-                                        }
-                                        onStatusChange(status as TaskStatus);
-                                    }}
-                                    triggerClassName={cn(
-                                        'status-pill',
-                                        isSummaryRow && task.status === 'next'
-                                            ? 'task-item-display__status-trigger'
-                                            : STATUS_PILL_CLASSES[task.status],
-                                    )}
-                                    options={(['inbox', 'next', 'waiting', 'someday', 'reference', 'done', 'archived'] as TaskStatus[])
-                                        .map((status) => ({ value: status, label: t(`status.${status}`) }))}
-                                />
-                            )}
-                        </>
-                    )}
-                    {!isReference && focusToggle && (
-                        <button
-                            type="button"
-                            data-task-focus-toggle
-                            onClick={(event) => {
-                                event.stopPropagation();
-                                focusToggle.onToggle();
-                            }}
-                            disabled={!focusToggle.canToggle && !focusToggle.isFocused}
-                            title={focusToggle.title}
-                            aria-label={focusToggle.ariaLabel}
-                            className={cn(
-                                "p-1.5 rounded-full transition-colors",
-                                !focusToggle.alwaysVisible && "opacity-0 group-hover:opacity-100 focus:opacity-100",
-                                focusToggle.isFocused
-                                    ? "text-warning hover:bg-warning/10"
-                                    : focusToggle.canToggle
-                                        ? "text-muted-foreground hover:text-warning hover:bg-muted"
-                                        : "text-muted-foreground/30 cursor-not-allowed"
-                            )}
-                        >
-                            <FocusStarIcon className="w-4 h-4" filled={focusToggle.isFocused} />
-                        </button>
-                    )}
-                </div>
-            )}
         </div>
     );
 });

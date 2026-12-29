@@ -1,7 +1,7 @@
 import { getAttachmentDisplayTitle } from './attachment-link-utils';
 import { isAttachmentKeptWithoutFile } from './unreachable-attachments';
 import { isNeverUploadedAttachmentRefusedHere } from './attachment-upload-refusal';
-import { tFallback } from './i18n';
+import { formatI18nTemplate, tFallback } from './i18n';
 import { formatRecurrenceLabel, getRecurringTaskPreviewDate, isProjectedRecurringTask, isProjectedRecurringTaskId } from './recurrence';
 import { hasTimeComponent } from './date';
 import { isTaskCancelled } from './task-status';
@@ -61,6 +61,7 @@ export type TaskViewModelInput = {
     timeEstimatesEnabled: boolean;
 
     showStatusField: boolean;
+    showChecklistField?: boolean;
 
     readOnly: boolean;
     settings?: Pick<NotificationSettings, 'taskReminderDefault' | 'notificationsEnabled'>;
@@ -70,6 +71,7 @@ export type TaskViewModelInput = {
     formatTimeEstimateLabel: (value: TimeEstimate) => string;
     isImageAttachment?: (attachment: Attachment) => boolean;
     now?: Date;
+    language?: string;
 };
 
 
@@ -79,6 +81,7 @@ export function buildTaskViewModel(input: TaskViewModelInput): TaskViewRow[] {
     const field = (name: TaskViewField, label: string, value: string | undefined, project: { id: string; accessibilityLabel: string } | null = null) => {
         if (value) rows.push({ type: 'field', field: name, label, value, project });
     };
+    const openLabel = (key: string, fallback: string, name: string) => formatI18nTemplate(tFallback(t, key, fallback), { name });
     const project = input.projects.find((item) => item.id === task.projectId);
     const section = input.sections.find((item) => item.id === task.sectionId);
     const area = input.areas.find((item) => item.id === (task.areaId || project?.areaId));
@@ -93,7 +96,7 @@ export function buildTaskViewModel(input: TaskViewModelInput): TaskViewRow[] {
     const timeEstimateLabel = task.timeEstimate
         ? (input.formatTimeEstimateLabel(task.timeEstimate) || String(task.timeEstimate))
         : undefined;
-    const recurrenceLabel = formatRecurrenceLabel({ recurrence: task.recurrence, t, formatDate: input.formatDate }) || undefined;
+    const recurrenceLabel = formatRecurrenceLabel({ recurrence: task.recurrence, t, formatDate: input.formatDate, locale: input.language }) || undefined;
     const previewDate = (() => {
         if (!recurrenceLabel || !task.recurrence) return '';
         const nowIso = (input.now ?? new Date()).toISOString();
@@ -132,7 +135,7 @@ export function buildTaskViewModel(input: TaskViewModelInput): TaskViewRow[] {
         field('energyLevel', t('taskEdit.energyLevel'), task.energyLevel ? tFallback(t, `energyLevel.${task.energyLevel}`, task.energyLevel) : undefined);
     }
     field('assignedTo', t('taskEdit.assignedTo'), task.assignedTo);
-    field('project', t('taskEdit.projectLabel'), project?.title, project?.id ? { id: project.id, accessibilityLabel: `Open project ${project.title}` } : null);
+    field('project', t('taskEdit.projectLabel'), project?.title, project?.id ? { id: project.id, accessibilityLabel: openLabel('task.aria.openProject', 'Open project {{name}}', project.title) } : null);
     if (project?.id) field('section', t('taskEdit.sectionLabel'), section?.title);
     if (!project?.id || isReference) field('area', t('taskEdit.areaLabel'), area?.name);
     if (!isReference) {
@@ -149,17 +152,19 @@ export function buildTaskViewModel(input: TaskViewModelInput): TaskViewRow[] {
         if (input.timeEstimatesEnabled) field('timeEstimate', t('taskEdit.timeEstimateLabel'), timeEstimateLabel);
     }
     if (task.contexts?.length) {
-        rows.push({ type: 'tokens', field: 'contexts', label: t('taskEdit.contextsLabel'), items: task.contexts.map((value) => ({ value, accessibilityLabel: `Open context ${value}` })) });
+        rows.push({ type: 'tokens', field: 'contexts', label: t('taskEdit.contextsLabel'), items: task.contexts.map((value) => ({ value, accessibilityLabel: openLabel('task.aria.openContext', 'Open context {{name}}', value) })) });
     }
     if (task.tags?.length) {
-        rows.push({ type: 'tokens', field: 'tags', label: t('taskEdit.tagsLabel'), items: task.tags.map((value) => ({ value, accessibilityLabel: `Open tag ${value}` })) });
+        rows.push({ type: 'tokens', field: 'tags', label: t('taskEdit.tagsLabel'), items: task.tags.map((value) => ({ value, accessibilityLabel: openLabel('task.aria.openTag', 'Open tag {{name}}', value) })) });
     }
     if (!isReference) {
         field('location', t('taskEdit.locationLabel'), task.location);
         field('recurrence', t('taskEdit.recurrenceLabel'), recurrenceValue);
     }
     if (description) rows.push({ type: 'description', label: t('taskEdit.descriptionLabel'), markdown: description });
-    if (checklist.length) {
+    const offersEmptyChecklist = Boolean(input.showChecklistField) && !readOnly && !task.deletedAt
+        && task.status !== 'done' && task.status !== 'archived';
+    if (checklist.length || offersEmptyChecklist) {
         const tappable = !readOnly;
         rows.push({
             type: 'checklist',
@@ -172,7 +177,7 @@ export function buildTaskViewModel(input: TaskViewModelInput): TaskViewRow[] {
                 completed: item.isCompleted,
                 accessibilityLabel: tappable
                     ? item.title
-                    : `${item.title}. ${item.isCompleted ? t('common.done') : t('status.active')}`,
+                    : `${item.title}. ${item.isCompleted ? t('status.done') : t('status.active')}`,
             })),
             add: tappable ? { placeholder: `+ ${t('taskEdit.addItem')}`, label: t('taskEdit.addItem') } : null,
         });

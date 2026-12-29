@@ -1,6 +1,7 @@
 import { getProjectAccentColor } from '@mindwtr/core';
 import {
     buildCompletionDateSections,
+    buildFocusTaskGroups,
     compareProjectsByOrder,
     DEFAULT_AREA_COLOR,
     getContextColor,
@@ -10,12 +11,16 @@ import {
     groupTasksByViewSection,
     tFallback,
     baseTextCollator,
+    taskGroupShows,
 } from '@mindwtr/core';
-import type { Area, Project, Task, TaskEnergyLevel, TaskPriority, TaskStatus, ViewSectionDefinition } from '@mindwtr/core';
+import type { Area, FocusMatrixClock, Project, Task, TaskGroupShows, TaskPriority, TaskStatus, ViewSectionDefinition } from '@mindwtr/core';
 
 
 export const FOCUS_AXES = ['none', 'context', 'area', 'project', 'tag', 'energy', 'priority', 'person'] as const;
 export type NextGroupBy = typeof FOCUS_AXES[number];
+
+export const AGENDA_AXES = ['none', 'context', 'area', 'project', 'tag', 'energy', 'priority', 'matrix', 'person'] as const;
+export type AgendaGroupBy = typeof AGENDA_AXES[number];
 
 export const SOMEDAY_AXES = [...FOCUS_AXES, 'viewSection'] as const;
 export type SomedayGroupBy = typeof SOMEDAY_AXES[number];
@@ -47,6 +52,8 @@ export interface TaskGroup {
     projects?: Project[];
     muted?: boolean;
     dotColor?: string;
+    description?: string;
+    shows?: TaskGroupShows;
 }
 
 interface GroupByAreaParams {
@@ -85,19 +92,12 @@ interface GroupByPriorityParams {
     noPriorityLabel: string;
 }
 
-interface GroupByEnergyParams {
-    tasks: Task[];
-    getEnergyLabel: (energy: TaskEnergyLevel) => string;
-    noEnergyLabel: string;
-}
-
 interface GroupByPersonParams {
     tasks: Task[];
     unassignedLabel: string;
 }
 
 const PRIORITY_GROUP_ORDER: TaskPriority[] = ['urgent', 'high', 'medium', 'low'];
-const ENERGY_GROUP_ORDER: TaskEnergyLevel[] = ['high', 'medium', 'low'];
 
 export function groupTasksByArea({
     areas,
@@ -193,47 +193,6 @@ export function groupTasksByPriority({
             id: 'priority:none',
             title: noPriorityLabel,
             tasks: noPriorityTasks,
-            muted: true,
-        });
-    }
-
-    return groups;
-}
-
-export function groupTasksByEnergy({
-    tasks,
-    getEnergyLabel,
-    noEnergyLabel,
-}: GroupByEnergyParams): TaskGroup[] {
-    const grouped = new Map<TaskEnergyLevel, Task[]>();
-    const noEnergyTasks: Task[] = [];
-
-    tasks.forEach((task) => {
-        if (!task.energyLevel) {
-            noEnergyTasks.push(task);
-            return;
-        }
-        const energyTasks = grouped.get(task.energyLevel) ?? [];
-        energyTasks.push(task);
-        grouped.set(task.energyLevel, energyTasks);
-    });
-
-    const groups: TaskGroup[] = [];
-    ENERGY_GROUP_ORDER.forEach((energy) => {
-        const energyTasks = grouped.get(energy) ?? [];
-        if (energyTasks.length === 0) return;
-        groups.push({
-            id: `energy:${energy}`,
-            title: getEnergyLabel(energy),
-            tasks: energyTasks,
-        });
-    });
-
-    if (noEnergyTasks.length > 0) {
-        groups.push({
-            id: 'energy:none',
-            title: noEnergyLabel,
-            tasks: noEnergyTasks,
             muted: true,
         });
     }
@@ -380,7 +339,7 @@ export function groupTasksByTag({
 }
 
 
-export type TaskGroupAxis = TaskListGroupBy | ContextsGroupBy;
+export type TaskGroupAxis = TaskListGroupBy | ContextsGroupBy | AgendaGroupBy;
 
 export type GroupTasksInputs = {
     tasks: Task[];
@@ -390,10 +349,19 @@ export type GroupTasksInputs = {
 
     theme?: string;
     viewSectionDefinitions?: readonly ViewSectionDefinition[];
+    matrix?: FocusMatrixClock;
 };
 
 
-export function groupTasks(axis: TaskGroupAxis, { tasks, areas, projectMap, t, theme, viewSectionDefinitions }: GroupTasksInputs): TaskGroup[] {
+export function groupTasks(axis: TaskGroupAxis, inputs: GroupTasksInputs): TaskGroup[] {
+    const groups = groupTasksOnAxis(axis, inputs);
+    return groups.map((group) => {
+        const shows = taskGroupShows(axis, group.id);
+        return shows ? { ...group, shows } : group;
+    });
+}
+
+function groupTasksOnAxis(axis: TaskGroupAxis, { tasks, areas, projectMap, t, theme, viewSectionDefinitions, matrix }: GroupTasksInputs): TaskGroup[] {
     switch (axis) {
         case 'none':
             return [];
@@ -405,10 +373,14 @@ export function groupTasks(axis: TaskGroupAxis, { tasks, areas, projectMap, t, t
             return groupTasksByProject({ tasks, projectMap, areas, noProjectLabel: tFallback(t, 'taskEdit.noProjectOption', 'No project'), theme });
         case 'priority':
             return groupTasksByPriority({ tasks, getPriorityLabel: (priority) => t(`priority.${priority}`), noPriorityLabel: tFallback(t, 'focus.group.noPriority', 'No priority') });
-        case 'energy':
-            return groupTasksByEnergy({ tasks, getEnergyLabel: (energy) => t(`energyLevel.${energy}`), noEnergyLabel: tFallback(t, 'focus.group.noEnergy', 'No energy') });
         case 'person':
             return groupTasksByPerson({ tasks, unassignedLabel: tFallback(t, 'people.unassigned', 'Unassigned') });
+        case 'energy':
+        case 'matrix':
+            return buildFocusTaskGroups({
+                groupBy: axis, tasks, projects: [], areas, matrix,
+                resolveText: (key, fallback) => tFallback(t, key, fallback),
+            }).map((group) => ({ id: group.key, title: group.label, tasks: group.tasks, description: group.description, ...(group.muted ? { muted: true } : {}) }));
         case 'tag':
             return groupTasksByTag({ tasks, noTagLabel: tFallback(t, 'projects.noTags', 'No tags'), theme });
         case 'context':
@@ -437,6 +409,7 @@ export function getGroupAxisLabel(axis: TaskGroupAxis, t: (key: string) => strin
         case 'project': return tFallback(t, 'list.groupByProject', 'Project');
         case 'tag': return tFallback(t, 'taskEdit.tagsLabel', 'Tags');
         case 'priority': return tFallback(t, 'filters.priority', 'Priority');
+        case 'matrix': return tFallback(t, 'focus.group.matrix', 'Eisenhower matrix');
         case 'energy': return tFallback(t, 'focus.group.energy', 'Energy');
         case 'person': return tFallback(t, 'people.title', 'People');
         case 'viewSection': return tFallback(t, 'viewSections.somedaySection', 'Someday section');

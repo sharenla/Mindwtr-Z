@@ -7,6 +7,7 @@ import { AREA_FILTER_NONE, flushPendingSave, getStorageAdapter, setStorageAdapte
 import { registerUndoableAction, showUndoToast } from '../../lib/undo-registry';
 
 import { ProjectsView } from './ProjectsView';
+import { TOGGLE_PROJECTS_PANEL_EVENT } from '../../contexts/keybinding-context';
 
 const initialTaskState = useTaskStore.getState();
 const dndCallbacks = vi.hoisted(() => ({ current: null as null | { onDragEnd?: (event: DragEndEvent) => void } }));
@@ -80,7 +81,11 @@ vi.mock('./projects/ProjectsSidebar', () => ({
         onActivateProject,
         navigationVisible,
         onRequestNavigationVisible,
+        onMoveProject,
+        isCreating,
     }: {
+        onMoveProject?: (projectId: string, direction: 'up' | 'down') => { commit: () => Promise<unknown>; restore: () => Promise<unknown> } | null;
+        isCreating?: boolean;
         collapseLabel?: string;
         onToggleCollapsed?: () => void;
         onSelectProject?: (projectId: string) => void;
@@ -91,6 +96,7 @@ vi.mock('./projects/ProjectsSidebar', () => ({
         <div data-testid="projects-sidebar">
             Projects sidebar
             <span data-testid="projects-sidebar-navigation-visible">{String(navigationVisible)}</span>
+            <span data-testid="projects-sidebar-creating">{String(isCreating)}</span>
             {onSelectProject && (
                 <button type="button" onClick={() => onSelectProject('project-1')}>Select project</button>
             )}
@@ -99,6 +105,14 @@ vi.mock('./projects/ProjectsSidebar', () => ({
             )}
             {onRequestNavigationVisible && (
                 <button type="button" onClick={onRequestNavigationVisible}>Request project navigation</button>
+            )}
+            {onMoveProject && (
+                <>
+                    <button type="button" onClick={() => { void onMoveProject('project-b', 'up')?.commit(); }}>Move Beta up</button>
+                    <button type="button" onClick={() => { void onMoveProject('project-a', 'up')?.commit(); }}>Move Alpha up</button>
+                    <button type="button" onClick={() => { void onMoveProject('project-b', 'down')?.commit(); }}>Move Beta down</button>
+                    <button type="button" onClick={() => { void onMoveProject('project-b', 'up')?.restore(); }}>Restore Beta</button>
+                </>
             )}
             {collapseLabel && onToggleCollapsed && (
                 <button type="button" aria-label={collapseLabel} onClick={onToggleCollapsed}>
@@ -181,9 +195,10 @@ vi.mock('../../config/performanceBudgets', () => ({
     checkBudget: vi.fn(),
 }));
 
+const uiProjectView = vi.hoisted(() => ({ current: { selectedProjectId: null } as Record<string, unknown> }));
 vi.mock('../../store/ui-store', () => ({
     useUiStore: (selector: (state: unknown) => unknown) => selector({
-        projectView: { selectedProjectId: null },
+        projectView: uiProjectView.current,
         setProjectView,
         showToast,
     }),
@@ -254,6 +269,7 @@ describe('ProjectsView', () => {
         animationFrameId = 0;
         queuedAnimationFrames.clear();
         projectsViewStoreOverrides.current = {};
+        uiProjectView.current = { selectedProjectId: null };
         quickAreaName.current = 'Created area';
         window.localStorage.clear();
         Object.defineProperty(window, 'requestAnimationFrame', {
@@ -446,6 +462,28 @@ describe('ProjectsView', () => {
         await act(async () => { await Promise.resolve(); });
         expect(updateTask).not.toHaveBeenCalled();
         expect(showUndoToast).not.toHaveBeenCalled();
+    });
+
+    it('moves a project with the keyboard through the same reorderProjects path as a drag (#1683)', async () => {
+        const reorderProjects = vi.fn();
+        const updateProject = vi.fn(async () => ({ success: true }));
+        const makeProject = (id: string, title: string, order: number): Project => ({
+            id, title, order, status: 'active', color: '#2563eb', tagIds: [],
+            createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+        });
+        projectsViewStoreOverrides.current = {
+            projects: [makeProject('project-a', 'Alpha', 0), makeProject('project-b', 'Beta', 1)],
+            reorderProjects,
+            updateProject,
+        };
+        render(<ProjectsView />);
+
+        fireEvent.click(screen.getByRole('button', { name: 'Move Beta up' }));
+        await waitFor(() => expect(reorderProjects).toHaveBeenCalledWith(['project-b', 'project-a'], undefined));
+        fireEvent.click(screen.getByRole('button', { name: 'Move Alpha up' }));
+        expect(reorderProjects).toHaveBeenCalledTimes(1);
+        fireEvent.click(screen.getByRole('button', { name: 'Restore Beta' }));
+        await waitFor(() => expect(reorderProjects).toHaveBeenLastCalledWith(['project-a', 'project-b'], undefined));
     });
 
     it('registers keyboard coordinates for project and task reordering', () => {
@@ -719,6 +757,37 @@ describe('ProjectsView', () => {
         Object.defineProperty(window, 'innerWidth', {
             configurable: true,
             value: originalInnerWidth,
+        });
+    });
+
+    it('opens the new-project form and shows a collapsed projects panel when a new project is requested (#1683)', async () => {
+        window.localStorage.setItem('mindwtr:view:projects:v1', JSON.stringify({ projectsSidebarCollapsed: true }));
+        uiProjectView.current = { selectedProjectId: null, createProjectRequested: true };
+
+        render(<ProjectsView />);
+
+        await waitFor(() => {
+            expect(screen.getByTestId('projects-sidebar-creating')).toHaveTextContent('true');
+        });
+        expect(setProjectView).toHaveBeenCalledWith({ createProjectRequested: false });
+    });
+
+    it('collapses and restores the projects panel from its keyboard shortcut', async () => {
+        render(<ProjectsView />);
+        expect(screen.getByTestId('projects-sidebar')).toBeInTheDocument();
+
+        act(() => {
+            window.dispatchEvent(new Event(TOGGLE_PROJECTS_PANEL_EVENT));
+        });
+        await waitFor(() => {
+            expect(screen.queryByTestId('projects-sidebar')).not.toBeInTheDocument();
+        });
+
+        act(() => {
+            window.dispatchEvent(new Event(TOGGLE_PROJECTS_PANEL_EVENT));
+        });
+        await waitFor(() => {
+            expect(screen.getByTestId('projects-sidebar')).toBeInTheDocument();
         });
     });
 

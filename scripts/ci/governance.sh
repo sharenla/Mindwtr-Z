@@ -30,6 +30,7 @@ run() {
 
 main() {
   cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+  run "Bun version check" bun -- bash scripts/ci/check-bun-version.sh
   run "Locale parity check" bun -- bun run i18n:check
   run "Ubuntu APT preparation regression tests" python3 -- python3 scripts/ci/prepare-ubuntu-apt.test.py
   run "Apple output cleanup regression tests" python3 -- python3 -m unittest discover -s scripts/ci -p test_cleanup_apple_outputs.py
@@ -37,16 +38,15 @@ main() {
   run "Schema and release workflow governance checks" bun python3 -- bun run test:governance
   run "README heading parity check" bun -- bun run docs:check-readme
   run "Feature map check" bun -- bun run docs:check-feature-map
+  run "MCP version bump check" node git -- node scripts/ci/check-mcp-version-bump.mjs
   run "Store image asset check" file -- bash scripts/ci/validate-store-image-assets.sh
   run "AppStream metainfo locale check" python3 -- python3 scripts/ci/validate-appstream-locales.py
   run "Workflow JSON newline check" node -- node scripts/ci/validate-workflow-json-newlines.js
   package_lock_sync() {
     node scripts/ci/check-package-lock-sync.js packages/core/package.json packages/core/package-lock.json --check-overrides
     node scripts/ci/check-package-lock-sync.js apps/desktop/package.json apps/desktop/package-lock.json --check-overrides
-    node scripts/ci/check-mobile-foss-lock-sync.js
   }
   run "Package-lock override sync check" node -- package_lock_sync
-  run "EAS CLI lock install check" npm -- npm ci --prefix tools/eas-cli --ignore-scripts --legacy-peer-deps --dry-run
   play_listing_metadata() {
     python3 scripts/ci/prepare-google-play-listing-metadata.test.py
     python3 scripts/ci/prepare-google-play-listing-metadata.py \

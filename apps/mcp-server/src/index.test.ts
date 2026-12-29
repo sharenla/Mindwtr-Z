@@ -6,7 +6,7 @@ import { ZodObject } from 'zod';
 import { NotFoundError } from './errors.js';
 import { addTaskSchema, logError, parseArgs, parseBooleanFlag, registerMindwtrTools, resolveServerConfig, resolveServerModeFlags, updateTaskSchema } from './index.js';
 import { MAX_TASK_LIST_LIMIT } from './input-validation.js';
-import { createLocalApiService } from './local-api-service.js';
+import { createLocalApiService, LOCAL_API_UNSUPPORTED_TOOLS } from './local-api-service.js';
 import type { Area, Person, Project, Section, Task } from './queries.js';
 import type { MindwtrService } from './service.js';
 
@@ -101,6 +101,7 @@ const createMockService = (): MindwtrService => ({
   getProject: async () => mockProject(),
   getSection: async () => mockSection(),
   getPerson: async () => mockPerson(),
+  getReviewSnapshot: async () => ({ tasks: [], projects: [], sections: [], settings: {} }),
   addTask: async () => mockTask(),
   updateTask: async () => mockTask(),
   completeTask: async () => mockTask(),
@@ -170,8 +171,24 @@ describe('mcp server index', () => {
   });
 
 
+  test('--readonly=false never enables writes while the write switch is off', () => {
+    expect(resolveServerModeFlags(parseArgs(['--readonly=false']), {})).toMatchObject({ allowWrite: false, readonly: true });
+    expect(resolveServerModeFlags(parseArgs(['--write=false', '--readonly=false']), {})).toMatchObject({ allowWrite: false, readonly: true });
+    expect(resolveServerModeFlags(parseArgs(['--write=true', '--readonly=true']), {})).toMatchObject({ allowWrite: true, readonly: true });
+    expect(resolveServerModeFlags(parseArgs(['--write=true']), {})).toMatchObject({ allowWrite: true, readonly: false });
+  });
+
   test('rejects an unrecognized --write value at startup instead of silently enabling writes', () => {
     expect(() => resolveServerModeFlags(parseArgs(['--write=nope']))).toThrow(/--write/);
+  });
+
+  test('MINDWTR_MCP_WRITE enables writes like --write, and the CLI flag wins over it', () => {
+    expect(resolveServerModeFlags(parseArgs([]), { MINDWTR_MCP_WRITE: 'true' })).toMatchObject({ allowWrite: true, readonly: false });
+    expect(resolveServerModeFlags(parseArgs([]), { MINDWTR_MCP_WRITE: '0' })).toMatchObject({ allowWrite: false, readonly: true });
+    expect(resolveServerModeFlags(parseArgs(['--write=false']), { MINDWTR_MCP_WRITE: 'true' })).toMatchObject({ allowWrite: false, readonly: true });
+    expect(resolveServerModeFlags(parseArgs(['--readonly']), { MINDWTR_MCP_WRITE: 'true' })).toMatchObject({ allowWrite: true, readonly: true });
+    expect(() => resolveServerModeFlags(parseArgs([]), { MINDWTR_MCP_WRITE: 'nope' })).toThrow(/MINDWTR_MCP_WRITE/);
+    expect(resolveServerConfig(parseArgs([]), { MINDWTR_MCP_WRITE: 'yes' })).toMatchObject({ backend: 'local', readonly: false });
   });
 
   test('resolves self-hosted Cloud backend as read-only by default and writable with --write', () => {
@@ -220,8 +237,8 @@ describe('mcp server index', () => {
   test('Local API discovery excludes unavailable tools and fields and enforces read-only', async () => {
     const { server, tools } = createMockServer();
     let writes = 0;
-    registerMindwtrTools(server, { ...createMockService(), addTask: async () => { writes++; return mockTask(); } }, true, { localApi: true });
-    expect(tools.size).toBe(17);
+    registerMindwtrTools(server, { ...createMockService(), unsupportedTools: LOCAL_API_UNSUPPORTED_TOOLS, addTask: async () => { writes++; return mockTask(); } }, true, { localApi: true });
+    expect(tools.size).toBe(18);
     expect(tools.has('mindwtr_list_areas')).toBe(true);
     expect(tools.has('mindwtr_add_area')).toBe(true);
     expect(tools.has('mindwtr_reopen_task')).toBe(true);
@@ -374,7 +391,8 @@ describe('mcp server index', () => {
   test('registers all mindwtr tools', () => {
     const { server, tools } = createMockServer();
     registerMindwtrTools(server, createMockService(), false);
-    expect(tools.size).toBe(28);
+    expect(tools.size).toBe(29);
+    expect(tools.has('mindwtr_get_review_summary')).toBe(true);
     expect(tools.has('mindwtr_list_tasks')).toBe(true);
     expect(tools.has('mindwtr_add_task')).toBe(true);
     expect(tools.has('mindwtr_restore_task')).toBe(true);

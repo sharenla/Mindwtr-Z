@@ -1,5 +1,6 @@
 package tech.dongdongbh.mindwtr.pilot.core
 
+import tech.dongdongbh.mindwtr.pilot.SavedRevision
 import android.icu.text.Collator
 import android.icu.text.RuleBasedCollator
 import android.icu.util.ULocale
@@ -89,6 +90,9 @@ class CoreHost(
     companion object {
         const val TAG = "MindwtrNativeDev"
 
+        @Volatile var stoppedInProcess = false
+            private set
+
         const val SAVE_WARM_SLICE = 500
         const val SAVE_WARM_MAX_MS = 30_000L
 
@@ -113,6 +117,7 @@ class CoreHost(
 
 
         const val DRAIN_MS = 10_000L
+        private val ERROR_CODE = Regex("[A-Z_]+")
 
         const val PUMP_TURN_MS = 8
 
@@ -239,7 +244,10 @@ class CoreHost(
                 val bootDeadline = sized(OPERATION_DEADLINE_MS, libraryFileBytes())
                 if (sandboxRequest != null) return@onEngine callAsync("bootSandbox", sandboxRequest, deadlineMs = bootDeadline)
                 (if (activationOwed) callAsync("bootRecovery", legacyState, legacyBackup, "journaled", storageBudget(), deadlineMs = bootDeadline)
-                else callAsync("boot", legacyState, legacyBackup, "journaled", storageBudget(), deadlineMs = bootDeadline)).also { netCheck() }
+                else callAsync("boot", legacyState, legacyBackup, "journaled", storageBudget(), deadlineMs = bootDeadline)).also {
+                    logPreviousStop()
+                    netCheck()
+                }
             } catch (failure: Throwable) {
                 if (sqlite == null) runCatching { database().close() }
                 closeOnEngine()
@@ -250,6 +258,21 @@ class CoreHost(
 
 
     @Volatile private var activationOwed = false
+
+
+    private val stopRecord = HostStopRecord(File(logFile.parentFile, "host-stop.json"))
+
+
+    private fun logPreviousStop() {
+        val stop = stopRecord.take() ?: return
+        logLine("Native Android core host stopped after a deadline releaseCheck=v1.4.0/android-core-expire-stop",
+            stop.put("releaseCheck", "v1.4.0/android-core-expire-stop"))
+    }
+
+
+    private fun diagnose(message: String, fields: JSONObject) {
+        runCatching { executor.execute { if (stopped == null && context != null) logLine(message, fields) } }
+    }
 
 
     private fun pendingBackupIds(): Set<String> = checkNotNull(journal).pending().filter { it.method == BackupOperations.METHOD }
@@ -446,6 +469,9 @@ class CoreHost(
         bridge.setProperty("secretCall", guarded { args -> io.secret(args[0] as String) })
 
         bridge.setProperty("cryptoCall", guarded { args -> io.crypto(args[0] as String) })
+        bridge.setProperty("hashStableSyncJson", guarded { args -> StableSyncJsonHash.hash(args[0] as String) })
+        bridge.setProperty("base64Encode", guarded { args -> NativeBase64.encode(args[0] as ByteArray) })
+        bridge.setProperty("base64Decode", guarded { args -> NativeBase64.decode(args[0] as String) })
         bridge.setProperty("ioNext", guarded { _ -> io.next() })
         bridge.setProperty("ioBody", guarded { _ -> io.body() })
 
@@ -633,7 +659,7 @@ class CoreHost(
     fun saveSearch(json: String): JSONObject = callAsync("saveSearch", json)
 
 
-    fun startInboxProcessing(mode: String): JSONObject = callAsync("inboxStart", mode)
+    fun startInboxProcessing(mode: String, resume: String = ""): JSONObject = callAsync("inboxStart", mode, resume)
 
 
     fun inboxProcessingStep(json: String): JSONObject = callAsync("inboxStep", json)
@@ -677,7 +703,7 @@ class CoreHost(
 
 
     fun editTaskDraft(id: String, draftJson: String, editJson: String, checklistJson: String = ""): JSONObject =
-        callAsync("editDraft", JSONObject().put("id", id).put("draft", JSONObject(draftJson)).put("displayValues", true)
+        callAsync("editDraft", JSONObject().put("id", id).put("draft", JSONObject(draftJson)).put("displayValues", true).put("mainFields", true)
             .apply { if (editJson.isNotEmpty()) put("edit", JSONObject(editJson)) }
             .apply { if (checklistJson.isNotEmpty()) put("checklist", JSONArray(checklistJson)) }.toString())
 
@@ -826,6 +852,7 @@ class CoreHost(
 
 
     fun swipeTrays(): JSONObject = callAsync("swipeTrays")
+    fun clockFormat(): JSONObject = callAsync("clockFormat")
 
     fun theme(stored: String): JSONObject = callAsync("theme", stored)
 
@@ -1010,6 +1037,14 @@ class CoreHost(
 
     private fun netCheck() {
         val port = debugFault("net_check").ifEmpty { return }
+        debugFault("net_stop_ms").toLongOrNull()?.let { waitMs ->
+            Thread({
+                Thread.sleep(waitMs)
+                runCatching { callAsync("netDeadline", port, "stuck", deadlineMs = 1_500L) }
+                    .onFailure { Log.i(TAG, "Native Android net deadline stuck: ${it.message}") }
+            }, "mindwtr-net-stop").start()
+            return
+        }
         runCatching { callAsync("netCheck", port, deadlineMs = NETWORK_DEADLINE_MS) }
             .onSuccess { Log.i(TAG, "Native Android net check $it") }
             .onFailure { Log.w(TAG, "Native Android net check failed", it) }
@@ -1031,7 +1066,10 @@ class CoreHost(
     }
 
 
-    private fun callAsync(method: String, vararg args: Any?, deadlineMs: Long = deadline(method, args.toList())): JSONObject {
+    @Volatile internal var savedRevision: SavedRevision? = null
+
+    private fun callAsync(method: String, vararg given: Any?, deadlineMs: Long = deadline(method, given.toList())): JSONObject {
+        val args = savedRevision?.applied(given) ?: given
         if (method != "widgetsRefresh" && method != "saveWarm") lastCallAt = SystemClock.uptimeMillis()
         val done = CompletableFuture<JSONObject>()
         val wait = {
@@ -1039,7 +1077,12 @@ class CoreHost(
         }
         if (Thread.currentThread() === engineThread) {
             stopped?.let { throw IllegalStateException(it) }
-            finish(begin(method, args, deadlineMs, done), answerChecked(method, args, deadlineMs))
+            val call = begin(method, args, deadlineMs, done)
+            val result = try { answerChecked(method, args, deadlineMs) } catch (failure: Throwable) {
+                if (call.entry != null) endFailedWrite(failure, stopped != null, { settleTimedOut(call, it) }, { abandon(call, failure) })
+                throw failure
+            }
+            finish(call, result)
             return wait()
         }
 
@@ -1057,6 +1100,7 @@ class CoreHost(
     private class Call(val method: String, val args: Array<out Any?>, val deadlineMs: Long, val entry: WriteJournal.Entry?, val stop: String,
                        val done: CompletableFuture<JSONObject>) {
         var id = ""
+        var holdsReply = false
         var deadlineAt = 0L
 
         var deadlineCheck: ScheduledFuture<*>? = null
@@ -1096,7 +1140,7 @@ class CoreHost(
             debugDelay("delay_before_ms")
             journalStop(stop, "before", entry)
         }
-        return Call(method, args, deadlineMs, entry, stop, done)
+        return Call(method, args, deadlineMs, entry, stop, done).also { it.holdsReply = entry != null && holdsReply(debugFault("hold_reply")) }
     }
 
 
@@ -1107,14 +1151,31 @@ class CoreHost(
             journalStop(call.stop, "after", call.entry)
         }
         try {
-            if (call.method == BackupOperations.METHOD) backupFinish(call.entry, call.args.toList(), result, replay = false)
-            else if (call.method in WriteJournal.WRITES) settle(call.entry, result, replay = false)
-            dropSent(call.method, call.sent)
+            record(call, result)
             call.done.complete(replyValue(result))
         } catch (failure: Throwable) {
             call.done.completeExceptionally(failure)
         }
         startNextWrite(call)
+    }
+
+
+    private fun record(call: Call, result: JSONObject): Boolean = when {
+        call.method == BackupOperations.METHOD -> backupFinish(call.entry, call.args.toList(), result, replay = false)
+        call.method in WriteJournal.WRITES -> settle(call.entry, result, replay = false)
+        else -> false
+    }.also { dropSent(call.method, call.sent) }
+
+
+    private fun settleTimedOut(call: Call, drained: String) {
+        val reply = JSONObject(drained)
+        val settled = record(call, reply)
+        if (call.entry == null) return
+        val code = reply.error()?.let { error -> error.substringBefore(':').takeIf { it.matches(ERROR_CODE) } ?: "other" } ?: "none"
+        Log.i(TAG, "Native Android timed-out write settled from its drained reply releaseCheck=v1.4.1/android-expire-settle " +
+            "method=${call.method} settled=$settled error=$code")
+        diagnose("Native Android timed-out write settled from its drained reply releaseCheck=v1.4.1/android-expire-settle", JSONObject()
+            .put("releaseCheck", "v1.4.1/android-expire-settle").put("method", call.method).put("settled", settled.toString()).put("error", code))
     }
 
 
@@ -1130,6 +1191,9 @@ class CoreHost(
         val dropped = dropUnacceptedWrite(journal, call.entry, accepted = call.id.isNotEmpty())
         Log.w(TAG, "Native Android core call failed to start releaseCheck=v1.4.0/native-android-write-start-failure " +
             "method=${call.method} journaled=${call.entry != null} dropped=$dropped error=${failure.javaClass.simpleName}")
+        if (call.entry != null) diagnose("Native Android core call failed to start releaseCheck=v1.4.0/native-android-write-start-failure", JSONObject()
+            .put("releaseCheck", "v1.4.0/native-android-write-start-failure").put("method", call.method)
+            .put("dropped", dropped.toString()).put("error", failure.javaClass.simpleName))
         dropSent(call.method, call.sent)
         call.done.completeExceptionally(failure)
     }
@@ -1144,7 +1208,7 @@ class CoreHost(
         call.sent = sent
         call.id = call(call.method, *sent) as String
         call.deadlineAt = SystemClock.uptimeMillis() + call.deadlineMs
-        val answer = answerOrPending({ call("poll", call.id) as String? }) {
+        val answer = if (call.holdsReply) null else answerOrPending({ call("poll", call.id) as String? }) {
             Log.w(TAG, "Native Android core poll failed after send method=${call.method} error=${it.javaClass.simpleName}")
         }
         if (answer != null) {
@@ -1162,7 +1226,9 @@ class CoreHost(
     private fun pollCalls() {
         if (calls.isEmpty() || context == null || stopped != null) return
         for (call in calls.toList()) {
-            val answer = call("poll", call.id) as String?
+            val answer = if (call.holdsReply) null else answerOrPending({ call("poll", call.id) as String? }) {
+                Log.w(TAG, "Native Android core poll failed method=${call.method} error=${it.javaClass.simpleName}")
+            }
             if (answer != null) {
                 calls.remove(call)
                 traced("core:${call.method}") { finish(call, JSONObject(answer)) }
@@ -1181,26 +1247,44 @@ class CoreHost(
     }
 
 
-    private fun cancelExpired(call: Call): Boolean {
+    private fun cancelExpired(call: Call): String? {
         call("cancel", call.id)
-        return pumpUntil(call.id, DRAIN_MS) != null
+        return pumpUntil(call.id, DRAIN_MS)
     }
 
 
-    private fun resumeAfterExpiry(call: Call) {
+    private fun resumeAfterExpiry(call: Call, drained: String) {
+        settleTimedOut(call, drained)
+        resumeHostCalls()
+        try {
+            call.done.complete(replyValue(drainedReply(call.method, drained, journaled = call.entry != null)))
+        } catch (timedOut: TimedOut) {
+            call.done.completeExceptionally(timedOut)
+        }
+    }
+
+
+    private fun resumeHostCalls() {
         checkNotNull(context).globalObject.getJSFunction("__resumeHostCalls").call()
         schedulePump()
-        call.done.completeExceptionally(IllegalStateException("Core ${call.method} timed out"))
     }
 
 
     private fun stopAfterExpiry(call: Call, failure: Throwable?) {
-        val reason = "Core host stopped: ${call.method} did not end after its deadline"
-        stopped = reason
-        Log.w(TAG, "Native Android core host stopped after a deadline releaseCheck=v1.4.0/android-core-expire-stop " +
-            "method=${call.method} cause=${failure?.javaClass?.simpleName ?: "drain-timeout"}")
-        call.done.completeExceptionally(IllegalStateException(reason))
+        call.done.completeExceptionally(stopAfterDeadline(call.method, failure))
         closeOnEngine()
+    }
+
+
+    private fun stopAfterDeadline(method: String, failure: Throwable?): IllegalStateException {
+        val reason = "Core host stopped: $method did not end after its deadline"
+        stopped = reason
+        stoppedInProcess = true
+        val cause = failure?.javaClass?.simpleName ?: "drain-timeout"
+        Log.w(TAG, "Native Android core host stopped after a deadline releaseCheck=v1.4.0/android-core-expire-stop method=$method cause=$cause")
+        runCatching { stopRecord.save(method, cause) }
+        onEvent?.invoke(JSONObject().put("type", "hostStopped").put("message", reason).toString())
+        return IllegalStateException(reason)
     }
 
 
@@ -1284,26 +1368,19 @@ class CoreHost(
 
     private fun answer(method: String, args: Array<out Any?>, deadlineMs: Long): JSONObject = traced("core:$method") {
         val id = call(method, *args) as String
-        val answer = pumpUntil(id, deadlineMs) ?: run {
-
-
-            call("cancel", id)
-            if (pumpUntil(id, DRAIN_MS) == null) {
-                val reason = "Core host stopped: $method did not end after its deadline"
-                stopped = reason
-                Log.e(TAG, reason)
+        val answer = pumpUntil(id, deadlineMs)?.let(::JSONObject) ?: run {
+            var stop: IllegalStateException? = null
+            val drained = drainOrStop({ call("cancel", id); pumpUntil(id, DRAIN_MS) }, { resumeHostCalls() }) {
+                stop = stopAfterDeadline(method, it)
                 closeOnEngine()
-                throw IllegalStateException(reason)
             }
-            checkNotNull(context).globalObject.getJSFunction("__resumeHostCalls").call()
-            schedulePump()
-            throw IllegalStateException("Core $method timed out")
+            drainedReply(method, drained ?: throw checkNotNull(stop), journaled = method in WriteJournal.WRITES && !WriteJournal.unjournaled(method, args.toList()))
         }
 
         settleWatched()
         pollCalls()
         schedulePump()
-        JSONObject(answer)
+        answer
     }
 
     private fun JSONObject.error(): String? = if (getBoolean("ok")) null else getString("error")
@@ -1312,7 +1389,7 @@ class CoreHost(
     private fun resumeActivation() {
 
         val result = answer("resumeActivation", emptyArray(), sized(OPERATION_DEADLINE_MS, libraryFileBytes()))
-        if (!result.getBoolean("ok")) throw IllegalStateException(result.getString("error"))
+        if (!result.getBoolean("ok")) throw coreRefusal(result)
         activationOwed = false
         Log.i(TAG, "Native Android recovery boot activation resumed")
     }
@@ -1434,6 +1511,9 @@ class CoreHost(
         task.get()
     }
 }
+
+
+internal fun holdsReply(property: String): Boolean = property == "1"
 
 
 fun debugProperty(name: String): String {

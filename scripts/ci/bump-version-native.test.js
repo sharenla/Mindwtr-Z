@@ -19,7 +19,7 @@ const write = (root, file, text) => {
 const sandbox = (nativeVersion, rnCode) => {
   const root = mkdtempSync(join(tmpdir(), "bump-version-native-"));
   dirs.push(root);
-  for (const file of ["scripts/bump-version.sh", "scripts/update-versions.js", "scripts/ci/android-version-code-policy.js", "scripts/ci/rn-release-allowed.sh"]) {
+  for (const file of ["scripts/bump-version.sh", "scripts/update-versions.js", "scripts/ci/android-version-code-policy.js"]) {
     mkdirSync(dirname(join(root, file)), { recursive: true });
     copyFileSync(join(repo, file), join(root, file));
   }
@@ -44,23 +44,18 @@ test("bump-version writes the native versionName and a higher native versionCode
   const root = sandbox("versionName=1.4.0-rc.1\nversionCode=177\n", 162);
   const rc = bump(root, "v1.4.0-rc.2");
   expect(rc.status).toBe(0);
-  expect(rnCode(root)).toBe(163);
+  expect(rnCode(root)).toBe(162);
   expect(nativeVersion(root)).toBe("versionName=1.4.0-rc.2\nversionCode=178\n");
   const stable = bump(root, "1.4.0");
   expect(stable.status).toBe(0);
   expect(nativeVersion(root)).toBe("versionName=1.4.0\nversionCode=179\n");
 });
 
-test("bump-version keeps the native code 15 above the React Native code", () => {
+test("bump-version leaves React Native's app.json versionCode alone and ignores it for the native code", () => {
   const root = sandbox("versionName=1.4.0-rc.1\nversionCode=177\n", 170);
   expect(bump(root, "1.4.1").status).toBe(0);
-  expect(nativeVersion(root)).toBe("versionName=1.4.1\nversionCode=186\n");
-});
-
-test("a React Native version bump leaves the native version alone", () => {
-  const root = sandbox("versionName=1.4.0-rc.1\nversionCode=177\n", 161);
-  expect(bump(root, "1.3.10").status).toBe(0);
-  expect(nativeVersion(root)).toBe("versionName=1.4.0-rc.1\nversionCode=177\n");
+  expect(nativeVersion(root)).toBe("versionName=1.4.1\nversionCode=178\n");
+  expect(rnCode(root)).toBe(170);
 });
 
 test("the 1.4.0 bump clears production 161 and rc.2 178 by one, even when given the RC code", () => {
@@ -68,7 +63,7 @@ test("the 1.4.0 bump clears production 161 and rc.2 178 by one, even when given 
     const root = sandbox("versionName=1.4.0-rc.2\nversionCode=178\n", 163);
     expect(bump(root, "1.4.0", { ANDROID_REMOTE_MAX_VERSION_CODE: playMax }).status).toBe(0);
     expect(nativeVersion(root)).toBe("versionName=1.4.0\nversionCode=179\n");
-    expect(rnCode(root)).toBe(164);
+    expect(rnCode(root)).toBe(163);
   }
 });
 

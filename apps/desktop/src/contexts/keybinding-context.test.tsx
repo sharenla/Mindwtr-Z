@@ -1,13 +1,14 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
 import { render, fireEvent, waitFor } from '@testing-library/react';
 import { useCallback, useEffect, useState } from 'react';
 import { useTaskStore } from '@mindwtr/core';
 import type { Task, TaskStatus } from '@mindwtr/core';
 import { LanguageProvider } from './language-context';
 import { useTaskListScope } from '../components/views/list/task-list-scope';
-import { KeybindingProvider } from './keybinding-context';
-import { useKeybindings } from './keybinding-context';
+import { KeybindingProvider, TOGGLE_PROJECTS_PANEL_EVENT } from './keybinding-context';
+import { useKeybindings, type SelectionTarget } from './keybinding-context';
 import { useUiStore } from '../store/ui-store';
+import { clearUndoableAction, registerUndoableAction, takeUndoableAction } from '../lib/undo-registry';
 import { AREA_FILTER_ALL } from '@mindwtr/core';
 import {
     GLOBAL_QUICK_ADD_SHORTCUT_ALTERNATE_N,
@@ -71,7 +72,7 @@ const shortcutRuntimeCases = [
     shortcutLabel: shortcutCase.label,
 })));
 
-const DummyList = ({ focusAddInput, openSelected, setStatusSelected }: { focusAddInput?: () => boolean; openSelected?: () => void; setStatusSelected?: (status: string) => void } = {}) => {
+const DummyList = ({ focusAddInput, openSelected, setStatusSelected, editSelected, toggleDoneSelected }: { focusAddInput?: () => boolean; openSelected?: () => void; setStatusSelected?: (status: string) => void; editSelected?: () => void; toggleDoneSelected?: () => void } = {}) => {
     const { registerTaskListScope } = useKeybindings();
     const [selectedIndex, setSelectedIndex] = useState(0);
     const ids = ['1', '2'];
@@ -94,15 +95,15 @@ const DummyList = ({ focusAddInput, openSelected, setStatusSelected }: { focusAd
             selectPrev,
             selectFirst,
             selectLast,
-            editSelected: vi.fn(),
+            editSelected: editSelected ?? vi.fn(),
             openSelected,
-            toggleDoneSelected: vi.fn(),
+            toggleDoneSelected: toggleDoneSelected ?? vi.fn(),
             deleteSelected: vi.fn(),
             setStatusSelected,
             focusAddInput,
         });
         return () => registerTaskListScope(null);
-    }, [focusAddInput, openSelected, registerTaskListScope, selectNext, selectPrev, selectFirst, selectLast, setStatusSelected]);
+    }, [editSelected, focusAddInput, openSelected, registerTaskListScope, selectNext, selectPrev, selectFirst, selectLast, setStatusSelected, toggleDoneSelected]);
 
     return (
         <div>
@@ -114,6 +115,8 @@ const DummyList = ({ focusAddInput, openSelected, setStatusSelected }: { focusAd
         </div>
     );
 };
+
+const realTaskStore = useTaskStore.getState();
 
 const scopedTask = (id: string): Task => ({
     id,
@@ -294,6 +297,9 @@ const ProjectAndTaskScopes = ({
                     Project 1
                     <button type="button" data-project-selection-ignore="true">Drag</button>
                 </div>
+                <ul>
+                    <li><button type="button" data-project-selection-ignore="true">Listed task</button></li>
+                </ul>
             </div>
             <button type="button" data-sidebar-section-toggle>More</button>
             </nav>
@@ -367,6 +373,8 @@ describe('KeybindingProvider (vim)', () => {
 
         fireEvent.keyDown(window, { key: '?' });
         expect(queryByRole('dialog')).not.toBeNull();
+        expect(queryByRole('combobox')).toHaveFocus();
+        expect(queryByRole('combobox')).toHaveValue('');
 
         fireEvent.keyDown(window, { key: '?' });
         await waitFor(() => expect(queryByRole('dialog')).toBeNull());
@@ -619,6 +627,37 @@ describe('KeybindingProvider (vim)', () => {
         window.removeEventListener('mindwtr:quick-add', quickAddListener);
     });
 
+    it('toggles the projects panel with Ctrl+Shift+B only in Projects', () => {
+        const onToggle = vi.fn();
+        window.addEventListener(TOGGLE_PROJECTS_PANEL_EVENT, onToggle);
+        const originalUpdateSettings = useTaskStore.getState().updateSettings;
+        const updateSettings = vi.fn().mockResolvedValue(undefined);
+        useTaskStore.setState({ updateSettings });
+        const { rerender } = render(
+            <LanguageProvider>
+                <KeybindingProvider currentView="projects" onNavigate={vi.fn()}>
+                    <DummyList />
+                </KeybindingProvider>
+            </LanguageProvider>
+        );
+
+        fireEvent.keyDown(window, { key: 'B', code: 'KeyB', ctrlKey: true, shiftKey: true });
+        expect(onToggle).toHaveBeenCalledTimes(1);
+        expect(updateSettings).not.toHaveBeenCalled();
+
+        rerender(
+            <LanguageProvider>
+                <KeybindingProvider currentView="inbox" onNavigate={vi.fn()}>
+                    <DummyList />
+                </KeybindingProvider>
+            </LanguageProvider>
+        );
+        fireEvent.keyDown(window, { key: 'B', code: 'KeyB', ctrlKey: true, shiftKey: true });
+        expect(onToggle).toHaveBeenCalledTimes(1);
+        window.removeEventListener(TOGGLE_PROJECTS_PANEL_EVENT, onToggle);
+        useTaskStore.setState({ updateSettings: originalUpdateSettings });
+    });
+
     it('opens settings with Cmd+,', () => {
         const onNavigate = vi.fn();
         render(
@@ -667,6 +706,23 @@ describe('KeybindingProvider (vim)', () => {
         press();
 
         expect(onNavigate).toHaveBeenCalledWith('trash');
+    });
+
+    it('goes back with Alt+Left while the task editor pane is open beside the list', () => {
+        useUiStore.setState({ editingTaskId: 'task-123', editorPane: { taskId: 'task-123', inboxSession: false } });
+        const onNavigateHistory = vi.fn();
+        render(
+            <LanguageProvider>
+                <KeybindingProvider currentView="inbox" onNavigate={vi.fn()} onNavigateHistory={onNavigateHistory}>
+                    <DummyList />
+                </KeybindingProvider>
+            </LanguageProvider>
+        );
+
+        fireEvent.keyDown(document.body, { key: 'ArrowLeft', altKey: true });
+
+        expect(onNavigateHistory).toHaveBeenCalledWith(-1, 'keyboard');
+        useUiStore.setState({ editingTaskId: null, editorPane: null });
     });
 
     it('dispatches global edit cancel on Escape while editing', () => {
@@ -1245,13 +1301,16 @@ describe('KeybindingProvider (vim)', () => {
             </LanguageProvider>
         );
 
-        const dragHandle = document.querySelector('[data-project-selection-ignore="true"]') as HTMLButtonElement;
-        dragHandle.focus();
-        ['ArrowDown', 'j', ' ', 'e'].forEach((key) => fireEvent.keyDown(dragHandle, { key }));
+        const controls = document.querySelectorAll<HTMLElement>('[data-project-selection-ignore="true"]');
+        expect(controls).toHaveLength(2);
+        for (const control of controls) {
+            control.focus();
+            ['ArrowDown', 'j', ' ', 'e'].forEach((key) => fireEvent.keyDown(control, { key }));
 
-        expect(projectSpies.selectNext).not.toHaveBeenCalled();
-        expect(taskSpies.editSelected).not.toHaveBeenCalled();
-        expect(document.activeElement).toBe(dragHandle);
+            expect(projectSpies.selectNext).not.toHaveBeenCalled();
+            expect(taskSpies.editSelected).not.toHaveBeenCalled();
+            expect(document.activeElement).toBe(control);
+        }
     });
 
     it('ArrowRight focuses the selected task title, not the list container (#890)', () => {
@@ -1268,6 +1327,24 @@ describe('KeybindingProvider (vim)', () => {
         const toggles = document.querySelectorAll('[data-task-view-toggle]');
         expect(document.activeElement).toBe(toggles[0]);
         expect(document.activeElement).not.toBe(document.querySelector('[data-main-content]'));
+    });
+
+    it('leaves Left and Right to a focused Markdown table so it scrolls sideways (#1680)', () => {
+        render(
+            <LanguageProvider>
+                <KeybindingProvider currentView="inbox" onNavigate={vi.fn()}>
+                    <ListWithFocusSelected />
+                    <div data-markdown-table tabIndex={0}><table><tbody><tr><td>wide</td></tr></tbody></table></div>
+                </KeybindingProvider>
+            </LanguageProvider>
+        );
+        const frame = document.querySelector('[data-markdown-table]') as HTMLElement;
+        frame.focus();
+
+        const results = ['ArrowRight', 'ArrowLeft'].map((key) => fireEvent.keyDown(frame, { key }));
+
+        expect(results).toEqual([true, true]);
+        expect(document.activeElement).toBe(frame);
     });
 
     it('registered view: ArrowRight selects the first task and the next ArrowDown moves exactly one row (#890)', () => {
@@ -1395,6 +1472,35 @@ describe('KeybindingProvider (vim)', () => {
         expect(setStatusSelected).toHaveBeenCalledWith('next');
     });
 
+    it.each(['vim', 'emacs', 'standard'] as const)('sends the task to Reference with s then e in %s style, without editing or completing it (#1302)', (style) => {
+        const setStatusSelected = vi.fn();
+        const editSelected = vi.fn();
+        const toggleDoneSelected = vi.fn();
+        useTaskStore.setState((state) => ({
+            settings: {
+                ...state.settings,
+                keybindingStyle: style,
+            },
+        }));
+
+        render(
+            <LanguageProvider>
+                <KeybindingProvider currentView="inbox" onNavigate={vi.fn()}>
+                    <DummyList setStatusSelected={setStatusSelected} editSelected={editSelected} toggleDoneSelected={toggleDoneSelected} />
+                </KeybindingProvider>
+            </LanguageProvider>
+        );
+
+        (document.activeElement as HTMLElement | null)?.blur?.();
+        fireEvent.keyDown(window, { key: 's' });
+        fireEvent.keyDown(window, { key: 'e' });
+
+        expect(setStatusSelected).toHaveBeenCalledTimes(1);
+        expect(setStatusSelected).toHaveBeenCalledWith('reference');
+        expect(editSelected).not.toHaveBeenCalled();
+        expect(toggleDoneSelected).not.toHaveBeenCalled();
+    });
+
     it('finishes the status chord with a as archived instead of opening quick add', () => {
         const setStatusSelected = vi.fn();
         const quickAddListener = vi.fn();
@@ -1499,8 +1605,8 @@ describe('KeybindingProvider (vim)', () => {
     });
 
     it('moves the selected task with the status chord and offers undo', async () => {
-        const moveTask = vi.fn(async () => ({ success: true }));
         const showToast = vi.fn();
+        const tasks = [{ ...scopedTask('1'), boardOrder: 2 }, scopedTask('2')];
         useUiStore.setState({ showToast });
         useTaskStore.setState((state) => ({
             ...state,
@@ -1509,13 +1615,15 @@ describe('KeybindingProvider (vim)', () => {
                 keybindingStyle: 'vim',
                 undoNotificationsEnabled: true,
             },
-            moveTask,
+            moveTask: realTaskStore.moveTask,
+            updateTask: realTaskStore.updateTask,
+            _allTasks: tasks,
         }));
 
         render(
             <LanguageProvider>
                 <KeybindingProvider currentView="projects" onNavigate={vi.fn()}>
-                    <ScopedTaskList tasks={[scopedTask('1'), scopedTask('2')]} />
+                    <ScopedTaskList tasks={tasks} />
                 </KeybindingProvider>
             </LanguageProvider>
         );
@@ -1524,7 +1632,7 @@ describe('KeybindingProvider (vim)', () => {
         fireEvent.keyDown(window, { key: 's' });
 
         await waitFor(() => {
-            expect(moveTask).toHaveBeenCalledWith('1', 'someday');
+            expect(useTaskStore.getState()._tasksById.get('1')?.status).toBe('someday');
             expect(showToast).toHaveBeenCalledWith(
                 expect.any(String),
                 'info',
@@ -1535,7 +1643,7 @@ describe('KeybindingProvider (vim)', () => {
 
         const undoAction = showToast.mock.calls[0]?.[3];
         undoAction.onClick();
-        expect(moveTask).toHaveBeenCalledWith('1', 'next');
+        await waitFor(() => expect(useTaskStore.getState()._tasksById.get('1')).toMatchObject({ status: 'next', boardOrder: 2 }));
     });
 });
 
@@ -1732,6 +1840,67 @@ describe('KeybindingProvider (standard)', () => {
         expect(onNavigate).toHaveBeenCalledWith('next');
     });
 
+    describe.each(['vim', 'standard', 'emacs'] as const)('Today\'s Focus key in %s mode', (style) => {
+        const renderScopes = (currentView: string) => {
+            const taskSpies = createTaskActionSpies();
+            useTaskStore.setState((state) => ({ ...state, settings: { ...state.settings, keybindingStyle: style } }));
+            render(
+                <LanguageProvider>
+                    <KeybindingProvider currentView={currentView} onNavigate={vi.fn()}>
+                        <ProjectAndTaskScopes projectSpies={createProjectScopeSpies()} taskSpies={taskSpies} />
+                        <input aria-label="notes" />
+                    </KeybindingProvider>
+                </LanguageProvider>
+            );
+            (document.activeElement as HTMLElement | null)?.blur?.();
+            return taskSpies;
+        };
+
+        it('toggles the selected task with S', () => {
+            const taskSpies = renderScopes('inbox');
+
+            fireEvent.keyDown(window, { key: 'S', code: 'KeyS', shiftKey: true });
+
+            expect(taskSpies.toggleFocusSelected).toHaveBeenCalledTimes(1);
+            expect(taskSpies.setStatusSelected).not.toHaveBeenCalled();
+        });
+
+        it('keeps S for typing and for a started key sequence', () => {
+            const taskSpies = renderScopes('inbox');
+
+            fireEvent.keyDown(document.querySelector('input[aria-label="notes"]') as HTMLElement, { key: 'S', code: 'KeyS', shiftKey: true });
+            fireEvent.keyDown(window, { key: 's', code: 'KeyS' });
+            fireEvent.keyDown(window, { key: 'S', code: 'KeyS', shiftKey: true });
+            fireEvent.keyDown(window, { key: 's', code: 'KeyS' });
+            fireEvent.keyDown(window, { key: 'n', code: 'KeyN' });
+
+            expect(taskSpies.toggleFocusSelected).not.toHaveBeenCalled();
+            expect(taskSpies.setStatusSelected).toHaveBeenCalledTimes(1);
+            expect(taskSpies.setStatusSelected).toHaveBeenCalledWith('next');
+        });
+
+        it('works again after an abandoned key sequence', () => {
+            const taskSpies = renderScopes('inbox');
+            const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+
+            fireEvent.keyDown(window, { key: 'g', code: 'KeyG' });
+            now.mockReturnValue(1_701);
+            fireEvent.keyDown(window, { key: 'S', code: 'KeyS', shiftKey: true });
+            now.mockRestore();
+
+            expect(taskSpies.toggleFocusSelected).toHaveBeenCalledTimes(1);
+        });
+
+        it('leaves the task alone while a project is focused', () => {
+            const taskSpies = renderScopes('projects');
+
+            (document.querySelector('[data-project-id="project-1"]') as HTMLElement).focus();
+            fireEvent.keyDown(window, { key: 'S', code: 'KeyS', shiftKey: true });
+
+            expect(taskSpies.toggleFocusSelected).not.toHaveBeenCalled();
+        });
+    });
+
     it('moves a focused project with standard keys without invoking task actions', () => {
         const projectSpies = createProjectScopeSpies();
         const taskSpies = createTaskActionSpies();
@@ -1800,5 +1969,281 @@ describe('KeybindingProvider (standard)', () => {
         fireEvent.keyDown(window, { key: 'z' });
 
         expect(restoreTask).toHaveBeenCalledWith('1');
+    });
+});
+
+describe('KeybindingProvider redo', () => {
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const armRedo = async () => {
+        const redo = vi.fn(async () => ({ success: true }));
+        registerUndoableAction(async () => ({ success: true }), { taskIds: [], redo });
+        takeUndoableAction()?.();
+        await settle();
+        return redo;
+    };
+    const renderStyle = (style: 'vim' | 'emacs' | 'standard') => {
+        useTaskStore.setState((state) => ({ settings: { ...state.settings, keybindingStyle: style } }));
+        return render(
+            <LanguageProvider>
+                <KeybindingProvider currentView="inbox" onNavigate={vi.fn()}>
+                    <DummyList />
+                    <input aria-label="Field" />
+                </KeybindingProvider>
+            </LanguageProvider>
+        );
+    };
+
+    beforeEach(() => clearUndoableAction());
+
+    it.each([
+        ['vim', { ctrlKey: true }],
+        ['emacs', { ctrlKey: true }],
+        ['standard', { ctrlKey: true }],
+        ['standard', { metaKey: true }],
+    ] as const)('redoes with Shift+Z and the primary modifier in %s style', async (style, modifier) => {
+        renderStyle(style);
+        const redo = await armRedo();
+
+        const handled = !fireEvent.keyDown(window, { key: 'Z', code: 'KeyZ', shiftKey: true, ...modifier });
+        await settle();
+
+        expect(handled).toBe(true);
+        expect(redo).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves Ctrl+Shift+Z to a text field', async () => {
+        const { getByLabelText } = renderStyle('standard');
+        const redo = await armRedo();
+        const field = getByLabelText('Field');
+        field.focus();
+
+        fireEvent.keyDown(field, { key: 'Z', code: 'KeyZ', shiftKey: true, ctrlKey: true });
+        await settle();
+
+        expect(redo).not.toHaveBeenCalled();
+    });
+
+    it('undoes with u in Vim style only', () => {
+        renderStyle('vim');
+        const undo = vi.fn();
+        registerUndoableAction(undo);
+
+        fireEvent.keyDown(window, { key: 'u' });
+
+        expect(undo).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not undo with u in Standard style', () => {
+        renderStyle('standard');
+        const undo = vi.fn();
+        registerUndoableAction(undo);
+
+        fireEvent.keyDown(window, { key: 'u' });
+
+        expect(undo).not.toHaveBeenCalled();
+    });
+
+    it('redoes with Ctrl+R in Vim style and never lets it reload the window', async () => {
+        renderStyle('vim');
+        expect(fireEvent.keyDown(window, { key: 'r', code: 'KeyR', ctrlKey: true })).toBe(false);
+        const redo = await armRedo();
+
+        expect(fireEvent.keyDown(window, { key: 'r', code: 'KeyR', ctrlKey: true })).toBe(false);
+        await settle();
+
+        expect(redo).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps Vim Ctrl+R from reloading inside a text field without redoing there', async () => {
+        const { getByLabelText } = renderStyle('vim');
+        const redo = await armRedo();
+        const field = getByLabelText('Field');
+        field.focus();
+
+        expect(fireEvent.keyDown(field, { key: 'r', code: 'KeyR', ctrlKey: true })).toBe(false);
+        await settle();
+
+        expect(redo).not.toHaveBeenCalled();
+    });
+
+    it('leaves Ctrl+R alone in Standard style', () => {
+        renderStyle('standard');
+
+        expect(fireEvent.keyDown(window, { key: 'r', code: 'KeyR', ctrlKey: true })).toBe(true);
+    });
+});
+
+describe('KeybindingProvider keyboard multi-select', () => {
+    type SelectionSpies = {
+        selectNext: Mock<() => void>;
+        selectPrev: Mock<() => void>;
+        selectFirst: Mock<() => void>;
+        selectLast: Mock<() => void>;
+        extendSelection: Mock<(target: SelectionTarget) => void>;
+        startRangeSelection: Mock<() => void>;
+        selectAll: Mock<() => boolean>;
+        clearSelection: Mock<() => boolean>;
+    };
+    let hasSelection = false;
+    const spies = (): SelectionSpies => ({
+        selectNext: vi.fn(),
+        selectPrev: vi.fn(),
+        selectFirst: vi.fn(),
+        selectLast: vi.fn(),
+        extendSelection: vi.fn((_target: SelectionTarget) => { hasSelection = true; }),
+        startRangeSelection: vi.fn(() => { hasSelection = true; }),
+        selectAll: vi.fn(() => { hasSelection = true; return true; }),
+        clearSelection: vi.fn(() => { const had = hasSelection; hasSelection = false; return had; }),
+    });
+    const SelectionList = ({ scope }: { scope: SelectionSpies }) => {
+        const { registerTaskListScope } = useKeybindings();
+        useEffect(() => {
+            registerTaskListScope({
+                kind: 'taskList',
+                ...scope,
+                hasSelection: () => hasSelection,
+                editSelected: vi.fn(),
+                toggleDoneSelected: vi.fn(),
+                deleteSelected: vi.fn(),
+            });
+            return () => registerTaskListScope(null);
+        }, [registerTaskListScope, scope]);
+        return <input aria-label="Field" />;
+    };
+    const renderStyle = (style: 'vim' | 'emacs' | 'standard', scope: SelectionSpies) => {
+        useTaskStore.setState((state) => ({ settings: { ...state.settings, keybindingStyle: style } }));
+        return render(
+            <LanguageProvider>
+                <KeybindingProvider currentView="inbox" onNavigate={vi.fn()}>
+                    <SelectionList scope={scope} />
+                </KeybindingProvider>
+            </LanguageProvider>
+        );
+    };
+
+    beforeEach(() => { hasSelection = false; });
+
+    it.each(['vim', 'emacs', 'standard'] as const)('extends the selection with Shift+Up and Shift+Down in %s style', (style) => {
+        const scope = spies();
+        renderStyle(style, scope);
+
+        fireEvent.keyDown(window, { key: 'ArrowDown', shiftKey: true });
+        fireEvent.keyDown(window, { key: 'ArrowUp', shiftKey: true });
+
+        expect(scope.extendSelection.mock.calls).toEqual([['next'], ['prev']]);
+        expect(scope.selectNext).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ['vim', { ctrlKey: true }],
+        ['emacs', { ctrlKey: true }],
+        ['standard', { metaKey: true }],
+    ] as const)('selects all tasks with the primary modifier and A in %s style', (style, modifier) => {
+        const scope = spies();
+        renderStyle(style, scope);
+
+        expect(fireEvent.keyDown(window, { key: 'a', code: 'KeyA', ...modifier })).toBe(false);
+
+        expect(scope.selectAll).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves Ctrl+A, Shift+Down and V to a text field', () => {
+        const scope = spies();
+        const { getByLabelText } = renderStyle('vim', scope);
+        const field = getByLabelText('Field');
+        field.focus();
+
+        fireEvent.keyDown(field, { key: 'a', code: 'KeyA', ctrlKey: true });
+        fireEvent.keyDown(field, { key: 'ArrowDown', shiftKey: true });
+        fireEvent.keyDown(field, { key: 'V', shiftKey: true });
+
+        expect(scope.selectAll).not.toHaveBeenCalled();
+        expect(scope.extendSelection).not.toHaveBeenCalled();
+        expect(scope.startRangeSelection).not.toHaveBeenCalled();
+    });
+
+    it('runs a Vim line-wise visual selection with V, j, k, gg, G and Esc', () => {
+        const scope = spies();
+        renderStyle('vim', scope);
+
+        fireEvent.keyDown(window, { key: 'V', shiftKey: true });
+        fireEvent.keyDown(window, { key: 'j' });
+        fireEvent.keyDown(window, { key: 'k' });
+        fireEvent.keyDown(window, { key: 'G', shiftKey: true });
+        fireEvent.keyDown(window, { key: 'g' });
+        fireEvent.keyDown(window, { key: 'g' });
+
+        expect(scope.startRangeSelection).toHaveBeenCalledTimes(1);
+        expect(scope.extendSelection.mock.calls).toEqual([['next'], ['prev'], ['last'], ['first']]);
+        expect(scope.selectNext).not.toHaveBeenCalled();
+
+        fireEvent.keyDown(window, { key: 'Escape' });
+        fireEvent.keyDown(window, { key: 'j' });
+
+        expect(scope.clearSelection).toHaveBeenCalledTimes(1);
+        expect(scope.selectNext).toHaveBeenCalledTimes(1);
+    });
+
+    it('ends Vim visual mode when the selection is gone', () => {
+        const scope = spies();
+        renderStyle('vim', scope);
+
+        fireEvent.keyDown(window, { key: 'V', shiftKey: true });
+        hasSelection = false;
+        fireEvent.keyDown(window, { key: 'j' });
+
+        expect(scope.selectNext).toHaveBeenCalledTimes(1);
+        expect(scope.extendSelection).not.toHaveBeenCalled();
+    });
+
+    it('keeps Shift+J free for moving tasks', () => {
+        const scope = spies();
+        renderStyle('vim', scope);
+
+        fireEvent.keyDown(window, { key: 'V', shiftKey: true });
+        fireEvent.keyDown(window, { key: 'J', shiftKey: true });
+
+        expect(scope.extendSelection).not.toHaveBeenCalled();
+        expect(scope.selectNext).not.toHaveBeenCalled();
+    });
+
+    it('Esc in the list clears the selection before it closes the editor pane', () => {
+        const cancel = vi.fn();
+        window.addEventListener('mindwtr:cancel-task-edit', cancel);
+        useUiStore.setState({ editingTaskId: 'pane-task', editorPane: { taskId: 'pane-task', inboxSession: false } });
+        const scope = spies();
+        renderStyle('standard', scope);
+        const paneField = document.createElement('input');
+        const paneElement = document.createElement('aside');
+        paneElement.setAttribute('data-task-editor-pane', '');
+        paneElement.appendChild(paneField);
+        document.body.appendChild(paneElement);
+
+        fireEvent.keyDown(window, { key: 'ArrowDown', shiftKey: true });
+        fireEvent.keyDown(window, { key: 'Escape' });
+        expect(scope.clearSelection).toHaveBeenCalledTimes(1);
+        expect(cancel).not.toHaveBeenCalled();
+
+        fireEvent.keyDown(window, { key: 'Escape' });
+        expect(cancel).toHaveBeenCalledTimes(1);
+
+        hasSelection = true;
+        fireEvent.keyDown(paneField, { key: 'Escape' });
+        expect(cancel).toHaveBeenCalledTimes(2);
+        expect(hasSelection).toBe(true);
+
+        paneElement.remove();
+        window.removeEventListener('mindwtr:cancel-task-edit', cancel);
+        useUiStore.setState({ editingTaskId: null, editorPane: null });
+    });
+
+    it.each(['emacs', 'standard'] as const)('clears the selection with Esc in %s style', (style) => {
+        const scope = spies();
+        renderStyle(style, scope);
+
+        fireEvent.keyDown(window, { key: 'ArrowDown', shiftKey: true });
+        expect(fireEvent.keyDown(window, { key: 'Escape' })).toBe(false);
+
+        expect(scope.clearSelection).toHaveBeenCalledTimes(1);
     });
 });

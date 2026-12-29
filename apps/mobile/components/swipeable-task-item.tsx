@@ -19,6 +19,7 @@ import {
     resolveTaskRowLookup,
     shallow,
     tFallback,
+    reopenTask,
     undoTaskCompletion,
     useTaskStore,
 } from '@mindwtr/core';
@@ -341,7 +342,8 @@ function SwipeableTaskItemInner({
         t,
         selectionMode,
         interactionDisabled,
-    }), [interactionDisabled, selectionMode, t, task.isFocusedToday, task.status]);
+        rowShowsFocusStar: canShowFocusToggle,
+    }), [canShowFocusToggle, interactionDisabled, selectionMode, t, task.isFocusedToday, task.status]);
     const [showStatusMenu, setShowStatusMenu] = useState(false);
     const [showDatesSheet, setShowDatesSheet] = useState(false);
     const [showDestinationPicker, setShowDestinationPicker] = useState(false);
@@ -631,6 +633,11 @@ function SwipeableTaskItemInner({
                 return;
             case 'delete':
                 handleDelete();
+                return;
+            case 'restore':
+                void settleStoreAction(() => reopenTask(task.id)).then((outcome) => {
+                    if (!outcome.ok) showActionFailure(outcome.message);
+                });
                 return;
             default:
                 if (action.status) handleStatusChange(action.status);

@@ -1,10 +1,11 @@
 #!/usr/bin/env bun
 import { createHash } from 'crypto';
-import { existsSync, readFileSync, realpathSync, statSync } from 'fs';
+import { existsSync, readFileSync, realpathSync, statSync, type Stats } from 'fs';
 import { basename, join } from 'path';
 import {
     applyCapturedProject,
     applyProjectLifecycleTransition,
+    areSameStoredRows,
     areSyncPayloadsEqual,
     buildCaptureTaskProps,
     buildHttpRemoteFileFingerprint,
@@ -16,6 +17,8 @@ import {
     filterProjectsBySearch,
     generateUUID,
     getNextProjectOrder,
+    getReferenceTaskFieldClears,
+    isSameStoredContent,
     isTaskFutureFocusCandidate,
     keepSyncedSettingsStamps,
     mergeAppDataWithStats,
@@ -31,9 +34,9 @@ import {
     planAppDataTaskUpdate,
     planAreaColorChange,
     planSectionMoveToProject,
-    repairMergedSyncReferences,
     resolveCaptureStatusForStart,
     resolveTaskFocusCreation,
+    resolveWaitingSince,
     selectFocusedCount,
     suppressLegacyTaskReminders,
     type Area,
@@ -46,6 +49,7 @@ import {
 import {
     getAuthFailureRateKey,
     getAuthFailureTokenRateKey,
+    AuthTokenConfigError,
     normalizeAllowedAuthTokens,
     parseBoolEnv,
     parseTrustedProxyIps,
@@ -114,7 +118,20 @@ import {
     writeCloudData,
 } from './server-data-cache';
 import { createRateLimiter } from './server-rate-limit';
-import { normalizeRequestPathname, withNamespace, type ServerConfig } from './server-request';
+import {
+    changeCloudDocument,
+    finalizeCloudDataForWrite,
+    finalizeWith,
+    FINALIZE_REJECT_INVALID_REST_WRITE,
+    type FinalizeCloudDataForWriteOptions,
+} from './server-document-change';
+import {
+    canonicalCloudRoute,
+    namespaceExists,
+    normalizeRequestPathname,
+    withNamespace,
+    type ServerConfig,
+} from './server-request';
 import {
     CALENDAR_FEED_PATH_PREFIX,
     calendarFeedResponse,
@@ -161,36 +178,6 @@ export const shouldLogCloudRequest = (
     || completion.status >= 400
     || completion.elapsedMs >= slowRequestMs
 );
-
-const STATIC_CLOUD_ROUTES = new Set([
-    '/',
-    '/health',
-    '/ready',
-    '/v1/areas',
-    '/v1/attachments/orphans',
-    '/v1/calendar/feed',
-    '/v1/capture',
-    '/v1/capture-tokens',
-    '/v1/data',
-    '/v1/projects',
-    '/v1/search',
-    '/v1/sections',
-    '/v1/tasks',
-]);
-
-export function canonicalCloudRoute(pathname: string): string {
-    if (STATIC_CLOUD_ROUTES.has(pathname)) return pathname;
-    const taskActionMatch = pathname.match(/^\/v1\/tasks\/[^/]+\/(complete|archive)$/);
-    if (taskActionMatch) return `/v1/tasks/:id/${taskActionMatch[1]}`;
-    if (/^\/v1\/tasks\/[^/]+$/.test(pathname)) return '/v1/tasks/:id';
-    if (/^\/v1\/projects\/[^/]+$/.test(pathname)) return '/v1/projects/:id';
-    if (/^\/v1\/sections\/[^/]+$/.test(pathname)) return '/v1/sections/:id';
-    if (/^\/v1\/areas\/[^/]+$/.test(pathname)) return '/v1/areas/:id';
-    if (/^\/v1\/capture-tokens\/[^/]+$/.test(pathname)) return '/v1/capture-tokens/:id';
-    if (/^\/v1\/calendar\/[^/]+\.ics$/.test(pathname)) return '/v1/calendar/:token';
-    if (pathname.startsWith('/v1/attachments/')) return '/v1/attachments/:path';
-    return 'unmatched';
-}
 
 const attachRequestId = (response: Response, requestId: string): void => {
     response.headers.set('X-Request-Id', requestId);
@@ -376,34 +363,6 @@ function parseBooleanQueryParam(searchParams: URLSearchParams, name: string): bo
     return { error: `Invalid ${name}` };
 }
 
-type FinalizeCloudDataForWriteOptions = {
-    rejectInvalidBeforeRepair?: boolean;
-};
-
-const FINALIZE_REJECT_INVALID_REST_WRITE: FinalizeCloudDataForWriteOptions = {
-    rejectInvalidBeforeRepair: true,
-};
-
-function finalizeCloudDataForWrite(
-    data: AppData,
-    nowIso: string,
-    options: FinalizeCloudDataForWriteOptions = {},
-): AppData | { error: Response } {
-    if (options.rejectInvalidBeforeRepair) {
-        const initialValidation = validateAppData(data);
-        if (!initialValidation.ok) {
-            return { error: errorResponse(initialValidation.error, 400) };
-        }
-    }
-    const repaired = repairMergedSyncReferences(data, nowIso);
-    const validated = validateAppData(repaired);
-    if (!validated.ok) {
-        return { error: errorResponse(validated.error, 400) };
-    }
-    return repaired;
-}
-
-
 type CloudEntity = {
     id: string;
     deletedAt?: string;
@@ -416,6 +375,7 @@ type EntityItemKey = 'task' | 'project' | 'section' | 'area';
 type WrappedEntityPatchResult<T extends CloudEntity> = {
     kind: 'entity-patch';
     entity: T;
+    unchanged?: boolean;
     afterDurableWrite?: () => void;
 };
 type EntityPatchResult<T extends CloudEntity> = T | WrappedEntityPatchResult<T>;
@@ -478,6 +438,17 @@ type EntityBodyResult =
     | { ok: false; response: Response };
 
 const isResponse = (value: unknown): value is Response => value instanceof Response;
+const logEmptyWriteSkipped = (operation: string): void => logInfo('Cloud skipped an empty write', {
+    releaseCheck: 'v1.4.1/cloud-empty-write-skipped',
+    operation,
+});
+const hasSameStoredRows = (before: AppData, after: AppData): boolean => (
+    areSameStoredRows(before.tasks, after.tasks)
+    && areSameStoredRows(before.projects, after.projects)
+    && areSameStoredRows(before.sections, after.sections)
+    && areSameStoredRows(before.areas, after.areas)
+    && isSameStoredContent(before.settings, after.settings)
+);
 const isWrappedEntityPatchResult = <T extends CloudEntity>(
     value: unknown,
 ): value is WrappedEntityPatchResult<T> => (
@@ -534,28 +505,22 @@ const handleEntityRoute = async <T extends CloudEntity>(
         const bodyResult = await readEntityObjectBody(req, context.maxBodyBytes, context.signal);
         if (!bodyResult.ok) return bodyResult.response;
 
-        return await context.withWriteLock(context.key, async () => {
-            throwIfRequestAborted(context.signal);
-            const dataResult = loadAppDataOrError(context.filePath);
-            if ('error' in dataResult) return dataResult.error;
-            const data = dataResult;
-            const nowIso = new Date().toISOString();
+        return await changeCloudDocument(context, finalizeWith(route.finalizeOptions), (data, nowIso) => {
             const entity = route.createEntity(bodyResult.body, data, nowIso);
-            if (isResponse(entity)) return entity;
+            if (isResponse(entity)) return { kind: 'refuse', response: entity };
             getEntityCollection(data, route).push(entity);
-            const finalized = finalizeCloudDataForWrite(data, nowIso, route.finalizeOptions);
-            if ('error' in finalized) return finalized.error;
-            throwIfRequestAborted(context.signal);
-            writeCloudData(context.filePath, finalized, {
-                assertStorageRoot: context.assertStorageRoot,
-            });
-            if (route.path === '/v1/tasks') {
-                logInfo('Cloud quick-add capture saved', {
-                    releaseCheck: 'v1.3.2/cloud-quick-add-capture',
-                });
-            }
-            const savedEntity = getEntityCollection(finalized, route).find((item) => item.id === entity.id) ?? entity;
-            return jsonResponse({ [route.itemKey]: savedEntity }, { status: 201 });
+            return {
+                kind: 'write',
+                afterDurableWrite: route.path === '/v1/tasks'
+                    ? () => logInfo('Cloud quick-add capture saved', {
+                        releaseCheck: 'v1.3.2/cloud-quick-add-capture',
+                    })
+                    : undefined,
+                respond: (finalized) => {
+                    const savedEntity = getEntityCollection(finalized, route).find((item) => item.id === entity.id) ?? entity;
+                    return jsonResponse({ [route.itemKey]: savedEntity }, { status: 201 });
+                },
+            };
         });
     }
 
@@ -578,49 +543,45 @@ const handleEntityRoute = async <T extends CloudEntity>(
         const bodyResult = await readEntityObjectBody(req, context.maxBodyBytes, context.signal);
         if (!bodyResult.ok) return bodyResult.response;
 
-        return await context.withWriteLock(context.key, async () => {
-            throwIfRequestAborted(context.signal);
-            const dataResult = loadAppDataOrError(context.filePath);
-            if ('error' in dataResult) return dataResult.error;
-            const data = dataResult;
+        return await changeCloudDocument(context, finalizeWith(route.finalizeOptions), (data, nowIso) => {
             const collection = getEntityCollection(data, route);
             const idx = collection.findIndex((item) => (
                 item.id === entityId
                 && (!item.deletedAt || route.canPatchDeletedEntity?.(bodyResult.body))
             ));
-            if (idx < 0) return errorResponse(`${route.label} not found`, 404);
+            if (idx < 0) return { kind: 'refuse', response: errorResponse(`${route.label} not found`, 404) };
             const ifMatch = req.headers.get('if-match');
             if (ifMatch !== null && !ifMatchAccepts(ifMatch, buildEntityEtag(route, collection[idx]))) {
-                return errorResponse('Entity changed; refresh and retry', 412);
+                return { kind: 'refuse', response: errorResponse('Entity changed; refresh and retry', 412) };
             }
-            const nowIso = new Date().toISOString();
+            const before = { ...data };
             const patchResult = route.patchEntity(bodyResult.body, collection[idx], data, nowIso);
-            if (isResponse(patchResult)) return patchResult;
+            if (isResponse(patchResult)) return { kind: 'refuse', response: patchResult };
             const wrappedPatchResult = isWrappedEntityPatchResult<T>(patchResult);
-            const updated = wrappedPatchResult ? patchResult.entity : patchResult as T;
-            collection[idx] = updated;
-            const finalized = finalizeCloudDataForWrite(data, nowIso, route.finalizeOptions);
-            if ('error' in finalized) return finalized.error;
-            throwIfRequestAborted(context.signal);
-            writeCloudData(context.filePath, finalized, {
-                assertStorageRoot: context.assertStorageRoot,
-            });
-            if (wrappedPatchResult) patchResult.afterDurableWrite?.();
-            const entity = getEntityCollection(finalized, route).find((item) => item.id === entityId);
-            return entityJsonResponse(route, entity!);
+            const unchanged = wrappedPatchResult
+                ? patchResult.unchanged
+                : isSameStoredContent(collection[idx], patchResult) && hasSameStoredRows(before, data);
+            if (unchanged) {
+                logEmptyWriteSkipped('patch');
+                return { kind: 'unchanged', response: entityJsonResponse(route, collection[idx]) };
+            }
+            collection[idx] = wrappedPatchResult ? patchResult.entity : patchResult as T;
+            return {
+                kind: 'write',
+                afterDurableWrite: wrappedPatchResult ? patchResult.afterDurableWrite : undefined,
+                respond: (finalized) => entityJsonResponse(
+                    route,
+                    getEntityCollection(finalized, route).find((item) => item.id === entityId)!,
+                ),
+            };
         });
     }
 
     if (req.method === 'DELETE') {
-        return await context.withWriteLock(context.key, async () => {
-            throwIfRequestAborted(context.signal);
-            const dataResult = loadAppDataOrError(context.filePath);
-            if ('error' in dataResult) return dataResult.error;
-            const data = dataResult;
+        return await changeCloudDocument(context, finalizeWith(route.finalizeOptions), (data, nowIso) => {
             const collection = getEntityCollection(data, route);
             const idx = collection.findIndex((item) => item.id === entityId && !item.deletedAt);
-            if (idx < 0) return errorResponse(`${route.label} not found`, 404);
-            const nowIso = new Date().toISOString();
+            if (idx < 0) return { kind: 'refuse', response: errorResponse(`${route.label} not found`, 404) };
             const existing = collection[idx];
             collection[idx] = {
                 ...existing,
@@ -629,13 +590,7 @@ const handleEntityRoute = async <T extends CloudEntity>(
                 rev: normalizeRevision(existing.rev) + 1,
                 revBy: CLOUD_API_REV_BY,
             };
-            const finalized = finalizeCloudDataForWrite(data, nowIso, route.finalizeOptions);
-            if ('error' in finalized) return finalized.error;
-            throwIfRequestAborted(context.signal);
-            writeCloudData(context.filePath, finalized, {
-                assertStorageRoot: context.assertStorageRoot,
-            });
-            return jsonResponse({ ok: true });
+            return { kind: 'write', respond: () => jsonResponse({ ok: true }) };
         });
     }
 
@@ -764,6 +719,9 @@ const ENTITY_ROUTES: Array<EntityRouteDefinition<any>> = [
                 archivedAt: effectiveStatus === 'archived' ? nowIso : undefined,
                 tags,
                 contexts,
+                ...(parsedStatus === 'reference'
+                    ? getReferenceTaskFieldClears(restProps.dueReminderLeadMinutes, restProps.startReminderLeadMinutes)
+                    : {}),
                 rev: 1,
                 revBy: CLOUD_API_REV_BY,
                 createdAt: nowIso,
@@ -794,6 +752,8 @@ const ENTITY_ROUTES: Array<EntityRouteDefinition<any>> = [
                     count: focusedCount + (focusDecision.outcome === 'focused' && !queued ? 1 : 0),
                 });
             }
+            const waitingSince = resolveWaitingSince(task.status, undefined, undefined, nowIso);
+            if (waitingSince) task.waitingSince = waitingSince;
             return task;
         },
         patchEntity: (bodyRecord, existing: Task, data, nowIso): EntityPatchResult<Task> | Response => {
@@ -842,6 +802,7 @@ const ENTITY_ROUTES: Array<EntityRouteDefinition<any>> = [
                 }
                 return errorResponse(planned.error, planned.code === 'not_found' ? 404 : 400);
             }
+            if (planned.unchanged) return { kind: 'entity-patch', entity: existing, unchanged: true };
             if (planned.focusOutcome !== 'unchanged') {
                 logInfo('Cloud task Focus write policy applied', {
                     releaseCheck: planned.focusOutcome === 'queued' ? 'v1.3.3/scheduled-focus-cloud-write' : 'v1.3.0/cloud-focus-write-parity',
@@ -1247,6 +1208,7 @@ type CloudServerOptions = {
     slowRequestMs?: number;
     requestCompletionSink?: (record: CloudRequestCompletion) => void;
     attachmentPathResolver?: typeof resolveAttachmentPath;
+    statDataDirectory?: (path: string) => Stats;
 };
 
 type CloudServerHandle = {
@@ -1255,6 +1217,8 @@ type CloudServerHandle = {
 };
 
 class CloudStorageUnavailableError extends Error {}
+
+const DATA_DIR_TIMESTAMP_TICK_MS = 20;
 
 export async function startCloudServer(options: CloudServerOptions = {}): Promise<CloudServerHandle> {
     const flags = parseArgs(process.argv.slice(2));
@@ -1275,6 +1239,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     const host = String(options.host ?? flags.host ?? process.env.HOST ?? '0.0.0.0');
     const dataDir = String(options.dataDir ?? process.env.MINDWTR_CLOUD_DATA_DIR ?? join(process.cwd(), 'data'));
     const attachmentPathResolver = options.attachmentPathResolver ?? resolveAttachmentPath;
+    const statDataDirectory = options.statDataDirectory ?? statSync;
 
     const windowMs = runtimeConfig.rateWindowMs;
     const maxPerWindow = runtimeConfig.rateMax;
@@ -1401,7 +1366,11 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
         logWarn('MINDWTR_CLOUD_TOKEN is deprecated; use MINDWTR_CLOUD_AUTH_TOKENS instead');
     }
     if (allowedAuthTokens) {
-        logInfo('token auth allowlist enabled', { allowedTokens: String(allowedAuthTokens.size) });
+        logInfo('token auth allowlist enabled', {
+            allowedTokens: String(allowedAuthTokens.size),
+            accounts: String(allowedAuthTokens.keys.size),
+            releaseCheck: 'v1.4.1/cloud-shared-account-tokens',
+        });
     } else {
         logInfo('token namespace mode enabled by explicit opt-in', {
             hint: 'set MINDWTR_CLOUD_AUTH_TOKENS to enforce a strict token allowlist',
@@ -1420,23 +1389,30 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
             });
         }
     }
-    if (!ensureWritableDir(dataDir)) {
-        throw new Error('Cloud data directory is not writable');
-    }
+    const writeProbeIntoDataDir = () => {
+        if (!ensureWritableDir(dataDir)) {
+            throw new Error('Cloud data directory is not writable');
+        }
+    };
+    writeProbeIntoDataDir();
     const initialDataDirRealPath = realpathSync(dataDir);
-    const initialDataDirStat = statSync(initialDataDirRealPath);
+    let initialDataDirStat = statDataDirectory(initialDataDirRealPath);
+    if (initialDataDirStat.birthtimeMs === initialDataDirStat.ctimeMs) {
+        await new Promise((resolve) => setTimeout(resolve, DATA_DIR_TIMESTAMP_TICK_MS));
+        writeProbeIntoDataDir();
+        initialDataDirStat = statDataDirectory(initialDataDirRealPath);
+    }
+    const dataDirBirthTimeUsed = initialDataDirStat.birthtimeMs > 0
+        && initialDataDirStat.birthtimeMs !== initialDataDirStat.ctimeMs;
     const isOriginalDataDirectory = (): boolean => {
         try {
             const currentRealPath = realpathSync(dataDir);
-            const currentStat = statSync(currentRealPath);
+            const currentStat = statDataDirectory(currentRealPath);
             return currentStat.isDirectory()
                 && currentRealPath === initialDataDirRealPath
                 && currentStat.dev === initialDataDirStat.dev
                 && currentStat.ino === initialDataDirStat.ino
-
-
-                && (initialDataDirStat.birthtimeMs <= 0
-                    || currentStat.birthtimeMs === initialDataDirStat.birthtimeMs);
+                && (!dataDirBirthTimeUsed || currentStat.birthtimeMs === initialDataDirStat.birthtimeMs);
         } catch {
             return false;
         }
@@ -1447,7 +1423,17 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
         }
     };
     logInfo('cloud data directory ready');
+    logInfo('cloud data directory identity', {
+        birthTime: dataDirBirthTimeUsed ? 'used' : 'ignored',
+        releaseCheck: 'v1.4.1/cloud-dir-identity',
+    });
     if (allowedAuthTokens) {
+        const entryWithoutAccount = allowedAuthTokens.groupedEntries.find(({ accountKey }) => !namespaceExists(dataDir, accountKey));
+        if (entryWithoutAccount) {
+            throw new AuthTokenConfigError(
+                `Auth token entry #${entryWithoutAccount.position} names an account that does not exist in the data directory. Check the account key (sha256 of the account's first token).`
+            );
+        }
         const { pruned: prunedFeedCount, failed: failedFeedCount } = pruneOrphanedCalendarFeeds(
             dataDir,
             allowedAuthTokens.keys
@@ -1549,12 +1535,13 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
                             const action = actionMatch[2];
                             const status: TaskStatus = action === 'archive' ? 'archived' : 'done';
 
-                            return await withRequestWriteLock(ctx.key, async () => {
-                                throwIfRequestAborted(requestAbortController.signal);
-                                const dataResult = loadAppDataOrError(ctx.filePath);
-                                if ('error' in dataResult) return dataResult.error;
-                                const data = dataResult;
-                                const nowIso = new Date().toISOString();
+                            return await changeCloudDocument({
+                                key: ctx.key,
+                                filePath: ctx.filePath,
+                                signal: requestAbortController.signal,
+                                assertStorageRoot,
+                                withWriteLock: withRequestWriteLock,
+                            }, finalizeWith(FINALIZE_REJECT_INVALID_REST_WRITE), (data, nowIso) => {
                                 const planned = planAppDataTaskUpdate({
                                     data,
                                     taskId,
@@ -1564,25 +1551,35 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
                                     now: new Date(),
                                 });
                                 if (!planned.ok) {
-                                    return errorResponse(
-                                        planned.error,
-                                        planned.code === 'not_found'
-                                            ? 404
-                                            : planned.code === 'focus_limit_refused'
-                                                ? 409
-                                                : 400,
-                                    );
+                                    return {
+                                        kind: 'refuse',
+                                        response: errorResponse(
+                                            planned.error,
+                                            planned.code === 'not_found'
+                                                ? 404
+                                                : planned.code === 'focus_limit_refused'
+                                                    ? 409
+                                                    : 400,
+                                        ),
+                                    };
+                                }
+                                if (planned.unchanged) {
+                                    logEmptyWriteSkipped(action);
+                                    return {
+                                        kind: 'unchanged',
+                                        response: jsonResponse({ task: data.tasks.find((item) => item.id === taskId) }),
+                                    };
                                 }
                                 data.tasks = planned.data.tasks;
                                 data.projects = planned.data.projects;
                                 data.sections = planned.data.sections;
                                 data.settings = planned.data.settings;
-                                const finalized = finalizeCloudDataForWrite(data, nowIso, FINALIZE_REJECT_INVALID_REST_WRITE);
-                                if ('error' in finalized) return finalized.error;
-                                const finalizedTask = finalized.tasks.find((item) => item.id === planned.updatedTask.id) || planned.updatedTask;
-                                throwIfRequestAborted(requestAbortController.signal);
-                                writeCloudData(ctx.filePath, finalized, { assertStorageRoot });
-                                return jsonResponse({ task: finalizedTask });
+                                return {
+                                    kind: 'write',
+                                    respond: (finalized) => jsonResponse({
+                                        task: finalized.tasks.find((item) => item.id === planned.updatedTask.id) || planned.updatedTask,
+                                    }),
+                                };
                             });
                         }
 
@@ -1653,12 +1650,13 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
                             maxTextBytes: maxBodyBytes,
                             abortSignal: requestAbortController.signal,
                             assertStorageRoot,
-                            withWriteLock: withRequestWriteLock,
-                            finalizeForWrite: (data, captureNowIso) => finalizeCloudDataForWrite(
-                                data,
-                                captureNowIso,
-                                FINALIZE_REJECT_INVALID_REST_WRITE,
-                            ),
+                            changeDocument: (plan, finalizeNowIso) => changeCloudDocument({
+                                key: ctx.key,
+                                filePath: ctx.filePath,
+                                signal: requestAbortController.signal,
+                                assertStorageRoot,
+                                withWriteLock: withRequestWriteLock,
+                            }, (data) => finalizeCloudDataForWrite(data, finalizeNowIso, FINALIZE_REJECT_INVALID_REST_WRITE), plan),
                         })
                     ), requestAbortController.signal);
                     if (captureResponse) return captureResponse;
@@ -1888,23 +1886,15 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
                 const calendarFeedToken = parseCalendarFeedPathToken(pathname);
                 if (calendarFeedToken) {
                     if (req.method !== 'GET') return errorResponse('Method not allowed', 405);
-                    const feedClientRateKey = getAuthFailureRateKey(req, {
-                        trustProxyHeaders,
-                        trustedProxyIps,
-                        requestIpAddress: getRequestIpAddress(req),
-                    });
-                    const feedClientRateLimitResponse = unauthRateLimiter.check(
-                        `ics-client:${feedClientRateKey}`,
-                        maxPerWindow,
-                    );
-                    if (feedClientRateLimitResponse) return feedClientRateLimitResponse;
-
-
                     const feedNamespaceKey = findCalendarFeedNamespace(dataDir, calendarFeedToken);
-
-
                     if (!feedNamespaceKey || (allowedAuthTokens && !allowedAuthTokens.keys.has(feedNamespaceKey))) {
-                        return errorResponse('Not found', 404);
+                        const feedClientRateKey = getAuthFailureRateKey(req, {
+                            trustProxyHeaders,
+                            trustedProxyIps,
+                            requestIpAddress: getRequestIpAddress(req),
+                        });
+                        return unauthRateLimiter.check(`ics-client:${feedClientRateKey}`, maxPerWindow)
+                            ?? errorResponse('Not found', 404);
                     }
                     const feedRateLimitResponse = unauthRateLimiter.check(
                         `ics:${tokenToKey(calendarFeedToken)}`,
@@ -2044,11 +2034,10 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
 }
 
 if (IS_MAIN_MODULE) {
-    startCloudServer().catch(() => {
-        logError('Failed to start server', {
-            failureClass: 'runtime',
-            failureCode: 'server_start_failed',
-        });
+    startCloudServer().catch((error: unknown) => {
+        logError('Failed to start server', error instanceof AuthTokenConfigError
+            ? { failureClass: 'validation', failureCode: 'server_start_failed', reason: error.message }
+            : { failureClass: 'runtime', failureCode: 'server_start_failed' });
         process.exit(1);
     });
 }

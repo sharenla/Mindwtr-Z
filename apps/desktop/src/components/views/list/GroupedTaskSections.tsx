@@ -1,9 +1,16 @@
 import type { ReactNode } from 'react';
 import type { Virtualizer } from '@tanstack/react-virtual';
-import { ChevronDown, ChevronRight, Plus } from 'lucide-react';
+import { ChevronDown, ChevronRight, type LucideIcon } from 'lucide-react';
 import type { Project, Task } from '@mindwtr/core';
 import { cn } from '../../../lib/utils';
 import type { TaskGroup } from './next-grouping';
+import { TaskGroupShowsContext } from '../../Task/task-group-shows-context';
+
+export type GroupHeaderAction = {
+    label: string;
+    icon: LucideIcon;
+    onSelect: () => void;
+};
 
 type GroupedTaskSectionsProps = {
     groups: TaskGroup[];
@@ -12,8 +19,7 @@ type GroupedTaskSectionsProps = {
     onToggleGroup?: (groupId: string) => void;
     collapsedGroupIds?: Set<string>;
     getSectionDomId?: (group: TaskGroup, index: number) => string | undefined;
-    onAddTaskToGroup?: (group: TaskGroup) => void;
-    addTaskLabel?: (group: TaskGroup) => string | undefined;
+    groupAction?: (group: TaskGroup) => GroupHeaderAction | undefined;
 
     renderProject?: (project: Project) => ReactNode;
 };
@@ -99,8 +105,7 @@ type GroupedTaskSectionHeaderProps = {
     controlsId?: string;
     onToggleGroup?: (groupId: string) => void;
     className?: string;
-    onAddTaskToGroup?: (group: TaskGroup) => void;
-    addTaskLabel?: (group: TaskGroup) => string | undefined;
+    groupAction?: (group: TaskGroup) => GroupHeaderAction | undefined;
 };
 
 
@@ -114,8 +119,7 @@ export function GroupedTaskSectionHeader({
     controlsId,
     onToggleGroup,
     className,
-    onAddTaskToGroup,
-    addTaskLabel,
+    groupAction,
 }: GroupedTaskSectionHeaderProps) {
     const collapsible = Boolean(onToggleGroup) && groupRowCount(group) > 0;
     const title = (
@@ -134,8 +138,9 @@ export function GroupedTaskSectionHeader({
         </span>
     );
 
-    const addLabel = addTaskLabel?.(group);
-    if (onAddTaskToGroup && addLabel) {
+    const action = groupAction?.(group);
+    if (action) {
+        const ActionIcon = action.icon;
         return (
             <div className={cn(
                 'flex items-center gap-2 border-b border-border/30 px-3 py-2 text-xs font-semibold uppercase tracking-wide',
@@ -148,18 +153,19 @@ export function GroupedTaskSectionHeader({
                         onClick={() => onToggleGroup?.(group.id)}
                         aria-expanded={!collapsed}
                         aria-controls={controlsId}
+                        data-fold-toggle={controlsId}
                         className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >{title}</button>
                 ) : <div className="min-w-0 flex-1">{title}</div>}
                 <span className="shrink-0 text-muted-foreground">{groupRowCount(group)}</span>
                 <button
                     type="button"
-                    onClick={() => onAddTaskToGroup(group)}
-                    aria-label={addLabel}
-                    title={addLabel}
+                    onClick={action.onSelect}
+                    aria-label={action.label}
+                    title={action.label}
                     className="shrink-0 rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                    <Plus className="h-4 w-4" aria-hidden="true" />
+                    <ActionIcon className="h-4 w-4" aria-hidden="true" />
                 </button>
             </div>
         );
@@ -171,6 +177,7 @@ export function GroupedTaskSectionHeader({
             onClick={() => onToggleGroup?.(group.id)}
             aria-expanded={!collapsed}
             aria-controls={controlsId}
+            data-fold-toggle={controlsId}
             className={cn(
                 'flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide transition-colors hover:bg-muted/30',
                 'focus:outline-none focus:ring-2 focus:ring-primary/30',
@@ -221,8 +228,7 @@ export function GroupedTaskList({
     collapsedGroupIds,
     onToggleGroup,
     getSectionDomId,
-    onAddTaskToGroup,
-    addTaskLabel,
+    groupAction,
     renderProject,
     flatRowClassName = 'pb-1.5',
 }: GroupedTaskListProps) {
@@ -257,8 +263,7 @@ export function GroupedTaskList({
                                     collapsed={row.collapsed}
                                     controlsId={row.controlsId}
                                     onToggleGroup={onToggleGroup}
-                                    onAddTaskToGroup={onAddTaskToGroup}
-                                    addTaskLabel={addTaskLabel}
+                                    groupAction={groupAction}
                                     className={cn(
                                         SECTION_HEADER_CARD,
                                         row.collapsed ? 'rounded-md' : 'rounded-t-md',
@@ -285,6 +290,7 @@ export function GroupedTaskList({
                         >
                             <div
                                 id={row?.kind === 'task' && row.isFirst ? row.controlsId : undefined}
+                                data-fold-member={row?.kind === 'task' ? row.controlsId : undefined}
                                 className={cn(row?.kind === 'task'
                                     ? [
                                         SECTION_CARD,
@@ -293,7 +299,9 @@ export function GroupedTaskList({
                                     ]
                                     : flatRowClassName)}
                             >
-                                {renderTask(task, row?.group)}
+                                <TaskGroupShowsContext.Provider value={row?.group.shows}>
+                                    {renderTask(task, row?.group)}
+                                </TaskGroupShowsContext.Provider>
                                 {!row && <div className="mx-3 mt-1 h-px bg-border/30" />}
                             </div>
                         </div>
@@ -311,8 +319,7 @@ export function GroupedTaskList({
                 onToggleGroup={onToggleGroup}
                 collapsedGroupIds={collapsedGroupIds}
                 getSectionDomId={getSectionDomId}
-                onAddTaskToGroup={onAddTaskToGroup}
-                addTaskLabel={addTaskLabel}
+                groupAction={groupAction}
                 renderProject={renderProject}
             />
         );
@@ -332,8 +339,7 @@ export function GroupedTaskSections({
     onToggleGroup,
     collapsedGroupIds,
     getSectionDomId,
-    onAddTaskToGroup,
-    addTaskLabel,
+    groupAction,
     renderProject,
 }: GroupedTaskSectionsProps) {
     const collapsible = Boolean(onToggleGroup);
@@ -349,13 +355,14 @@ export function GroupedTaskSections({
                             collapsed={collapsed}
                             controlsId={controlsId}
                             onToggleGroup={onToggleGroup}
-                            onAddTaskToGroup={onAddTaskToGroup}
-                            addTaskLabel={addTaskLabel}
+                            groupAction={groupAction}
                         />
                         {!collapsed && (
-                            <div id={controlsId} className="divide-y divide-border/30">
+                            <div id={controlsId} data-fold-member={controlsId} className="divide-y divide-border/30">
                                 <GroupProjects group={group} renderProject={renderProject} />
-                                {group.tasks.map((task) => renderTask(task, group))}
+                                <TaskGroupShowsContext.Provider value={group.shows}>
+                                    {group.tasks.map((task) => renderTask(task, group))}
+                                </TaskGroupShowsContext.Provider>
                             </div>
                         )}
                     </div>

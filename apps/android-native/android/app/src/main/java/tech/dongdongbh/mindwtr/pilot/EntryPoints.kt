@@ -47,7 +47,10 @@ internal fun settingsLinkOf(url: String?): SettingsLink? {
 }
 
 
-fun Intent.entryInput(): JSONObject? = runCatching {
+internal fun replayedFromRecents(flags: Int) = (flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+
+
+fun Intent.entryInput(): JSONObject? = if (replayedFromRecents(flags)) null else runCatching {
     fun JSONObject.extra(name: String, value: String?) = put(name, value ?: JSONObject.NULL)
 
 
@@ -70,6 +73,7 @@ fun Intent.entryInput(): JSONObject? = runCatching {
 
 private fun fileShare(uris: List<Uri>): JSONObject = JSONObject().put("kind", "files")
     .put("uris", JSONArray(uris.take(SharedFileStager.MAX_FILES).map { it.toString() }))
+    .put("skippedFiles", (uris.size - SharedFileStager.MAX_FILES).coerceIn(0, SharedFileStager.MAX_SKIPPED_FILES))
 
 
 class ContentSharedFileSource(private val context: Context) : SharedFileStager.Source {
@@ -167,7 +171,7 @@ class EntryRouter(private val shell: InboxViewModel, dir: File, private val stag
 
 
     val workOpen: Boolean get() = with(shell) {
-        !editorClean || processing?.hidden == false || capture != null || captureModal.open != null
+        editorHoldsEntries || processing?.hidden == false || capture != null || captureModal.open != null
             || menu.dialog != null || menu.focusControls.dialog != null || menu.calendar.composer != null || search?.saveName != null
             || menu.screen == MenuScreen.MindSweep
 
@@ -195,7 +199,8 @@ class EntryRouter(private val shell: InboxViewModel, dir: File, private val stag
             val (reply, view) = try {
                 val reply = if (staged == null) runtime.menuRead("entryPoint", entry.input) else runtime.attachmentRequest("prepareSharedFiles",
 
-                    JSONObject().put("requestId", entry.id).put("files", staged).put("text", JSONObject.NULL).put("subject", JSONObject.NULL).toString())
+                    JSONObject().put("requestId", entry.id).put("files", staged).put("text", JSONObject.NULL).put("subject", JSONObject.NULL)
+                        .put("skippedFiles", input.optInt("skippedFiles")).toString())
                 check(reply.getInt("version") == 1) { "Unsupported core contract" }
 
 
@@ -232,7 +237,7 @@ class EntryRouter(private val shell: InboxViewModel, dir: File, private val stag
         when (val outcome = lifecycle.failed(entry, message)) {
             is EntryLifecycle.Failure.Retry -> threads.later(outcome.delayMs) { pump() }
             is EntryLifecycle.Failure.Refused -> {
-                shell.showToast(null, outcome.notice, "warning")
+                shell.showToast(null, shell.userMessage(outcome.error), "warning")
                 lifecycle.dismissed(entry)
                 stager.discard(entry.id)
             }
@@ -258,6 +263,9 @@ class EntryRouter(private val shell: InboxViewModel, dir: File, private val stag
         if (!ready || locked || (workOpen && reply.optJSONObject("contextAutomation") == null)) {
             lifecycle.deferred(entry)
             return
+        }
+        if (!shell.editorClean && reply.optJSONObject("contextAutomation") == null) return shell.paneSettle.request(SettleGoal.Close, { lifecycle.deferred(entry) }) {
+            opened(entry, reply, view)
         }
         open(reply, view, runCatching { JSONObject(entry.input).optString("url").ifEmpty { null } }.getOrNull())
         lifecycle.opened(entry)

@@ -32,10 +32,24 @@ type UseTaskItemSubmitParams = {
     beginAttachmentSave: () => boolean;
     cancelAttachmentSaveBeforeStoreUpdate: () => void;
     settlePersistedAttachmentSave: (attachments: Attachment[]) => void;
+    onSubmitInFlightChange?: (inFlight: boolean) => void;
+    onSubmitWrite?: (stored: Partial<Task>) => void;
+    onDraftSaved?: (saved: Task) => void;
+    submitBlockedMessage?: string | null;
 };
 
 
-const saveDraftOnLatest = async (id: string, base: Task, patch: Partial<Task>, beforeWrite?: () => void) => {
+const storedValuesOf = (task: Task, updates: Partial<Task>): Partial<Task> => Object.fromEntries(
+    Object.keys(updates).map((field) => [field, task[field as keyof Task]]),
+) as Partial<Task>;
+
+const saveDraftOnLatest = async (
+    id: string,
+    base: Task,
+    patch: Partial<Task>,
+    beforeWrite?: () => void,
+    afterWrite?: (stored: Partial<Task>) => void,
+) => {
     let saved: Task | undefined;
     const result = await saveTaskDraftOntoLatest(id, base, patch, {
         write: async (taskId, updates): Promise<StoreActionResult> => {
@@ -44,6 +58,7 @@ const saveDraftOnLatest = async (id: string, base: Task, patch: Partial<Task>, b
                 ? await useTaskStore.getState().updateTask(taskId, updates)
                 : { success: true, id: taskId };
             saved = useTaskStore.getState()._tasksById.get(taskId);
+            if (saved) afterWrite?.(storedValuesOf(saved, updates));
             return written;
         },
     });
@@ -76,6 +91,10 @@ export function useTaskItemSubmit({
     beginAttachmentSave,
     cancelAttachmentSaveBeforeStoreUpdate,
     settlePersistedAttachmentSave,
+    onSubmitInFlightChange,
+    onSubmitWrite,
+    onDraftSaved,
+    submitBlockedMessage,
 }: UseTaskItemSubmitParams) {
     const trackInboxCompletion = useInboxCompletion();
 
@@ -86,6 +105,10 @@ export function useTaskItemSubmit({
     return useCallback((event?: React.FormEvent, options?: TaskItemSubmitOptions) => {
         event?.preventDefault();
         if (inFlightRef.current) return inFlightRef.current;
+        if (submitBlockedMessage) {
+            showToast(submitBlockedMessage, 'error');
+            return Promise.resolve({ success: false, error: submitBlockedMessage });
+        }
         if (isImportingFiles) return Promise.resolve(undefined);
         const generation = getAttachmentDraftGeneration?.();
         const isCurrent = () => generation === getAttachmentDraftGeneration?.();
@@ -133,7 +156,7 @@ export function useTaskItemSubmit({
                     outcome = await saveDraftOnLatest(task.id, base, patch, () => {
                         if (!isCurrent()) throw new Error('attachments.webUploadChanged');
                         retainWebAttachmentsBeforeStore?.(preparedAttachments ?? []);
-                    });
+                    }, onSubmitWrite);
                 } catch (error) {
                     if (!isCurrent()) return;
                     const message = webAttachmentUploadMessage(error, t);
@@ -163,11 +186,13 @@ export function useTaskItemSubmit({
                 }
                 const changedDuringSave = latestRef.current.draft !== latest.draft
                     || latestRef.current.editAttachments !== latest.editAttachments;
-                if (!options?.keepEditing && !changedDuringSave) {
+                if (!changedDuringSave && !options?.keepEditing) {
                     setIsEditing(false);
                     if (editingTaskId === task.id) {
                         setEditingTaskId(null);
                     }
+                } else if (!changedDuringSave && saved) {
+                    onDraftSaved?.(saved);
                 }
                 return result;
             };
@@ -178,7 +203,12 @@ export function useTaskItemSubmit({
             }
             return result;
         };
-        const running = operation().finally(() => { if (inFlightRef.current === running) inFlightRef.current = null; });
+        onSubmitInFlightChange?.(true);
+        const running = operation().finally(() => {
+            if (inFlightRef.current !== running) return;
+            inFlightRef.current = null;
+            onSubmitInFlightChange?.(false);
+        });
         inFlightRef.current = running;
         return running;
     }, [
@@ -200,5 +230,9 @@ export function useTaskItemSubmit({
         t,
         task,
         trackInboxCompletion,
+        onSubmitInFlightChange,
+        onSubmitWrite,
+        onDraftSaved,
+        submitBlockedMessage,
     ]);
 }

@@ -582,6 +582,11 @@ final class NativeTaskAttachmentDownloadTests: XCTestCase {
         XCTAssertTrue(log.contains("v1.3.5/ios-task-availability-consumers")); XCTAssertTrue(log.contains("availability-checkpoint"))
         XCTAssertFalse(log.contains("fixture-only")); XCTAssertFalse(log.contains(hostname)); XCTAssertFalse(log.contains("Kept dirty note"))
     }
+    func testTaskFileIsDownloadedAndSavedWhileTheSystemTouchesTheFileRecords() async throws {
+        let stop = AppFolderLayout.touchFileRecords(under: root); defer { stop() }
+        try await testPlaintextOwnedDownloadRetainsDirtyDraftAndSavedRowsThenColdSavePublishesExactlyOnce()
+    }
+
     func testSelfHostedTaskDownloadUsesBearerRetainsAuthorityAndColdSavePublishesOnce() async throws {
         try await seed(backend: "cloud"); let original = try rows(), settings = try Data(contentsOf: manifest)
         let live = host(); _ = try await live.start()
@@ -904,7 +909,8 @@ final class NativeTaskAttachmentDownloadTests: XCTestCase {
         try await seed(encrypted: true); let original = try rows(), settings = try Data(contentsOf: manifest)
         let faults = HostIOFaults(); var http: NativeHTTPJobs?, secrets: NativeSecretJobs?, crypto: NativeCryptoJobs?, fileJobs: NativeAttachmentFileJobs?
         faults.configureHTTPJobs = { http = $0 }; faults.configureSecretJobs = { secrets = $0 }; faults.configureCryptoJobs = { crypto = $0 }
-        var replacement: String?, mutationFailed = false, operations = 0
+        var replacement: String?, mutationFailed = false, operations = 0, draftFailures: [String] = []
+        faults.commandDiagnostic = { if $0.hasPrefix("attachmentDraftOperation: ") { draftFailures.append($0) } }
         faults.cryptoBeforeOperation = { operation in
             guard operation == "aesGcmOpen" else { return }; operations += 1
             if replacement == nil { do { replacement = try self.exactEditorReplacement() } catch { mutationFailed = true } }
@@ -920,7 +926,11 @@ final class NativeTaskAttachmentDownloadTests: XCTestCase {
         let probe = try object(await live.call("menuRead", argumentsJSON: json(["dataSettings", "{}"]))); XCTAssertEqual(probe["pending"] as? Int, 0); XCTAssertEqual(probe["settled"] as? Int, 1)
         XCTAssertEqual(try store.readAvailability()?.operations.count, 0); XCTAssertEqual(try files(cache), []); XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
         XCTAssertEqual(try inode(editor.url), replacement); XCTAssertEqual(try rows(), original); XCTAssertEqual(try Data(contentsOf: manifest), settings)
-        let reply = try object(await live.downloadTaskAttachmentV5(requestJSON: request(UUID().uuidString.lowercased())))
+        draftFailures.removeAll()
+        let next: String
+        do { next = try await live.downloadTaskAttachmentV5(requestJSON: request(UUID().uuidString.lowercased())) }
+        catch { XCTFail("The next request failed: \(draftFailures)"); throw error }
+        let reply = try object(next)
         XCTAssertEqual(reply["status"] as? String, "draftAvailable"); XCTAssertEqual(operations, 2)
         let finalProbe = try object(await live.call("menuRead", argumentsJSON: json(["dataSettings", "{}"]))); XCTAssertEqual(finalProbe["pending"] as? Int, 0); XCTAssertEqual(finalProbe["settled"] as? Int, 2)
         XCTAssertEqual(try rows(), original); XCTAssertEqual(try Data(contentsOf: manifest), settings); XCTAssertEqual(try Data(contentsOf: target), bytes)
@@ -1307,7 +1317,7 @@ final class NativeTaskAttachmentDownloadTests: XCTestCase {
         hooks.boundary = { if $0 == .afterSaveSettled { settledReached = true; throw HostFailure("Synthetic relocated Save settled boundary") } }
         await refusal { _ = try await cold.retryPending() }; XCTAssertTrue(settledReached)
         let terminal = try terminalBody367()
-        XCTAssertEqual((terminal["targets"] as? [[String: Any]])?.first?["outcome"] as? String, "unmanaged")
+        XCTAssertEqual((terminal["targets"] as? [[String: Any]])?.first?["outcome"] as? String, "referenced")
         await cold.configureAttachmentDraftHost(AttachmentDraftHostHooks()); _ = try await cold.retryPending()
         XCTAssertNil(try store.readVersioned()); XCTAssertNil(try editor.read()); XCTAssertFalse(FileManager.default.fileExists(atPath: journal.path))
         let row = try XCTUnwrap((NativeJSON.jsonObject(with: Data(sql("SELECT title,description,attachments,rev FROM tasks WHERE id=?", [taskID]).utf8)) as? [[String: Any]])?.first)
@@ -1338,7 +1348,7 @@ final class NativeTaskAttachmentDownloadTests: XCTestCase {
         await live.close(); let cold = host(); _ = try await cold.start()
         let result = try object(await cold.finishAttachmentDraftDiscardV3(expectedSession: checkpoint.sessionID, requestId: id))
         XCTAssertEqual(result["version"] as? Int, 7)
-        XCTAssertEqual((result["operations"] as? [[String: Any]])?.first?["target"] as? String, "notOwned")
+        XCTAssertEqual((result["operations"] as? [[String: Any]])?.first?["target"] as? String, "referenced")
         XCTAssertEqual((result["operations"] as? [[String: Any]])?.first?["stage"] as? String, "unclaimed")
         XCTAssertNil(try store.readVersioned()); XCTAssertNil(try editor.read()); XCTAssertFalse(FileManager.default.fileExists(atPath: journal.path))
         XCTAssertEqual(try rows(), saved); XCTAssertEqual(try Data(contentsOf: manifest), settings)

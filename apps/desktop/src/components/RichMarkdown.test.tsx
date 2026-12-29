@@ -5,7 +5,7 @@ import { LanguageProvider } from '../contexts/language-context';
 import { RichMarkdown } from './RichMarkdown';
 
 describe('RichMarkdown', () => {
-    it.each(['upnote://x-callback-url/openNote?noteId=Note%2FCase%2520&new_window=true', 'obsidian://open?vault=Obsidian%20Vault&file=Folder%2FNote%2520&heading=Section%20One'])('keeps explicit app links clickable with the original URI: %s', (uri) => {
+    it.each(['upnote://x-callback-url/openNote?noteId=Note%2FCase%2520&new_window=true', 'obsidian://open?vault=Obsidian%20Vault&file=Folder%2FNote%2520&heading=Section%20One', 'message://%3C4tpDMR89@mail.example%3E', 'x-devonthink-item://7AECE09A-FCC7-4193-BE9E-2D7461715306'])('keeps explicit app links clickable with the original URI: %s', (uri) => {
         render(<LanguageProvider><RichMarkdown markdown={`[Note](${uri})`} /></LanguageProvider>);
         expect(screen.getByRole('link', { name: 'Note' })).toHaveAttribute('title', uri);
     });
@@ -16,6 +16,14 @@ describe('RichMarkdown', () => {
         expect(screen.getByRole('heading', { level: 1, name: 'Heading' })).toHaveClass('text-lg', 'font-semibold');
         expect(screen.getByRole('heading', { level: 2, name: 'Section' })).toHaveClass('text-base', 'font-semibold');
         expect(screen.getByText('Body')).toBeInTheDocument();
+    });
+
+    it('renders GFM tables in the shared scrollable table frame', () => {
+        const { container } = render(<RichMarkdown markdown={'| Day | Calories |\n| :--- | ---: |\n| Mon | 1800 |'} />);
+
+        expect(container.querySelector('[data-markdown-table]')).not.toBeNull();
+        expect(screen.getByRole('columnheader', { name: 'Calories' })).toHaveStyle({ textAlign: 'right' });
+        expect(screen.getByRole('cell', { name: 'Mon' })).toBeInTheDocument();
     });
 
     it('preserves soft line breaks inside paragraphs', () => {

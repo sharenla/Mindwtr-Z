@@ -66,6 +66,7 @@ mod obsidian_watcher;
 mod obsidian_writer;
 mod os_version;
 mod platform;
+mod quick_add_placement;
 mod stale_task_merge;
 mod storage;
 mod storage_layout;
@@ -73,6 +74,7 @@ mod sync;
 mod sync_crypto;
 mod sync_encryption;
 mod ui;
+mod update_download;
 mod window_state;
 mod windows_widget;
 #[cfg(target_os = "windows")]
@@ -176,12 +178,13 @@ use sync_encryption::{
     mark_sync_encryption_transition_incomplete, set_sync_encryption_key_material,
 };
 use ui::{
-    acknowledge_close_request, apply_global_quick_add_shortcut, build_tray_menu,
-    consume_quick_add_pending, create_quick_add_window, get_system_theme_preference,
-    hide_quick_add_window, hide_quick_add_window_for_app, notify_ui_ready, quit_app,
-    reveal_main_window_after_timeout, set_global_quick_add_shortcut, set_tray_labels,
-    set_tray_tooltip, set_tray_visible, set_window_decorations, show_macos_widget_quick_add_window,
-    show_main, show_quick_add_window, MainWindowReveal,
+    acknowledge_close_request, acknowledge_quit_request, apply_global_quick_add_shortcut,
+    build_tray_menu, consume_quick_add_pending, create_quick_add_window, fit_quick_add_window,
+    get_system_theme_preference, hide_quick_add_window, hide_quick_add_window_for_app,
+    notify_ui_ready, quit_app, request_quit, reveal_main_window_after_timeout,
+    set_global_quick_add_shortcut, set_tray_labels, set_tray_tooltip, set_tray_visible,
+    set_window_decorations, show_macos_widget_quick_add_window, show_main, show_main_window,
+    show_quick_add_window, MainWindowReveal, QuitRequests,
 };
 
 mod app_lock;
@@ -223,6 +226,7 @@ const KEYRING_AI_OPENAI_COMPATIBLE: &str = "ai_key_openai_compatible";
 const KEYRING_AI_ANTHROPIC: &str = "ai_key_anthropic";
 const KEYRING_AI_GEMINI: &str = "ai_key_gemini";
 const KEYRING_EMAIL_CAPTURE_PASSWORD: &str = "email_capture_password";
+const KEYRING_CREDENTIAL_BINDING_HMAC: &str = "credential_binding_hmac_v1";
 const DROPBOX_AUTH_ENDPOINT: &str = "https://www.dropbox.com/oauth2/authorize";
 const DROPBOX_TOKEN_ENDPOINT: &str = "https://api.dropboxapi.com/oauth2/token";
 const DROPBOX_REVOKE_ENDPOINT: &str = "https://api.dropboxapi.com/2/auth/token/revoke";
@@ -579,6 +583,8 @@ async fn send_replacing_notification(
 #[cfg(target_os = "macos")]
 const MENU_SETTINGS_ID: &str = "app_settings";
 #[cfg(target_os = "macos")]
+const MENU_QUIT_ID: &str = "app_quit";
+#[cfg(target_os = "macos")]
 const MENU_HELP_DOCS_ID: &str = "help_docs";
 #[cfg(target_os = "macos")]
 const MENU_HELP_ISSUES_ID: &str = "help_report_issue";
@@ -910,6 +916,7 @@ unsafe extern "C" {
 struct LinuxDistroInfo {
     id: Option<String>,
     id_like: Vec<String>,
+    arch: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -1917,6 +1924,7 @@ pub fn run() {
         .plugin(workspaces::init_script_plugin())
         .manage(QuickAddPending(Mutex::new(None)))
         .manage(CloseRequestHandled(AtomicBool::new(false)))
+        .manage(QuitRequests::default())
         .manage(GlobalQuickAddShortcutState(Mutex::new(None)))
         .manage(QuickAddFocusState::default())
         .manage(MainWindowReveal::default())
@@ -1944,6 +1952,16 @@ pub fn run() {
                 let settings_item =
                     MenuItem::with_id(handle, MENU_SETTINGS_ID, "Settings…", true, Some("Cmd+,"))?;
                 app_submenu.insert(&settings_item, 2)?;
+                if let Some(system_quit_item) = app_submenu.items()?.last() {
+                    app_submenu.remove(system_quit_item)?;
+                }
+                app_submenu.append(&MenuItem::with_id(
+                    handle,
+                    MENU_QUIT_ID,
+                    if ISOLATED_MAC_PROFILE { "Quit Mindwtr Z" } else { "Quit Mindwtr" },
+                    true,
+                    Some("Cmd+Q"),
+                )?)?;
             }
             if let Some(help_submenu) = menu
                 .get(HELP_SUBMENU_ID)
@@ -1973,6 +1991,7 @@ pub fn run() {
                 show_main(app);
                 let _ = app.emit_to("main", "open-settings", ());
             }
+            MENU_QUIT_ID => request_quit(app),
             MENU_HELP_DOCS_ID => {
                 let _ = open::that_detached("https://github.com/dongdongbh/Mindwtr#readme");
             }
@@ -2382,7 +2401,7 @@ pub fn run() {
                                 app_lock::engage_from_tray(app);
                             }
                             "quit" => {
-                                app.exit(0);
+                                request_quit(app);
                             }
                             _ => {}
                         })
@@ -2468,6 +2487,7 @@ pub fn run() {
             list_system_fonts,
             check_microsoft_store_update,
             get_data,
+            crate::storage::is_database_damaged,
             read_sync_encryption_trusted_local,
             remove_unreferenced_managed_attachment,
             read_data_json,
@@ -2482,6 +2502,8 @@ pub fn run() {
             get_db_path_cmd,
             get_sqlite_data_version,
             acknowledge_close_request,
+            acknowledge_quit_request,
+            show_main_window,
             get_ai_key,
             set_ai_key,
             get_ai_key_strict,
@@ -2618,6 +2640,7 @@ pub fn run() {
             transcribe_parakeet,
             download_parakeet_model,
             download_whisper_model,
+            update_download::download_checked_update,
             append_log_line,
             clear_log_file,
             get_log_file_path,
@@ -2626,6 +2649,7 @@ pub fn run() {
             ui::get_windows_regional_date,
             os_version::get_os_major,
             set_global_quick_add_shortcut,
+            fit_quick_add_window,
             hide_quick_add_window,
             get_install_source,
             get_launch_at_startup_enabled,

@@ -1,23 +1,29 @@
 import {
     createCustomTimeEstimate,
-    formatTimeEstimateLabel,
     isCustomTimeEstimate,
     parseTimeEstimateInput,
     timeEstimateToMinutes,
+    formatTimeEstimateInput,
 } from './calendar-scheduling';
+import { differenceInCalendarDays } from 'date-fns';
 import {
+    createDateFormatter,
+    getCalendarYear,
     getQuickDate,
     hasTimeComponent,
     isQuickDatePresetSelected,
     QUICK_DATE_PRESETS,
+    resolveCalendarSystemSetting,
+    resolveDateWordsLocaleTag,
     safeParseDate,
     safeParseDueDate,
     type DateFormatter,
+    type DateFormattingConfig,
     type QuickDatePreset,
 } from './date';
 import { tFallback } from './i18n';
 import { buildRRuleString, editRRuleString, getProjectedRecurringTaskCalendarDate, isMonthlyWeekdaySet, MONTHLY_WEEKDAYS, parseRRuleString, RECURRENCE_INTERVAL_MAX, type RRuleEditOverrides } from './recurrence';
-import { getLocalizedWeekdayButtons, getLocalizedWeekdayLabels, WEEKDAY_ORDER } from './recurrence-constants';
+import { getLocalizedMonthLabel, getLocalizedWeekdayButtons, getLocalizedWeekdayLabels, RECURRENCE_MONTHS, WEEKDAY_ORDER } from './recurrence-constants';
 import { resolveFeatureFlags } from './resolve-feature-flags';
 import { normalizeDueReminderLeadMinutes, normalizeStartReminderLeadMinutes, resolveTaskReminderDate, REPEAT_REMINDER_INTERVAL_OPTIONS } from './schedule-utils';
 import type { TaskDraft } from './task-draft';
@@ -54,6 +60,35 @@ export function formatTaskEditorDate(
     return formatDate(parsed, hasTimeComponent(value) ? 'P p' : 'P', notSet) || notSet;
 }
 
+
+export type TaskEditorChipMonthDay = (date: Date, now: Date) => string;
+
+export function createTaskEditorChipMonthDay(config: DateFormattingConfig): TaskEditorChipMonthDay {
+    const language = config.language ?? 'en';
+    const calendarSystem = resolveCalendarSystemSetting(config.calendarSystem, { language, systemLocale: config.systemLocale });
+    const outsideYear = (date: Date, now: Date) => getCalendarYear(date, calendarSystem) !== getCalendarYear(now, calendarSystem);
+    if (calendarSystem === 'jalali') {
+        const formatDate = createDateFormatter(config, { jalaliMonthNames: true });
+        return (date, now) => formatDate(date, outsideYear(date, now) ? 'd MMMM yyyy' : 'd MMMM');
+    }
+    const locale = resolveDateWordsLocaleTag({ ...config, language, calendarSystem });
+    return (date, now) => date.toLocaleDateString(locale, { month: 'short', day: 'numeric', ...(outsideYear(date, now) ? { year: 'numeric' } : {}) });
+}
+
+export function formatTaskEditorChipDate(
+    value: string | undefined,
+    options: { now: Date; t: Translate; formatDate: DateFormatter; monthDay: TaskEditorChipMonthDay; due?: boolean },
+): string | undefined {
+    if (!value) return undefined;
+    const parsed = options.due ? safeParseDueDate(value) : safeParseDate(value);
+    if (!parsed) return undefined;
+    const days = differenceInCalendarDays(parsed, options.now);
+    const day = days === 0 ? getQuickDateLabel('today', options.t)
+        : days === 1 ? getQuickDateLabel('tomorrow', options.t)
+            : days === -1 ? tFallback(options.t, 'filters.datePreset.yesterday', 'Yesterday')
+                : options.monthDay(parsed, options.now);
+    return hasTimeComponent(value) ? `${day} ${options.formatDate(parsed, 'p')}` : day;
+}
 
 export function getTaskDraftDateOnly(value: string | undefined, formatDate: DateFormatter): string {
     const parsed = safeParseDate(value);
@@ -377,7 +412,7 @@ export function getTaskEditorTimeEstimate(current: TimeEstimate | '', t: Transla
         customSelected,
         customValue: createCustomTimeEstimate(timeEstimateToMinutes(current || undefined)),
 
-        customText: customSelected && current ? formatTimeEstimateLabel(current) : '',
+        customText: customSelected && current ? formatTimeEstimateInput(current, t) : '',
     };
 }
 
@@ -459,6 +494,7 @@ export type TaskDraftRecurrenceEdit =
 
     | { kind: 'until'; date: string }
     | { kind: 'strategy' }
+    | { kind: 'months'; months: number[] | undefined }
     | { kind: 'monthlyCustom'; custom: TaskEditorMonthlyCustom };
 
 const normalizeRecurrenceInterval = (value: number): number => (
@@ -481,6 +517,22 @@ export function getTaskDraftRecurrenceWeekdays(recurrence: RecurrenceRule | '', 
     if (recurrence !== 'weekly') return [];
     return (parseRRuleString(rrule).byDay ?? [])
         .filter((day): day is RecurrenceWeekday => WEEKDAY_ORDER.includes(day as RecurrenceWeekday));
+}
+
+
+export function canLimitRecurrenceMonths(recurrence: RecurrenceRule | ''): recurrence is 'daily' | 'weekly' | 'monthly' {
+    return recurrence === 'daily' || recurrence === 'weekly' || recurrence === 'monthly';
+}
+
+
+export function getTaskDraftRecurrenceMonths(recurrence: RecurrenceRule | '', rrule: string): number[] {
+    return recurrence ? parseRRuleString(rrule).byMonth ?? [] : [];
+}
+
+
+export function toggleRecurrenceMonth(months: readonly number[], month: number): number[] {
+    if (!months.includes(month)) return [...months, month].sort((a, b) => a - b);
+    return months.length > 1 ? months.filter((value) => value !== month) : [...months];
 }
 
 
@@ -529,7 +581,7 @@ export function buildTaskEditorMonthlyCustomRRule(rrule: string, custom: TaskEdi
     const parsed = parseRRuleString(rrule);
     const intervalValue = Number(custom.interval);
     const interval = Number.isFinite(intervalValue) && intervalValue > 0 ? intervalValue : 1;
-    const ends = { count: parsed.count, until: parsed.until };
+    const ends = { count: parsed.count, until: parsed.until, byMonth: parsed.byMonth };
 
     return custom.mode === 'nth'
         ? buildRRuleString('monthly', custom.weekday === 'WEEKDAY'
@@ -570,7 +622,12 @@ export function editTaskDraftRecurrence(
             if (edit.rule === rule) return current;
             if (!edit.rule) return { recurrence: '', recurrenceStrategy: 'strict', recurrenceRRule: '' };
             if (edit.rule === 'weekly') return build('weekly', { byDay: undefined, byMonthDay: undefined, interval: undefined });
-            return build(edit.rule, { byDay: undefined, byMonthDay: undefined, interval: sameRuleInterval(edit.rule) });
+            return build(edit.rule, {
+                byDay: undefined,
+                byMonthDay: undefined,
+                interval: sameRuleInterval(edit.rule),
+                ...(canLimitRecurrenceMonths(edit.rule) ? {} : { byMonth: undefined }),
+            });
         case 'weekdays':
             return build('weekly', { byDay: [...edit.weekdays], byMonthDay: undefined });
         case 'monthlyOnDay':
@@ -607,6 +664,8 @@ export function editTaskDraftRecurrence(
         }
         case 'until':
             return build(rule, { count: undefined, until: edit.date });
+        case 'months':
+            return build(rule, { byMonth: edit.months });
         case 'strategy':
             return build(
                 rule,
@@ -664,6 +723,39 @@ export function getTaskEditorRecurrenceDetails(input: {
         until,
         untilLabel: formatTaskEditorDate(until, formatDate, input.t('common.notSet')),
     };
+}
+
+
+export type TaskEditorMonthLimit = {
+    shown: boolean;
+    enabled: boolean;
+    months: Array<{ month: number; label: string; longLabel: string; selected: boolean; lastChosen: boolean }>;
+};
+
+export function getTaskEditorMonthLimit(
+    language: string | undefined,
+    draft: Pick<TaskDraft, 'recurrence' | 'recurrenceRRule'>,
+): TaskEditorMonthLimit {
+    const selected = getTaskDraftRecurrenceMonths(draft.recurrence, draft.recurrenceRRule);
+    return {
+        shown: canLimitRecurrenceMonths(draft.recurrence) || selected.length > 0,
+        enabled: selected.length > 0,
+        months: RECURRENCE_MONTHS.map((month) => ({
+            month,
+            label: getLocalizedMonthLabel(month, language),
+            longLabel: getLocalizedMonthLabel(month, language, 'long'),
+            selected: selected.includes(month),
+            lastChosen: selected.length === 1 && selected[0] === month,
+        })),
+    };
+}
+
+export function getTaskEditorRecurrenceDefaultMonth(
+    draft: Pick<TaskDraft, 'dueDate' | 'startTime'>,
+    task: Pick<Task, 'dueDate' | 'startTime'> | null,
+    now: Date,
+): number {
+    return (safeParseDate(draft.dueDate || draft.startTime || task?.dueDate || task?.startTime) ?? now).getMonth() + 1;
 }
 
 

@@ -1,0 +1,71 @@
+name: Promote Play Release To Testing
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable release version on production, such as 1.4.0
+        required: true
+        type: string
+      version_code:
+        description: Existing production versionCode of that release
+        required: true
+        type: string
+      publish:
+        description: Publish the existing bundle to every testing track that has a release
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      version:
+        description: Stable release version on production, such as 1.4.0
+        required: true
+        type: string
+      version_code:
+        description: Existing production versionCode of that release
+        required: true
+        type: string
+      publish:
+        description: Publish the existing bundle to every testing track that has a release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  testing:
+    if: github.repository == 'dongdongbh/Mindwtr'
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: google-play-production
+      cancel-in-progress: false
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      - name: Authenticate Google Play API
+        id: play_auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          credentials_json: ${{ secrets.ANDROID_SERVICE_ACCOUNT_JSON }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/androidpublisher
+      - name: Inspect or publish the production bundle on testing tracks
+        env:
+          GOOGLE_PLAY_ACCESS_TOKEN: ${{ steps.play_auth.outputs.access_token }}
+          VERSION: ${{ inputs.version }}
+          VERSION_CODE: ${{ inputs.version_code }}
+          PUBLISH: ${{ inputs.publish && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          args=(promote-testing --package tech.dongdongbh.mindwtr --version "$VERSION" --version-code "$VERSION_CODE")
+          if [ "$PUBLISH" = true ]; then
+            args+=(--apply)
+          fi
+          python3 scripts/ci/google-play-edit.py "${args[@]}" --result "$RUNNER_TEMP/testing.json"
+          {
+            echo '### Play testing promotion'
+            echo '```json'
+            cat "$RUNNER_TEMP/testing.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

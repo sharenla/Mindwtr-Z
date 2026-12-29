@@ -47,7 +47,7 @@ describe('date utils', () => {
         Object.defineProperty(Intl, 'getCanonicalLocales', { value: undefined, configurable: true, writable: true });
         try {
             expect(resolveDateLocaleTag({ language: 'en', systemLocale: 'C' })).toBe('en-US');
-            expect(resolveDateLocaleTag({ language: 'en', systemLocale: 'de_DE-u-hc-h23' })).toBe('de-DE-u-hc-h23');
+            expect(resolveDateLocaleTag({ language: 'de', systemLocale: 'de_DE-u-hc-h23' })).toBe('de-DE-u-hc-h23');
         } finally {
             Object.defineProperty(Intl, 'getCanonicalLocales', { value: canonicalLocales });
         }
@@ -190,6 +190,13 @@ describe('date utils', () => {
         expect(normalizeWeekStartPreference('friday')).toBe('system');
     });
 
+    it('infers the week start from a phone identifier that carries its hour cycle', () => {
+        expect(getSystemWeekStart('en_US@hours=h12')).toBe('sunday');
+        expect(getSystemWeekStart('en_US@calendar=gregorian;hours=h23')).toBe('sunday');
+        expect(getSystemWeekStart('de_DE@hours=h23')).toBe('monday');
+        expect(getSystemWeekStart('en-US-u-hc-h12')).toBe('sunday');
+    });
+
     it('infers the week start from the locale', () => {
         expect(getSystemWeekStart('de-DE')).toBe('monday');
         expect(getSystemWeekStart('fr-FR')).toBe('monday');
@@ -206,6 +213,11 @@ describe('date utils', () => {
         expect(normalizeClockTimeInput('9:05')).toBe('09:05');
         expect(normalizeClockTimeInput('905')).toBe('09:05');
         expect(normalizeClockTimeInput(' 1730 ')).toBe('17:30');
+        expect(normalizeClockTimeInput('9.05')).toBe('09:05');
+        expect(normalizeClockTimeInput(' 17.30 ')).toBe('17:30');
+        expect(normalizeClockTimeInput('24.00')).toBeNull();
+        expect(normalizeClockTimeInput('9.5')).toBeNull();
+        expect(normalizeClockTimeInput('9.30.15')).toBeNull();
         expect(normalizeClockTimeInput('')).toBe('');
         expect(normalizeClockTimeInput('24:00')).toBeNull();
         expect(normalizeClockTimeInput('9am')).toBeNull();
@@ -256,7 +268,7 @@ describe('date utils', () => {
         expect(safeFormatDate('2025-01-02T15:04:00', 'p')).toBe('15:04');
 
         configureDateFormatting({ language: 'en', dateFormat: 'system', timeFormat: '12h', systemLocale: 'en-US' });
-        expect(safeFormatDate('2025-01-02T15:04:00', 'p')).toBe('03:04 PM');
+        expect(safeFormatDate('2025-01-02T15:04:00', 'p')).toBe('3:04 PM');
 
         configureDateFormatting({ language: 'en', dateFormat: 'ymd', timeFormat: '24h', systemLocale: 'en-US' });
         expect(safeFormatDate('2025-01-02T15:04:00', 'Pp')).toBe('2025-01-02 15:04');
@@ -342,8 +354,8 @@ describe('date utils', () => {
         expect(safeFormatDate('2025-03-21', 'yyyy-MM-dd')).toBe('2025-03-21');
         expect(safeFormatDate('2025-03-21T08:00:00', "yyyy-MM-dd'T'HH:mm")).toBe('2025-03-21T08:00');
         expect(safeFormatDate('2025-03-21T08:00:05', 'yyyyMMdd-HHmmss')).toBe('20250321-080005');
-        expect(safeFormatDate('2025-03-21', 'LLLL yyyy')).toBe('مارس 2025');
-        expect(buildCompletionDateSections({ tasks: [{ completedAt: '2025-03-21T08:00:00' }], t: (key) => key, now: new Date('2025-05-01') })[0].title).toBe('مارس 2025');
+        expect(safeFormatDate('2025-03-21', 'LLLL yyyy')).toBe('March 2025');
+        expect(buildCompletionDateSections({ tasks: [{ completedAt: '2025-03-21T08:00:00' }], t: (key) => key, now: new Date('2025-05-01') })[0].title).toBe('March 2025');
         const source: Task = { id: 'jalali-draft', title: 'Task', status: 'next', contexts: [], tags: [], createdAt: '', updatedAt: '', dueDate: '2025-03-21T08:00:00' };
         expect(toTaskDraftDateTimeLocalValue(source.dueDate)).toBe('2025-03-21T08:00');
         const draft = setTaskDraftField(createTaskDraft(source), 'dueDate', '2025-03-21T09:00');

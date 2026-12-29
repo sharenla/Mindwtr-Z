@@ -27,7 +27,7 @@ import { usePersistedViewState } from '../../hooks/usePersistedViewState';
 import { CONTEXTS_AXES, groupTasks, sanitizeAxis, type ContextsGroupBy, type TaskGroup } from './list/next-grouping';
 import { GroupedTaskSections } from './list/GroupedTaskSections';
 import { useTaskSelection } from './list/useTaskSelection';
-import { formatListItemCount, resolveNonDoneTaskSortBy } from '@mindwtr/core';
+import { formatListItemCount, hasTaskEnergyLevel, resolveNonDoneTaskSortBy } from '@mindwtr/core';
 
 const STATUS_OPTIONS: TaskStatus[] = ['inbox', 'next', 'waiting', 'someday', 'done'];
 const REVIEW_VIEW_STATE_STORAGE_KEY = 'mindwtr:view:review:v1';
@@ -104,7 +104,11 @@ export function ReviewView() {
     const [reviewWriteBusy, setReviewWriteBusy] = useState(false);
     const [tagPromptOpen, setTagPromptOpen] = useState(false);
     const [removeTagPickerOpen, setRemoveTagPickerOpen] = useState(false);
-    const [showGuide, setShowGuide] = useState(false);
+    const [showGuide, setShowGuide] = useState(() => useUiStore.getState().weeklyReviewReturn.reopenRequested);
+    useEffect(() => {
+        const { weeklyReviewReturn, setWeeklyReviewReturn } = useUiStore.getState();
+        if (weeklyReviewReturn.reopenRequested) setWeeklyReviewReturn({ projectId: null, reopenRequested: false });
+    }, []);
     const [showDailyGuide, setShowDailyGuide] = useState(false);
     const [moveToStatus, setMoveToStatus] = useState<TaskStatus | ''>('');
     const [bulkOrganizeOpen, setBulkOrganizeOpen] = useState(false);
@@ -113,7 +117,8 @@ export function ReviewView() {
     const setListOptions = useUiStore((state) => state.setListOptions);
     const collapseAllTaskDetails = useUiStore((state) => state.collapseAllTaskDetails);
 
-    const sortBy = resolveNonDoneTaskSortBy(settings?.taskSortBy, settings);
+    const energyInUse = useTaskStore((state) => hasTaskEnergyLevel(state.tasks));
+    const sortBy = resolveNonDoneTaskSortBy(settings?.taskSortBy, settings, energyInUse);
     const normalizedSearchQuery = searchQuery.trim().toLowerCase();
     const statusOptions = STATUS_OPTIONS;
     const visibility = useAreaVisibility();
@@ -228,6 +233,7 @@ export function ReviewView() {
         moveSelectedTasks,
         organizeSelectedTasks,
         selectedIdsArray,
+        replaceSelection,
         selectionMode,
         selectAllVisibleTasks,
         toggleMultiSelect,
@@ -276,6 +282,7 @@ export function ReviewView() {
         setSelectedIndex: setSelectedTaskIndex,
         t,
         toggleSelect: (task) => toggleMultiSelect(task.id),
+        setSelectedIds: replaceSelection,
     });
 
     const handleBatchMove = useCallback(async (newStatus: TaskStatus) => {

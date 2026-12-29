@@ -3,12 +3,15 @@ package tech.dongdongbh.mindwtr.pilot.core
 import android.util.Log
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import androidx.sqlite.driver.bundled.SQLITE_OPEN_READONLY
 import org.json.JSONObject
 import java.io.File
 
 
 internal object LegacyRnStoreGuard {
     private const val DATABASE = "files/SQLite/mindwtr.db"
+
+    private const val NATIVE_CHECKPOINT = "$DATABASE.prewrite"
     private const val ASYNC_STORAGE = "databases/RKStorage"
 
     private const val RN_STATE_CHECKPOINT = "files/SQLite/RKStorage.prewrite"
@@ -19,6 +22,8 @@ internal object LegacyRnStoreGuard {
     private const val LANGUAGE = "mindwtr-language"
 
     private const val THEME = "@mindwtr_theme"
+
+    private val DATA_TABLES = listOf("tasks", "projects", "sections", "areas", "people", "saved_filters", "settings")
 
     private val BACKUP_NAMES = listOf("mindwtr-data", "focus-gtd-data", "gtd-todo-data", "gtd-data")
     private const val MAX_BACKUP_BYTES = 64L * 1024 * 1024
@@ -36,11 +41,12 @@ internal object LegacyRnStoreGuard {
     private class CopyFailed(cause: Throwable) : Exception(cause)
 
 
-    class Opened(val database: File, val bootState: String, val backup: String, val language: String?, val theme: String?, val preflight: Boolean)
+    class Opened(val database: File, val bootState: String, val backup: String, val language: String?, val theme: String?, val preflight: Boolean,
+                 val databaseCheck: String)
 
 
-    fun preflightNeeded(jsonAhead: Boolean, reconciled: Boolean, backupPresent: Boolean, databaseExists: Boolean): Boolean =
-        jsonAhead || (backupPresent && (!reconciled || !databaseExists))
+    fun preflightNeeded(jsonAhead: Boolean, reconciled: Boolean, backupPresent: Boolean, databaseHasRows: Boolean): Boolean =
+        jsonAhead || (backupPresent && (!reconciled || !databaseHasRows))
 
     internal class RnState(
         val jsonAhead: Boolean, val reconciled: Boolean, val backupVersion: String?, val backupBytes: Long, val backup: String?,
@@ -49,7 +55,9 @@ internal object LegacyRnStoreGuard {
     )
 
 
-    internal class Inspection(val state: RnState, val blocked: String?)
+    internal class Inspection(val state: RnState, val blocked: String?, private val databaseHasRows: Boolean, val databaseCheck: String) {
+        val preflight: Boolean get() = preflightNeeded(state.jsonAhead, state.reconciled, state.backup != null, databaseHasRows)
+    }
 
 
     fun requireClear(dataDir: File, scratch: File): Opened {
@@ -59,9 +67,10 @@ internal object LegacyRnStoreGuard {
         val blocked = inspection.blocked
         Log.i(CoreHost.TAG, "Native Android legacy store guard releaseCheck=v1.4.0/native-android-legacy-guard-storage " +
             "releaseCheck=v1.3.3/native-android-legacy-json-ahead-guard " +
-            "outcome=${if (blocked == null) "clear" else "blocked"}${blocked?.let { " reason=$it" } ?: ""}")
+            "outcome=${if (blocked == null) "clear" else "blocked"}${blocked?.let { " reason=$it" } ?: ""} " +
+            "databaseCheck=${inspection.databaseCheck}")
         check(blocked == null) { MESSAGES.getValue(blocked!!) }
-        val preflight = preflightNeeded(state.jsonAhead, state.reconciled, state.backup != null, database.exists())
+        val preflight = inspection.preflight
 
 
         database.parentFile!!.mkdirs()
@@ -73,7 +82,7 @@ internal object LegacyRnStoreGuard {
             .put("reconciled", state.reconciled)
             .put("backupVersion", state.backupVersion ?: JSONObject.NULL)
             .put("backupPresent", state.backup != null)
-        return Opened(database, bootState.toString(), state.backup ?: "", state.language, state.theme, preflight)
+        return Opened(database, bootState.toString(), state.backup ?: "", state.language, state.theme, preflight, inspection.databaseCheck)
     }
 
 
@@ -81,6 +90,8 @@ internal object LegacyRnStoreGuard {
         val database = File(dataDir, DATABASE)
         val asyncStorage = File(dataDir, ASYNC_STORAGE)
         var state = RnState(false, false, null, 0, null)
+        var hasRows = false
+        var databaseCheck = "none"
         val blocked = run {
             if (asyncStorage.exists()) {
                 state = runCatching { readState(asyncStorage, scratch) }
@@ -88,9 +99,16 @@ internal object LegacyRnStoreGuard {
                 if (state.backupBytes > MAX_BACKUP_BYTES) return@run "json-too-large"
             }
             if (!database.exists()) return@run if (state.backup == null && hasRnState(dataDir, asyncStorage)) "database-missing" else null
+            if (File(dataDir, NATIVE_CHECKPOINT).exists()) {
+                databaseCheck = "native"
+                hasRows = runCatching { BundledSQLiteDriver().open(database.path, SQLITE_OPEN_READONLY).use(::hasDataRows) }.getOrDefault(false)
+                return@run null
+            }
+            databaseCheck = "copy"
             val intact = runCatching {
                 queryCopy(database, scratch) { copy ->
                     copy.prepare("PRAGMA quick_check").use { it.step() && it.getText(0) == "ok" && !it.step() }
+                        .also { ok -> hasRows = ok && hasDataRows(copy) }
                 }
             }
             when {
@@ -99,7 +117,12 @@ internal object LegacyRnStoreGuard {
                 else -> "database-unreadable"
             }
         }
-        return Inspection(state, blocked)
+        return Inspection(state, blocked, hasRows, databaseCheck)
+    }
+
+
+    private fun hasDataRows(copy: SQLiteConnection): Boolean = DATA_TABLES.any { table ->
+        runCatching { copy.prepare("SELECT 1 FROM $table LIMIT 1").use { it.step() } }.getOrDefault(false)
     }
 
 

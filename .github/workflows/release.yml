@@ -116,7 +116,6 @@ jobs:
       release_notes_path: ${{ steps.release_notes.outputs.body_path }}
       rollout_mode: ${{ steps.rollout.outputs.mode }}
       rollout_percentage: ${{ steps.rollout.outputs.percentage }}
-      mobile_client: ${{ steps.mobile.outputs.client }}
     steps:
       - name: Checkout code
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
@@ -161,27 +160,16 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ steps.version.outputs.tag }}"
-          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Expected stable tag like v1.1.5, got: $TAG" >&2
+          if ! [[ "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+            echo "Expected stable tag like v1.4.1, got: $TAG" >&2
+            exit 1
+          fi
+          if (( BASH_REMATCH[1] < 1 || (BASH_REMATCH[1] == 1 && BASH_REMATCH[2] < 4) )); then
+            echo "Release tags start at v1.4.0, where only the native mobile apps ship; got: $TAG" >&2
             exit 1
           fi
 
-      - name: Select the mobile client for this version
-        id: mobile
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          if [ "$(bash scripts/ci/rn-release-allowed.sh "$VERSION")" = true ]; then
-            client=rn
-          else
-            client=native
-          fi
-          echo "client=$client" >> "$GITHUB_OUTPUT"
-          echo "Stable ${VERSION} builds the ${client} iOS and Android apps."
-
       - name: Require Android signing secrets
-        if: ${{ steps.mobile.outputs.client == 'native' }}
         env:
           ANDROID_UPLOAD_KEYSTORE_BASE64: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_BASE64 }}
           ANDROID_UPLOAD_KEY_ALIAS: ${{ secrets.ANDROID_UPLOAD_KEY_ALIAS }}
@@ -236,7 +224,6 @@ jobs:
       - name: Verify app versions match the stable tag
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          MOBILE_CLIENT: ${{ steps.mobile.outputs.client }}
         run: |
           set -euo pipefail
           node - <<'NODE'
@@ -263,12 +250,10 @@ jobs:
           if (cargoVersion !== version) {
             failures.push(`${cargoFile}: expected ${version}, got ${cargoVersion || '<missing>'}`);
           }
-          if (process.env.MOBILE_CLIENT === 'native') {
-            const nativeFile = 'apps/android-native/version.properties';
-            const nativeName = /^versionName=(.*)$/m.exec(fs.readFileSync(nativeFile, 'utf8'))?.[1]?.trim();
-            if (nativeName !== version) {
-              failures.push(`${nativeFile}: expected versionName ${version}, got ${nativeName || '<missing>'}`);
-            }
+          const nativeFile = 'apps/android-native/version.properties';
+          const nativeName = /^versionName=(.*)$/m.exec(fs.readFileSync(nativeFile, 'utf8'))?.[1]?.trim();
+          if (nativeName !== version) {
+            failures.push(`${nativeFile}: expected versionName ${version}, got ${nativeName || '<missing>'}`);
           }
           if (failures.length) {
             console.error('Stable release tags and committed app/store versions must match.');
@@ -463,8 +448,6 @@ jobs:
         env:
           GOOGLE_PLAY_ACCESS_TOKEN: ${{ steps.play_auth.outputs.access_token }}
           USE_PLAY_TRACKS: ${{ github.event_name != 'workflow_dispatch' || inputs.run_android }}
-          ANDROID_CLIENT: ${{ needs.validate.outputs.mobile_client }}
-          ALLOW_UNTRACKED_VERSION_CODE: "0"
         run: |
           set -euo pipefail
           if [ "$USE_PLAY_TRACKS" = "true" ]; then
@@ -495,7 +478,18 @@ jobs:
       rollout_mode: ${{ needs.validate.outputs.rollout_mode }}
       rollout_percentage: ${{ fromJSON(needs.validate.outputs.rollout_percentage) }}
       version_code: ${{ needs['android-version-code'].outputs.version_code }}
-      android_client: ${{ needs.validate.outputs.mobile_client }}
+    secrets: inherit
+
+  android-play-testing:
+    needs: [validate, android-version-code, android]
+    if: ${{ always() && needs.android.result == 'success' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/promote-play-testing.yml
+    with:
+      version: ${{ needs.validate.outputs.version }}
+      version_code: ${{ needs['android-version-code'].outputs.version_code }}
+      publish: true
     secrets: inherit
 
   android-foss:
@@ -505,7 +499,6 @@ jobs:
     with:
       tag: ${{ needs.validate.outputs.tag }}
       version_code: ${{ needs['android-version-code'].outputs.version_code }}
-      android_client: ${{ needs.validate.outputs.mobile_client }}
     secrets: inherit
 
   ios-appstore:
@@ -514,10 +507,8 @@ jobs:
     uses: ./.github/workflows/release-ios-appstore.yml
     with:
       tag: ${{ needs.validate.outputs.tag }}
-      ios_client: ${{ needs.validate.outputs.mobile_client }}
       upload: true
       submit_for_review: true
-      include_watch: true
       phased_release: ${{ needs.validate.outputs.rollout_mode == 'staged' }}
       testflight_only: false
       distribute_testflight: true
@@ -773,6 +764,19 @@ jobs:
              | .autoupdate.architecture."64bit".url = "https://github.com/dongdongbh/Mindwtr/releases/download/v\($v)/mindwtr_\($v)_x64-setup.exe#/dl.7z"' \
              "$FILE" > "$FILE.tmp" && mv "$FILE.tmp" "$FILE"
 
+      - name: Commit and push Scoop manifest
+        run: |
+          cd packages-repo
+          git config --local user.name "GitHub Actions"
+          git config --local user.email "actions@github.com"
+          git add bucket/mindwtr.json
+          if git diff --cached --quiet; then
+            echo "No package changes to commit."
+            exit 0
+          fi
+          git commit -m "update: Mindwtr ${{ steps.version.outputs.version }}"
+          git push
+
       - name: Check Winget package exists
         id: winget_check
         run: |
@@ -928,27 +932,29 @@ jobs:
           git add manifests/d/dongdongbh/Mindwtr/"$VERSION"
           git config --local user.name "GitHub Actions"
           git config --local user.email "actions@github.com"
+          if git diff --cached --quiet; then
+            echo "The fork already holds the Mindwtr ${VERSION} manifests; nothing to submit."
+            exit 0
+          fi
           git commit -m "New version: Mindwtr ${VERSION}"
-          git push -u origin "$BRANCH"
+          REMOTE_SHA="$(git ls-remote origin "refs/heads/${BRANCH}" | cut -f1)"
+          git push --force-with-lease="refs/heads/${BRANCH}:${REMOTE_SHA}" origin "HEAD:refs/heads/${BRANCH}"
+          EXISTING_PR="$(gh pr list \
+            --repo microsoft/winget-pkgs \
+            --head "$BRANCH" \
+            --state all \
+            --json url,state,headRepositoryOwner \
+            --jq '.[] | select(.headRepositoryOwner.login == "dongdongbh" and (.state == "OPEN" or .state == "MERGED")) | .url' | head -n 1)"
+          if [ -n "$EXISTING_PR" ]; then
+            echo "Winget pull request already exists: ${EXISTING_PR}; the fork branch now holds the new manifests."
+            exit 0
+          fi
           gh pr create \
             --repo microsoft/winget-pkgs \
             --head "dongdongbh:${BRANCH}" \
             --base master \
             --title "New version: Mindwtr ${VERSION}" \
             --body "Automated manifest update for Mindwtr ${VERSION}."
-
-      - name: Commit and push
-        run: |
-          cd packages-repo
-          git config --local user.name "GitHub Actions"
-          git config --local user.email "actions@github.com"
-          git add bucket/mindwtr.json
-          if git diff --cached --quiet; then
-            echo "No package changes to commit."
-            exit 0
-          fi
-          git commit -m "update: Mindwtr ${{ steps.version.outputs.version }}"
-          git push
 
   update-flathub:
     needs: [validate, release]

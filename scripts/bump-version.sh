@@ -35,61 +35,14 @@ else
 fi
 
 
-bump_android_version_code() {
-    local app_json="apps/mobile/app.json"
-    if [ ! -f "$app_json" ]; then
-        echo "Warning: $app_json not found, skipping Android versionCode bump"
-        return 0
-    fi
-
-    APP_JSON_PATH="$app_json" node - <<'NODE'
-const fs = require('fs');
-const path = require('path');
-
-const appJsonPath = process.env.APP_JSON_PATH
-  ? path.resolve(process.env.APP_JSON_PATH)
-  : path.resolve(process.cwd(), 'apps/mobile/app.json');
-const content = fs.readFileSync(appJsonPath, 'utf8');
-const json = JSON.parse(content);
-
-if (!json.expo) {
-  console.warn('Warning: app.json has no "expo" object, skipping versionCode bump');
-  process.exit(0);
-}
-
-const android = json.expo.android || {};
-const current = Number(android.versionCode || 0);
-const next = Number.isFinite(current) && current >= 1 ? current + 1 : 1;
-
-json.expo.android = { ...android, versionCode: next };
-
-fs.writeFileSync(appJsonPath, JSON.stringify(json, null, 2) + '\n');
-console.log(`Bumped Android versionCode: ${current || 0} -> ${next}`);
-NODE
-
-    if [ -n "${ANDROID_REMOTE_MAX_VERSION_CODE:-}" ] && [ "$(bash scripts/ci/rn-release-allowed.sh "$RELEASE_TAG")" = "true" ]; then
-        echo "Ensuring Android versionCode is above Google Play max ${ANDROID_REMOTE_MAX_VERSION_CODE}..."
-        REMOTE_MAX_VERSION_CODE="${ANDROID_REMOTE_MAX_VERSION_CODE}" \
-            AUTO_BUMP_APP_JSON_VERSION_CODE=1 \
-            WRITE_APP_JSON=1 \
-            node scripts/ci/android-version-code-policy.js
-    fi
-}
-
-
 bump_native_android_version() {
-    if [ "$(bash scripts/ci/rn-release-allowed.sh "$RELEASE_TAG")" = "true" ]; then
-        return 0
-    fi
-    ANDROID_CLIENT=native \
-        WRITE_NATIVE_VERSION_NAME="${RELEASE_TAG#v}" \
+    WRITE_NATIVE_VERSION_NAME="${RELEASE_TAG#v}" \
         PLAY_MAX_VERSION_CODE="${ANDROID_REMOTE_MAX_VERSION_CODE:-0}" \
         node scripts/ci/android-version-code-policy.js
 }
 
 
 node scripts/update-versions.js "$NEW_VERSION"
-bump_android_version_code
 bump_native_android_version
 
 

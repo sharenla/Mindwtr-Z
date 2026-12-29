@@ -1,8 +1,8 @@
 import { normalizeClockTimeInput } from './date';
 import { FOCUS_TASK_LIMIT_OPTIONS } from './focus-utils';
 import { buildGtdSettingsModel, buildGtdSettingsUpdate, GTD_AUTO_ARCHIVE_DAY_OPTIONS,
-    GTD_DEFAULT_AREA_ACTIVE_OPTION, isGtdSettingStored, readGtdTaskOpenMode, resolveTaskOpenTab, resolveGtdPomodoroDurations,
-    type GtdSettingsEdit, type GtdSettingsModel } from './gtd-settings-model';
+    GTD_DEFAULT_AREA_ACTIVE_OPTION, isGtdSettingStored, resolveGtdPomodoroDurations,
+    type GtdSettingsEdit, type GtdSettingsModel, type GtdTaskEditorHeaderField } from './gtd-settings-model';
 import { strToU8 } from 'fflate';
 import type { PomodoroDurations } from './pomodoro';
 import { taskEditValuesEqual } from './json-value-equality';
@@ -29,6 +29,7 @@ import { gtdArchiveEffects, gtdWorkflowNestedPath, gtdWorkflowWitness, timestamp
     type GtdWorkflowAreaWitness, type GtdWorkflowTargetArea, type GtdArchiveEffect } from './store-settings';
 import { ensureDeviceId } from './store-helpers';
 import type { AppData, AppSettings, Area, TaskEditorFieldId, TaskEditorSectionId } from './types';
+import { acceptOlderSavedJournal } from './saved-journal-match';
 
 export type { GtdWorkflowType, GtdWorkflowWitness } from './store-settings';
 export type GtdWorkflowEdit = Extract<GtdSettingsEdit,
@@ -37,7 +38,7 @@ export type GtdWorkflowEdit = Extract<GtdSettingsEdit,
     | { type: 'taskEditorOrder'; field: TaskEditorFieldId; value: TaskEditorFieldId[] }
     | { type: 'focusIncludeStartDates'; value: boolean }
     | { type: GtdWorkflowReviewType | GtdWorkflowInboxType | GtdWorkflowCaptureParseType | 'saveAudioAttachments'; value: boolean }
-    | { type: GtdWorkflowPomodoroBooleanType; value: boolean }
+    | { type: GtdWorkflowPomodoroBooleanType | 'matrix'; value: boolean }
     | { type: 'pomodoroDurations'; value: PomodoroDurations };
 export type NativeGtdWorkflowRequest = { requestId: string; edit: GtdWorkflowEdit;
     expected: GtdWorkflowWitness };
@@ -58,7 +59,7 @@ export type NativePreparedGtdWorkflow = { version: 1; request: NativeGtdWorkflow
     targetArea?: GtdWorkflowTargetArea | null; archiveEffects?: GtdArchiveEffect[] };
 export type NativeGtdWorkflowOptions = { hub: GtdSettingsModel['hub'];
     expected: Record<Exclude<GtdWorkflowDirectType, 'autoArchiveDays'>, GtdWorkflowDirectWitness>
-        & { pomodoro: GtdWorkflowReviewWitness | null } };
+        & { pomodoro: GtdWorkflowReviewWitness | null; matrix: GtdWorkflowReviewWitness | null } };
 export type NativeGtdPomodoroOptions = { pomodoro: GtdSettingsModel['pomodoro']; expected: {
     pomodoro: GtdWorkflowReviewWitness | null;
     pomodoroDurations: GtdWorkflowPomodoroDurationsWitness | null;
@@ -78,12 +79,12 @@ export type NativeGtdTaskEditorOpenOptions = { taskEditor: { title: string; desc
         defaultOpen: NonNullable<GtdSettingsModel['taskEditor']['groups'][number]['defaultOpen']> }[] };
     expected: Record<GtdWorkflowTaskEditorSection, GtdWorkflowTaskEditorWitness> };
 export type NativeGtdTaskEditorPresetOptions = { taskEditor: { title: string; description: string;
-    openMode: GtdSettingsModel['taskEditor']['openMode'];
     presets: GtdSettingsModel['taskEditor']['presets']; reset: GtdSettingsModel['taskEditor']['reset'] };
     expected: GtdWorkflowPresetWitness };
 export type NativeGtdTaskEditorFieldOptions = { taskEditor: { title: string; description: string;
     initiallyExpanded: GtdSettingsModel['taskEditor']['initiallyExpanded'];
     expandedResetKey: GtdSettingsModel['taskEditor']['expandedResetKey'];
+    headerFields: GtdTaskEditorHeaderField[];
     groups: { id: GtdSettingsModel['taskEditor']['groups'][number]['id']; title: string; count: number;
         fields: (Pick<GtdSettingsModel['taskEditor']['groups'][number]['fields'][number],
             'id' | 'label' | 'visible' | 'status' | 'visibility'> & { sheet: Pick<
@@ -98,7 +99,7 @@ export type NativeGtdWorkflowDraft = { valid: true; value: string | PomodoroDura
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const TYPES: Exclude<GtdWorkflowDirectType, 'autoArchiveDays'>[] =
-    ['defaultScheduleTime', 'focusTaskLimit', 'focusIncludeStartDates', 'defaultProjectFlowMode'];
+    ['defaultScheduleTime', 'focusTaskLimit', 'focusIncludeStartDates', 'defaultProjectFlowMode', 'defaultProjectTaskStatus'];
 const POMODORO_TYPES: GtdWorkflowPomodoroType[] = ['pomodoro', 'pomodoroLinkTask', 'pomodoroAutoStartBreaks',
     'pomodoroAutoStartFocus', 'pomodoroCompletionAlert', 'pomodoroDurations'];
 const isPomodoro = (type: GtdWorkflowType): type is GtdWorkflowPomodoroType => POMODORO_TYPES.includes(type as GtdWorkflowPomodoroType);
@@ -161,6 +162,8 @@ const validEdit = (value: unknown): value is GtdWorkflowEdit => {
             return typeof value.value === 'boolean';
         case 'defaultProjectFlowMode':
             return value.value === 'parallel' || value.value === 'sequential';
+        case 'defaultProjectTaskStatus':
+            return value.value === 'next' || value.value === 'someday';
         case 'defaultArea':
             return bounded(value.value);
         case 'taskEditorSectionOpen':
@@ -178,6 +181,7 @@ const validEdit = (value: unknown): value is GtdWorkflowEdit => {
         case 'taskEditorReset': return true;
         case 'pomodoroDurations': return validDurations(value.value);
         case 'pomodoro':
+        case 'matrix':
         case 'pomodoroLinkTask':
         case 'pomodoroAutoStartBreaks':
         case 'pomodoroAutoStartFocus':
@@ -197,7 +201,7 @@ const validEdit = (value: unknown): value is GtdWorkflowEdit => {
 };
 
 const validWitness = (value: unknown, type: GtdWorkflowType): value is GtdWorkflowWitness =>
-    isPomodoro(type) ? validPomodoroWitness(value, type) : isLayout(type) ? validPresetWitness(value) : record(value) && exact(value, type === 'defaultArea'
+    isPomodoro(type) || type === 'matrix' ? validPomodoroWitness(value, type) : isLayout(type) ? validPresetWitness(value) : record(value) && exact(value, type === 'defaultArea'
         ? ['modePresent', 'mode', 'idPresent', 'id', 'stampPresent', 'stamp'] : isNested(type)
         ? ['parentPresent', 'present', 'value', 'stampPresent', 'stamp']
         : isTaskEditor(type) ? ['taskEditorPresent', 'sectionOpenPresent', 'present', 'value', 'stampPresent', 'stamp']
@@ -243,11 +247,11 @@ const readRequest = (input: unknown): NativeGtdWorkflowRequest | null => {
 const plannedStamp = (preparedAt: string, witness: GtdWorkflowWitness) =>
     timestampAtLeastAfter(preparedAt, witness.stamp ?? undefined);
 const settingsByWitness = (edit: GtdWorkflowEdit, witness: GtdWorkflowWitness): AppSettings => {
+    if (edit.type === 'pomodoro' || edit.type === 'matrix') {
+        const raw = witness as GtdWorkflowReviewWitness;
+        return { ...(raw.parentPresent ? { features: raw.present ? { [edit.type]: raw.value } : {} } : {}) } as AppSettings;
+    }
     if (isPomodoro(edit.type)) {
-        if (edit.type === 'pomodoro') {
-            const raw = witness as GtdWorkflowReviewWitness;
-            return { ...(raw.parentPresent ? { features: raw.present ? { pomodoro: raw.value } : {} } : {}) } as AppSettings;
-        }
         const raw = witness as GtdWorkflowPomodoroWitness | GtdWorkflowPomodoroDurationsWitness;
         return { ...(raw.gate.featuresPresent ? { features: raw.gate.enabled.present
             ? { pomodoro: raw.gate.enabled.value } : {} } : {}),
@@ -301,14 +305,14 @@ const validPresetWitness = (value: unknown): value is GtdWorkflowPresetWitness =
     projected.syncPreferencesUpdatedAt = value.stampPresent ? { gtd: value.stamp as string } : {};
     return same(gtdWorkflowWitness(projected, 'taskEditorPreset'), value);
 };
-const validPomodoroWitness = (value: unknown, type: GtdWorkflowPomodoroType): value is GtdWorkflowWitness => {
-    if (!record(value) || !exact(value, type === 'pomodoro'
+const validPomodoroWitness = (value: unknown, type: GtdWorkflowPomodoroType | 'matrix'): value is GtdWorkflowWitness => {
+    if (!record(value) || !exact(value, type === 'pomodoro' || type === 'matrix'
         ? ['parentPresent', 'present', 'value', 'stampPresent', 'stamp']
         : ['parentPresent', 'present', 'value', 'gate', 'stampPresent', 'stamp'])
         || typeof value.parentPresent !== 'boolean' || typeof value.present !== 'boolean'
         || (!value.parentPresent && value.present) || (!value.present && value.value !== null)
         || typeof value.stampPresent !== 'boolean' || (value.stampPresent ? !iso(value.stamp) : value.stamp !== null)) return false;
-    if (type !== 'pomodoro') {
+    if (type !== 'pomodoro' && type !== 'matrix') {
         const gate = value.gate;
         if (!record(gate) || !exact(gate, ['featuresPresent', 'enabled']) || typeof gate.featuresPresent !== 'boolean'
             || !record(gate.enabled) || !exact(gate.enabled, ['present', 'value'])
@@ -331,6 +335,9 @@ const pomodoroOfferedByWitness = (edit: GtdWorkflowEdit, witness: GtdWorkflowWit
         : model.pomodoro.controls![gtdWorkflowPomodoroField(edit.type) as 'linkTask' | 'autoStartBreaks' | 'autoStartFocus' | 'completionAlert'].edit;
     return same(offered, edit);
 };
+const matrixOfferedByWitness = (edit: GtdWorkflowEdit, witness: GtdWorkflowWitness): boolean =>
+    edit.type !== 'matrix' || same(buildGtdSettingsModel({ settings: settingsByWitness(edit, witness), areas: [],
+        taskOpenMode: 'automatic', t: (key) => key }).hub.matrix?.edit, edit);
 const storedByWitness = (edit: GtdWorkflowEdit, witness: GtdWorkflowWitness): boolean =>
     isGtdSettingStored(settingsByWitness(edit, witness), gtdWorkflowSettingsEdit(edit));
 const nestedOfferedByWitness = (edit: GtdWorkflowEdit, witness: GtdWorkflowWitness): boolean => {
@@ -383,25 +390,30 @@ const presetOfferedByWitness = (edit: GtdWorkflowEdit, witness: GtdWorkflowWitne
         taskOpenMode: 'automatic', t: (key) => key });
     return model.taskEditor.presets.options.some((option) => same(option.edit, edit));
 };
-const fieldOfferedByWitness = (edit: GtdWorkflowEdit, witness: GtdWorkflowWitness): boolean => {
+const fieldOfferedByWitness = (edit: GtdWorkflowEdit, witness: GtdWorkflowWitness, pinHeaderFields = true): boolean => {
     if (edit.type !== 'taskEditorFieldVisible' && edit.type !== 'taskEditorFieldSection') return true;
     const model = buildGtdSettingsModel({ settings: settingsByWitness(edit, witness), areas: [],
-        taskOpenMode: 'automatic', t: (key) => key });
+        taskOpenMode: 'automatic', pinHeaderFields, t: (key) => key });
     const row = model.taskEditor.groups.flatMap((group) => group.fields)
         .find((field) => field.id === edit.field);
-    return edit.type === 'taskEditorFieldVisible' ? same(row?.visibility.edit, edit)
-        : !!row?.sheet.sections?.options.some((option) => same(option.edit, edit));
+    if (edit.type === 'taskEditorFieldSection') return !!row?.sheet.sections?.options.some((option) => same(option.edit, edit));
+    const header = model.taskEditor.headerFields?.find((field) => field.id === edit.field);
+    return same((row ?? header)?.visibility.edit, edit);
 };
-const orderOfferedByWitness = (edit: GtdWorkflowEdit, witness: GtdWorkflowWitness): boolean => {
+const orderOfferedByWitness = (edit: GtdWorkflowEdit, witness: GtdWorkflowWitness, pinHeaderFields = true): boolean => {
     if (edit.type !== 'taskEditorOrder') return true;
     const model = buildGtdSettingsModel({ settings: settingsByWitness(edit, witness), areas: [],
-        taskOpenMode: 'automatic', t: (key) => key });
+        taskOpenMode: 'automatic', pinHeaderFields, t: (key) => key });
     const row = model.taskEditor.groups.flatMap((group) => group.fields)
         .find((field) => field.id === edit.field);
     const sharedEdit = { type: edit.type, value: edit.value };
     return !!row && [row.sheet.order.moveUp, row.sheet.order.moveDown]
         .some((move) => !move.disabled && same(move.edit, sharedEdit));
 };
+const layoutOfferedToJournal = (edit: GtdWorkflowEdit, witness: GtdWorkflowWitness): boolean => (
+    (fieldOfferedByWitness(edit, witness) && orderOfferedByWitness(edit, witness))
+    || (fieldOfferedByWitness(edit, witness, false) && orderOfferedByWitness(edit, witness, false) && acceptOlderSavedJournal())
+);
 const resetOfferedByWitness = (edit: GtdWorkflowEdit, witness: GtdWorkflowWitness): boolean => {
     if (edit.type !== 'taskEditorReset') return true;
     const model = buildGtdSettingsModel({ settings: settingsByWitness(edit, witness), areas: [],
@@ -476,13 +488,13 @@ const readPrepared = (input: unknown): NativePreparedGtdWorkflow | null => {
             : { type: request.edit.type, value: request.edit.value, changed: true })
         || storedByWitness(request.edit, request.expected)
         || !pomodoroOfferedByWitness(request.edit, request.expected)
+        || !matrixOfferedByWitness(request.edit, request.expected)
         || !nestedOfferedByWitness(request.edit, request.expected)
         || !captureScalarOfferedByWitness(request.edit, request.expected)
         || !focusStartDatesOfferedByWitness(request.edit, request.expected)
         || !taskEditorOfferedByWitness(request.edit, request.expected)
         || !presetOfferedByWitness(request.edit, request.expected)
-        || !fieldOfferedByWitness(request.edit, request.expected)
-        || !orderOfferedByWitness(request.edit, request.expected)
+        || !layoutOfferedToJournal(request.edit, request.expected)
         || !resetOfferedByWitness(request.edit, request.expected)
         || !validArchiveEffects(request, prepared)
         || request.edit.type === 'defaultArea' && (request.edit.value === ''
@@ -512,7 +524,7 @@ export function createGtdWorkflowMethods(deps: { readiness: () => NativeHostResu
         const gtd = data.settings.gtd;
         const display = { ...data.settings, gtd: { defaultScheduleTime: gtd?.defaultScheduleTime,
             focusTaskLimit: gtd?.focusTaskLimit, focusIncludeStartDates: gtd?.focusIncludeStartDates,
-            defaultProjectFlowMode: gtd?.defaultProjectFlowMode } };
+            defaultProjectFlowMode: gtd?.defaultProjectFlowMode, defaultProjectTaskStatus: gtd?.defaultProjectTaskStatus } };
         return buildGtdSettingsModel({ settings: display, areas: [],
             taskOpenMode: 'automatic', t: deps.t() }).hub;
     };
@@ -580,19 +592,20 @@ export function createGtdWorkflowMethods(deps: { readiness: () => NativeHostResu
                 return { id, title: group!.title, defaultOpen: group!.defaultOpen! };
             }) };
     };
-    const taskEditorPresetFor = (expected: GtdWorkflowPresetWitness, rawMode: string | null): NativeGtdTaskEditorPresetOptions['taskEditor'] => {
+    const taskEditorPresetFor = (expected: GtdWorkflowPresetWitness): NativeGtdTaskEditorPresetOptions['taskEditor'] => {
         const model = buildGtdSettingsModel({ settings: settingsByWitness(
             { type: 'taskEditorPreset', value: 'standard' }, expected), areas: [],
-        taskOpenMode: readGtdTaskOpenMode(rawMode), t: deps.t() }).taskEditor;
-        return { title: model.title, description: model.description, openMode: model.openMode, presets: model.presets,
-            reset: model.reset };
+        taskOpenMode: 'automatic', t: deps.t() }).taskEditor;
+        return { title: model.title, description: model.description, presets: model.presets, reset: model.reset };
     };
     const taskEditorFieldFor = (expected: GtdWorkflowPresetWitness): NativeGtdTaskEditorFieldOptions['taskEditor'] => {
         const model = buildGtdSettingsModel({ settings: settingsByWitness(
             { type: 'taskEditorFieldVisible', field: 'description', value: false }, expected), areas: [],
-        taskOpenMode: 'automatic', t: deps.t() }).taskEditor;
+        taskOpenMode: 'automatic', pinHeaderFields: true, t: deps.t() }).taskEditor;
         return { title: model.title, description: model.description,
             initiallyExpanded: model.initiallyExpanded, expandedResetKey: model.expandedResetKey,
+            headerFields: (model.headerFields ?? []).map((field) => ({ id: field.id, label: field.label,
+                visible: field.visible, status: field.status, visibility: field.visibility })),
             groups: model.groups.map((group) => ({ id: group.id, title: group.title, count: group.count,
                 fields: group.fields.map((field) => ({ id: field.id, label: field.label,
                     visible: field.visible, status: field.status, visibility: field.visibility,
@@ -612,19 +625,6 @@ export function createGtdWorkflowMethods(deps: { readiness: () => NativeHostResu
     const areaRevision = (areas: readonly Area[]): string => revisionsToken(areas.map((area) =>
         JSON.stringify([area.id, area.name, area.order, area.createdAt, area.updatedAt, area.rev ?? null, area.revBy ?? null])));
     return {
-        getTaskOpenTab(input: unknown): NativeHostResult<{ tab: 'task' | 'view' }> {
-            const ready = deps.readiness(); if (!ready.ok) return ready;
-            if (!record(input) || !exact(input, ['rawMode', 'automaticTab', 'explicitEdit', 'readOnly'])
-                || !(input.rawMode === null || bounded(input.rawMode, 200))
-                || !(input.automaticTab === 'task' || input.automaticTab === 'view')
-                || typeof input.explicitEdit !== 'boolean' || typeof input.readOnly !== 'boolean'
-                || !isNativeJsonWithinBytes(input, 8192))
-                return fail('INVALID_INPUT', 'Task opening needs a bounded mode, tab and flags');
-            return { ok: true, value: { tab: resolveTaskOpenTab({
-                mode: readGtdTaskOpenMode(input.rawMode), automaticTab: input.automaticTab,
-                explicitEdit: input.explicitEdit, readOnly: input.readOnly,
-            }) } };
-        },
         async getGtdTaskEditorFieldOptions(input: unknown): Promise<NativeHostResult<NativeGtdTaskEditorFieldOptions>> {
             const ready = deps.readiness(); if (!ready.ok) return ready;
             if (!record(input) || !exact(input, []) || !isNativeJsonWithinBytes(input, 8192))
@@ -638,14 +638,12 @@ export function createGtdWorkflowMethods(deps: { readiness: () => NativeHostResu
         },
         async getGtdTaskEditorPresetOptions(input: unknown): Promise<NativeHostResult<NativeGtdTaskEditorPresetOptions>> {
             const ready = deps.readiness(); if (!ready.ok) return ready;
-            if (!record(input) || !exact(input, Object.prototype.hasOwnProperty.call(input, 'rawMode') ? ['rawMode'] : [])
-                || (Object.prototype.hasOwnProperty.call(input, 'rawMode') && !(input.rawMode === null || bounded(input.rawMode, 200)))
-                || !isNativeJsonWithinBytes(input, 8192))
-                return fail('INVALID_INPUT', 'GTD Task Editor preset options need a bounded raw mode');
+            if (!record(input) || !exact(input, []) || !isNativeJsonWithinBytes(input, 8192))
+                return fail('INVALID_INPUT', 'GTD Task Editor preset options take an empty object');
             const read = await readAreaDurableData(); if (!read.ok) return read;
             const expected = gtdWorkflowWitness(read.value.authority.snapshot.settings, 'taskEditorPreset');
             if (!expected) return fail('INVALID_INPUT', 'Saved Task Editor preset has an unsupported value');
-            const value = { taskEditor: taskEditorPresetFor(expected, (input.rawMode as string | null | undefined) ?? null), expected };
+            const value = { taskEditor: taskEditorPresetFor(expected), expected };
             return isNativeJsonWithinBytes(value, 65_536) ? { ok: true, value }
                 : fail('INVALID_INPUT', 'GTD Task Editor preset options exceed the bounded response');
         },
@@ -727,13 +725,15 @@ export function createGtdWorkflowMethods(deps: { readiness: () => NativeHostResu
             if (!record(input) || !exact(input, [])) return fail('INVALID_INPUT', 'GTD options take an empty object');
             const read = await readAreaDurableData(); if (!read.ok) return read;
             const snapshot = read.value.authority.snapshot;
-            const expected = { pomodoro: gtdWorkflowWitness(snapshot.settings, 'pomodoro') } as NativeGtdWorkflowOptions['expected'];
+            const hub = hubFor(snapshot);
+            const expected = { pomodoro: gtdWorkflowWitness(snapshot.settings, 'pomodoro'),
+                matrix: hub.matrix ? gtdWorkflowWitness(snapshot.settings, 'matrix') : null } as NativeGtdWorkflowOptions['expected'];
             for (const type of TYPES) {
                 const witness = gtdWorkflowWitness(snapshot.settings, type);
                 if (!witness) return fail('INVALID_INPUT', `Saved ${type} GTD default has an unsupported value`);
                 expected[type] = witness;
             }
-            const value = { hub: hubFor(snapshot), expected };
+            const value = { hub, expected };
             return isNativeJsonWithinBytes(value, 2_000_000) ? { ok: true, value }
                 : fail('INVALID_INPUT', 'GTD options exceed the bounded response');
         },
@@ -848,6 +848,8 @@ export function createGtdWorkflowMethods(deps: { readiness: () => NativeHostResu
                 return fail('INVALID_INPUT', 'GTD Task Editor reset choice is unavailable');
             if (!pomodoroOfferedByWitness(request.edit, current, true))
                 return fail('INVALID_INPUT', 'GTD Pomodoro choice is unavailable');
+            if (request.edit.type === 'matrix' && !hubFor(read.value.authority.snapshot).matrix)
+                return fail('INVALID_INPUT', 'GTD Matrix choice is unavailable');
             if (isGtdSettingStored(settings, gtdWorkflowSettingsEdit(request.edit)))
                 return { ok: true, value: { kind: 'noop', result: resultFor(request.edit, false) } };
             if (isReview(request.edit.type)) {
@@ -888,8 +890,11 @@ export function createGtdWorkflowMethods(deps: { readiness: () => NativeHostResu
                     && !hub.focusTaskLimit.options.some((option) => same(option.edit, request.edit))
                     || request.edit.type === 'focusIncludeStartDates'
                         && !same(hub.focusIncludeStartDates.edit, request.edit)
+                    || request.edit.type === 'matrix' && !same(hub.matrix?.edit, request.edit)
                     || request.edit.type === 'defaultProjectFlowMode'
-                        && !hub.defaultProjectFlowMode.options.some((option) => same(option.edit, request.edit)))
+                        && !hub.defaultProjectFlowMode.options.some((option) => same(option.edit, request.edit))
+                    || request.edit.type === 'defaultProjectTaskStatus'
+                        && !hub.defaultProjectTaskStatus.options.some((option) => same(option.edit, request.edit)))
                     return fail('INVALID_INPUT', 'GTD workflow choice is unavailable');
             }
             const update = buildGtdSettingsUpdate(settings, gtdWorkflowSettingsEdit(request.edit));

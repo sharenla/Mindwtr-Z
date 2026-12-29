@@ -53,6 +53,9 @@ export interface QuickAddParseOptions {
     parsePriority?: boolean;
 
 
+    parseMatrixPriority?: boolean;
+
+
     parseTimeEstimate?: boolean;
 }
 
@@ -97,6 +100,7 @@ export function buildQuickAddParseOptions(
         preserveText: settings?.quickAddAutoClean !== true,
         naturalLanguageDates: isNaturalLanguageDatesEnabled(settings),
         parsePriority: resolveFeatureFlags(settings).priorities,
+        parseMatrixPriority: resolveFeatureFlags(settings).matrix,
         parseTimeEstimate: resolveFeatureFlags(settings).timeEstimates,
     };
 }
@@ -187,7 +191,25 @@ export function splitQuickAddBulkLines(input: string): string[] {
     return lines.length > 0 && /\n[ \t]*\n/.test(normalized) ? [lines.join(' ')] : lines;
 }
 
-export const QUICK_ADD_STATUS_COMMANDS = ['inbox', 'next', 'waiting', 'someday', 'reference', 'done', 'archived'] as const satisfies readonly TaskStatus[];
+export function planQuickAddOneTask(input: string, typedNote = ''): { text: string; note: string } {
+    const normalized = String(input || '').replace(/\r\n?/g, '\n');
+    const noteCommand = /(?:^|\s)\/note:/i.exec(normalized);
+    let text: string;
+    let note: string;
+    if (noteCommand) {
+        const noteStart = noteCommand.index + noteCommand[0].length;
+        text = normalized.slice(0, noteStart - '/note:'.length).split('\n').map((line) => line.trim()).filter(Boolean).join(' ');
+        note = normalized.slice(noteStart).trim();
+    } else {
+        const lines = normalized.split('\n');
+        const titleIndex = lines.findIndex((line) => line.trim());
+        text = titleIndex < 0 ? '' : lines[titleIndex].trim();
+        note = titleIndex < 0 ? '' : lines.slice(titleIndex + 1).join('\n').trim();
+    }
+    return { text, note: [String(typedNote || '').trim(), note].filter(Boolean).join('\n') };
+}
+
+export const QUICK_ADD_STATUS_COMMANDS =['inbox', 'next', 'waiting', 'someday', 'reference', 'done', 'archived'] as const satisfies readonly TaskStatus[];
 export type QuickAddStatusCommand = typeof QUICK_ADD_STATUS_COMMANDS[number];
 
 const STATUS_TOKENS: Record<string, TaskStatus> = {
@@ -211,6 +233,8 @@ const PRIORITY_TOKENS: Record<string, TaskPriority> = {
     high: 'high',
     urgent: 'urgent',
 };
+
+const MATRIX_PRIORITY_TOKENS: readonly TaskPriority[] = ['urgent', 'high', 'medium', 'low'];
 
 const ESCAPE_SENTINEL = '__MW_ESC__';
 const QUICK_ADD_ESCAPE_CHARS = new Set(['@', '#', '+', '/', '!', '%']);
@@ -980,6 +1004,13 @@ export function parseQuickAdd(
             working = stripToken(working, priorityMatch[0]);
         }
     }
+    const quadrantMatch = !priority && options.parseMatrixPriority === true
+        ? working.match(/(?:^|\s)\/q([1-4])(?=\s|$)/i)
+        : null;
+    if (quadrantMatch) {
+        priority = MATRIX_PRIORITY_TOKENS[Number(quadrantMatch[1]) - 1];
+        working = stripToken(working, quadrantMatch[0]);
+    }
 
 
     let areaId: string | undefined;
@@ -1152,9 +1183,14 @@ export function parseQuickAdd(
 const QUICK_ADD_PRIORITY_HELP_TOKEN = /\/priority:<[^>]*>(?:\s*[,،、]\s*|\s+)?/u;
 const QUICK_ADD_ESTIMATE_HELP_TOKEN = /\/estimate:45m(?:\s*[,،、]\s*|\s+)?/u;
 
-export function formatQuickAddHelp(help: string, flags: { priorities: boolean; timeEstimates: boolean }): string {
+export function formatQuickAddHelp(
+    help: string,
+    flags: { priorities: boolean; timeEstimates: boolean; matrix?: boolean },
+    matrixHelp?: string,
+): string {
     let text = help;
     if (!flags.priorities) text = text.replace(QUICK_ADD_PRIORITY_HELP_TOKEN, '');
     if (flags.timeEstimates === false) text = text.replace(QUICK_ADD_ESTIMATE_HELP_TOKEN, '');
+    if (flags.priorities && flags.matrix && matrixHelp) text = `${text} ${matrixHelp}`;
     return text;
 }

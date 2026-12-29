@@ -3,7 +3,7 @@ import { DEFAULT_FOCUS_SORT_BY, FOCUS_SORT_OPTIONS, tFallback, type SortField } 
 
 import { ToolbarButton } from '../list/list-toolbar';
 import { ViewControls } from '../list/ViewControls';
-import { FOCUS_AXES, type NextGroupBy } from '../list/next-grouping';
+import { AGENDA_AXES, type AgendaGroupBy } from '../list/next-grouping';
 import { FocusModeFilterChip, ViewChrome } from '../list/ViewChrome';
 
 type AgendaHeaderProps = {
@@ -12,11 +12,12 @@ type AgendaHeaderProps = {
     filterCount: number;
     filtersOpen: boolean;
     nextActionsCount: number;
-    nextGroupBy: NextGroupBy;
+    nextGroupBy: AgendaGroupBy;
     focusSortBy: SortField;
+    energyInUse: boolean;
     canToggleOtherSections: boolean;
     collapseOtherSections: boolean;
-    onChangeGroupBy: (value: NextGroupBy) => void;
+    onChangeGroupBy: (value: AgendaGroupBy) => void;
     onChangeSortBy: (value: SortField) => void;
     onClearFilters?: () => void;
     onToggleFilters: () => void;
@@ -35,6 +36,7 @@ export function AgendaHeader({
     nextActionsCount,
     nextGroupBy,
     focusSortBy,
+    energyInUse,
     canToggleOtherSections,
     collapseOtherSections,
     onChangeGroupBy,
@@ -86,6 +88,7 @@ export function AgendaHeader({
                         aria-expanded={filtersOpen}
                         aria-controls="agenda-filters-panel"
                         aria-pressed={filtersActive}
+                        data-view-filter-toggle
                         title={filtersLabel}
                         icon={<Filter className="h-3.5 w-3.5" aria-hidden="true" />}
                     >
@@ -99,11 +102,11 @@ export function AgendaHeader({
                     <ViewControls
                         sortBy={focusSortBy}
                         defaultSortBy={DEFAULT_FOCUS_SORT_BY}
-                        sortByOptions={FOCUS_SORT_OPTIONS}
+                        sortByOptions={FOCUS_SORT_OPTIONS.filter((option) => option !== 'energy' || energyInUse)}
                         onChangeSortBy={onChangeSortBy}
                         groupBy={nextGroupBy}
                         defaultGroupBy="none"
-                        groupByOptions={FOCUS_AXES}
+                        groupByOptions={AGENDA_AXES.filter((axis) => axis !== 'energy' || energyInUse)}
                         onChangeGroupBy={onChangeGroupBy}
                         t={t}
                     />

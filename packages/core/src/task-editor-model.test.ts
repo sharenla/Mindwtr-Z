@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { formatTimeEstimateLabel } from './calendar-scheduling';
 import { createDateFormatter } from './date';
+import { createTaskEditorChipMonthDay } from './task-editor-schedule';
 import { loadTranslations } from './i18n/i18n-loader';
 import { filterProjectsBySelectedArea } from './project-utils';
 import { WEEKDAY_ORDER } from './recurrence-constants';
@@ -17,6 +18,7 @@ import {
     countTaskEditorFilledFields,
     getTaskEditorDailyInterval,
     getTaskEditorFieldLayout,
+    getTaskEditorMainFields,
     getTaskEditorMonthlyAnchorSource,
     getTaskEditorMonthlyPattern,
     getTaskEditorProjectSections,
@@ -607,6 +609,73 @@ describe('task editor filled-field count', () => {
     });
 });
 
+describe('single task screen: filled fields first, empty fields folded (#1562)', () => {
+    const now = new Date('2026-09-27T12:00:00.000Z');
+    const formatDate = createDateFormatter({ language: 'en', dateFormat: 'system', timeFormat: 'system', systemLocale: 'en-US' });
+    const base: Task = { id: 'm', title: 'Buy milk', status: 'inbox', tags: [], contexts: [], createdAt: CREATED, updatedAt: CREATED };
+    const modelOf = (patch: Partial<Task> = {}, settings: AppSettings = {}, mainFields = true) => {
+        const task = { ...base, ...patch };
+        return buildTaskEditorModel({ task, draft: createTaskDraft(task), settings, projects: [], sections: [], areas: [],
+            tasks: [task], people: [], contexts: [], tags: [], t: (key: string) => key, now, formatDate, mainFields });
+    };
+    const main = (patch: Partial<Task> = {}, settings: AppSettings = {}) => modelOf(patch, settings).layout.mainFields;
+    const shown = (patch: Partial<Task> = {}, settings: AppSettings = {}) =>
+        modelOf(patch, settings).layout.sections.flatMap((section) => section.fields);
+
+    it('adds nothing to the read unless the caller asks, so exact-key readers keep their keys', () => {
+        expect(Object.keys(modelOf({}, {}, false).layout).sort()).toEqual(['recurrence', 'sections', 'showSomedaySection', 'showStatusField']);
+        expect(Object.keys(modelOf().layout)).toContain('mainFields');
+    });
+
+    it('a title-only task shows only Status, the notes line and the add-item line', () => {
+        expect(main()).toEqual(['description', 'status', 'checklist']);
+    });
+
+    it('a typical task shows its filled fields in the layout order, and every other visible field folds', () => {
+        const patch: Partial<Task> = { description: 'Ask about the tap.', contexts: ['@home', '@phone'], dueDate: '2026-09-28',
+            checklist: [{ id: 'a', title: 'Find the invoice', isCompleted: false }] };
+        expect(main(patch)).toEqual(['description', 'status', 'dueDate', 'contexts', 'checklist']);
+        expect(shown(patch).filter((field) => !main(patch)!.includes(field)))
+            .toEqual(expect.arrayContaining(['project', 'startTime', 'reviewAt', 'recurrence', 'tags', 'attachments', 'priority']));
+    });
+
+    it('keeps the user order across sections, as the form shows it', () => {
+        const settings: AppSettings = { gtd: { taskEditor: { sections: { tags: 'basic', dueDate: 'scheduling' } } } };
+        const patch: Partial<Task> = { tags: ['#work'], dueDate: '2026-09-28' };
+        expect(main(patch, settings)).toEqual(shown(patch, settings).filter((field) => ['description', 'status', 'tags', 'dueDate', 'checklist'].includes(field)));
+        expect(main(patch, settings)!.indexOf('tags')).toBeLessThan(main(patch, settings)!.indexOf('dueDate'));
+    });
+
+    it('counts a project or an area as one filled destination', () => {
+        expect(main({ areaId: 'a1' })).toEqual(expect.arrayContaining(['project', 'area']));
+        expect(main({ projectId: 'p1' })).toEqual(expect.arrayContaining(['project', 'area']));
+        expect(main()).not.toContain('project');
+    });
+
+    it('never shows a field the user hid or a feature turned off, unless it holds a value the user hid', () => {
+        expect(main({}, { gtd: { taskEditor: { hidden: ['checklist'] } } })).not.toContain('checklist');
+        expect(main({}, { gtd: { taskEditor: { hidden: ['description'] } } })).not.toContain('description');
+        const hiddenDue = { gtd: { taskEditor: { hidden: ['dueDate' as TaskEditorFieldId] } } };
+        expect(main({ dueDate: '2026-09-28' }, hiddenDue)).toContain('dueDate');
+        const off = { features: { priorities: false, timeEstimates: false } };
+        expect(main({ priority: 'high', timeEstimate: '30min' }, off)).not.toEqual(expect.arrayContaining(['priority']));
+        expect(main({ priority: 'high', timeEstimate: '30min' }, off)).not.toContain('timeEstimate');
+        expect(shown({ priority: 'high' }, off)).not.toContain('priority');
+    });
+
+    it('a Reference task keeps its action fields out even when they hold a value', () => {
+        expect(main({ status: 'reference', dueDate: '2026-09-28', priority: 'high' })).toEqual(['description', 'status', 'checklist']);
+    });
+
+    it('the pure split matches the model', () => {
+        const task: Task = { ...base, contexts: ['@home'] };
+        const draft = createTaskDraft(task);
+        expect(getTaskEditorMainFields({ task, draft, checklist: undefined, taskEditor: undefined, hasProjectSections: false,
+            prioritiesEnabled: true, timeEstimatesEnabled: true, contextInputDraft: draft.contexts, descriptionDraft: draft.description,
+            tagInputDraft: draft.tags, visibleAttachmentsLength: 0 })).toEqual(main({ contexts: ['@home'] }));
+    });
+});
+
 describe('task editor display values (#1302)', () => {
     const formatDate = createDateFormatter({ language: 'en', dateFormat: 'system', timeFormat: 'system', systemLocale: 'en-US' });
     const now = new Date('2026-09-27T12:00:00.000Z');
@@ -667,5 +736,55 @@ describe('task editor display values (#1302)', () => {
         expect(display({ dueDate: '2026-09-20', status: 'done' }).dueDate.tone).toBe('value');
         expect(display({ dueDate: '2026-10-20' }).dueDate.tone).toBe('value');
         expect(display({ startTime: '2026-09-20' }).startTime.tone).toBe('value');
+    });
+});
+
+describe('task editor chip dates (#1562)', () => {
+    const now = new Date(2026, 11, 22, 10, 0);
+    const translations: Record<string, Record<string, string>> = {};
+    beforeAll(async () => {
+        for (const language of ['en', 'de', 'zh', 'fa'] as const) translations[language] = await loadTranslations(language);
+    });
+    const chips = (language: 'en' | 'de' | 'zh' | 'fa', extra: Partial<Task>, timeFormat = '24h', calendarSystem = 'gregorian') => {
+        const config = { language, dateFormat: 'system', timeFormat, calendarSystem, systemLocale: 'en-US' };
+        const task: Task = { id: 'c', title: 'Chip', status: 'next', tags: [], contexts: [], createdAt: CREATED, updatedAt: CREATED, ...extra };
+        const values = getTaskEditorDisplayValues({ draft: createTaskDraft(task), projects: [], sections: [], areas: [],
+            t: (key) => translations[language][key] || key, formatDate: createDateFormatter(config), now, language,
+            chipMonthDay: createTaskEditorChipMonthDay(config) });
+        return { startTime: values.startTime.chipText, dueDate: values.dueDate.chipText, reviewAt: values.reviewAt.chipText };
+    };
+
+    it('names today, tomorrow and yesterday, and adds the time in the user time format', () => {
+        expect(chips('en', { dueDate: '2026-12-22', startTime: '2026-12-23T14:00', reviewAt: '2026-12-21' }))
+            .toEqual({ startTime: 'Tomorrow 14:00', dueDate: 'Today', reviewAt: 'Yesterday' });
+        expect(chips('en', { startTime: '2026-12-22T09:05' }, '12h').startTime).toBe('Today 9:05 AM');
+    });
+
+    it('shows a short month and day, with the year only outside the current year', () => {
+        expect(chips('en', { dueDate: '2026-03-05', startTime: '2027-01-04T14:00', reviewAt: '2025-12-30' }))
+            .toEqual({ startTime: 'Jan 4, 2027 14:00', dueDate: 'Mar 5', reviewAt: 'Dec 30, 2025' });
+    });
+
+    it('follows the app language', () => {
+        expect(chips('de', { dueDate: '2026-12-22', startTime: '2026-12-23T14:00', reviewAt: '2026-12-21' }))
+            .toEqual({ startTime: 'Morgen 14:00', dueDate: 'Heute', reviewAt: 'Gestern' });
+        expect(chips('de', { dueDate: '2026-03-05', reviewAt: '2027-01-04' })).toMatchObject({ dueDate: '5. März', reviewAt: '4. Jan. 2027' });
+        expect(chips('zh', { dueDate: '2026-12-22', startTime: '2026-12-23T14:00', reviewAt: '2026-12-21' }))
+            .toEqual({ startTime: '明天 14:00', dueDate: '今天', reviewAt: '昨天' });
+        expect(chips('zh', { dueDate: '2026-03-05', reviewAt: '2027-01-04' })).toMatchObject({ dueDate: '3月5日', reviewAt: '2027年1月4日' });
+    });
+
+    it('uses Jalali months and years on the Jalali calendar', () => {
+        expect(chips('fa', { dueDate: '2026-12-31', reviewAt: '2027-03-25' }, '24h', 'jalali')).toMatchObject({ dueDate: '10 دی', reviewAt: '5 فروردین 1406' });
+    });
+
+    it('leaves an empty date without a chip and keeps the row text', () => {
+        const config = { language: 'en', timeFormat: '24h', systemLocale: 'en-US' };
+        const values = getTaskEditorDisplayValues({ draft: createTaskDraft({ id: 'c', title: 'Chip', status: 'next', tags: [], contexts: [],
+            createdAt: CREATED, updatedAt: CREATED, dueDate: '2026-12-22' }), projects: [], sections: [], areas: [], t: (key) => translations.en[key] || key,
+            formatDate: createDateFormatter(config), now, chipMonthDay: createTaskEditorChipMonthDay(config) });
+        expect(values.startTime).toEqual({ text: 'Not set', tone: 'placeholder' });
+        expect(values.dueDate).toEqual({ text: '12/22/2026', tone: 'value', chipText: 'Today' });
+        expect(values.status).toEqual({ text: 'Next', tone: 'value' });
     });
 });

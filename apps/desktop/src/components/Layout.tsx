@@ -24,10 +24,11 @@ import {
     type LucideIcon,
 } from 'lucide-react';
 import { cn } from '../lib/utils';
-import { isSandboxMode, shallow, useTaskStore, resolveFeatureFlags, safeFormatDate, tFallback, formatTaskMovedMessage, isSyncFileLockUnavailableError } from '@mindwtr/core';
-import type { StoreActionResult, TaskStatus } from '@mindwtr/core';
-import { showUndoToast } from '../lib/undo-registry';
+import { isSandboxMode, shallow, useTaskStore, resolveFeatureFlags, safeFormatDate, tFallback, formatTaskMovedMessage, isSyncFileLockUnavailableError, moveTaskWithUndo, getCloudRefusalText } from '@mindwtr/core';
+import type { StoreActionResult, TaskStatus, TaskStatusMoveSnapshot } from '@mindwtr/core';
+import { settleUndo, showUndoToast } from '../lib/undo-registry';
 import { undoTaskCompletion } from '../lib/undo-task-completion';
+import { statusMoveRedoPlan, undoTaskStatusMoveOrReport } from '../lib/undo-task-status-move';
 import { useLanguage } from '../contexts/language-context';
 import { useUiStore } from '../store/ui-store';
 import { useObsidianStore } from '../store/obsidian-store';
@@ -42,6 +43,9 @@ import { SidebarWorkspaceSwitcher } from './workspaces/SidebarWorkspaceSwitcher'
 import { getCalendarTaskDragTaskId, hasCalendarTaskDragData } from '../lib/calendar-task-drag';
 import { stageCalendarDropLanding } from '../lib/calendar-view-params';
 import { SandboxBanner } from './sandbox/SandboxBanner';
+import { TaskEditorPane } from './Task/TaskEditorPane';
+import { TaskEditorPaneContext } from './Task/task-editor-pane-context';
+import { taskEditorPaneFits } from './Task/task-editor-pane-layout';
 import { getWorkspaceCache } from '../lib/workspace-cache';
 import { TASK_STATUS_ICONS } from '../lib/task-status-icons';
 import { dismissCleartextSyncWarning, getCleartextSyncDestination, isCleartextSyncDismissed } from '../lib/cleartext-sync-warning';
@@ -213,6 +217,19 @@ export function Layout({
     const isCollapsed = userSidebarCollapsed || compactViewport;
     const calendarDragNavTimeoutRef = useRef<number | null>(null);
     const isFocusMode = useUiStore((state) => state.isFocusMode);
+    const editorContentRef = useRef<HTMLDivElement | null>(null);
+    const [editorPaneFits, setEditorPaneFits] = useState(false);
+    useEffect(() => {
+        const element = editorContentRef.current;
+        if (!element) return;
+        const update = () => setEditorPaneFits(taskEditorPaneFits(element.clientWidth, contentView));
+        update();
+        if (typeof ResizeObserver === 'undefined') return;
+        const observer = new ResizeObserver(update);
+        observer.observe(element);
+        return () => observer.disconnect();
+    }, [contentView]);
+    const editorPaneAvailable = editorPaneFits && settings?.gtd?.taskEditor?.presentation !== 'modal';
     const hiddenSidebarViews = useUiStore((state) => state.hiddenSidebarViews);
     const shownOptInSidebarViews = useUiStore((state) => state.shownOptInSidebarViews);
     const showToast = useUiStore((state) => state.showToast);
@@ -236,7 +253,7 @@ export function Layout({
             'settings.syncFileLockUnavailable',
             'Mindwtr cannot safely lock this File Sync location. Re-select the folder, restart or update Mindwtr, or use WebDAV.',
         )
-        : persistedLastSyncError;
+        : getCloudRefusalText(persistedLastSyncError, t) ?? persistedLastSyncError;
     const lastSyncStats = settings?.lastSyncStats;
 
 
@@ -405,6 +422,7 @@ export function Layout({
             items: [
                 { id: 'agenda', labelKey: 'nav.agenda', icon: Target, tone: 'primary' },
                 { id: 'inbox', labelKey: 'nav.inbox', icon: TASK_STATUS_ICONS.inbox, count: inboxCount, tone: 'primary' },
+                { id: 'review', labelKey: 'nav.review', icon: CheckCircle2 },
             ],
         },
         {
@@ -413,8 +431,8 @@ export function Layout({
             items: [
                 { id: 'projects', labelKey: 'nav.projects', icon: Folder, tone: 'primary' },
                 { id: 'next', labelKey: 'nav.next', icon: TASK_STATUS_ICONS.next },
-                { id: 'someday', labelKey: 'nav.someday', icon: TASK_STATUS_ICONS.someday },
                 { id: 'waiting', labelKey: 'nav.waiting', icon: TASK_STATUS_ICONS.waiting },
+                { id: 'someday', labelKey: 'nav.someday', icon: TASK_STATUS_ICONS.someday },
             ],
         },
         {
@@ -422,15 +440,14 @@ export function Layout({
             label: tFallback(t, 'nav.sectionOrganize', 'Organize'),
             items: [
                 { id: 'calendar', labelKey: 'nav.calendar', icon: Calendar },
-                { id: 'review', labelKey: 'nav.review', icon: CheckCircle2 },
                 { id: 'contexts', labelKey: 'nav.contexts', icon: Tag },
+                { id: 'reference', labelKey: 'nav.reference', icon: TASK_STATUS_ICONS.reference },
             ],
         },
         {
             key: 'secondary',
             label: tFallback(t, 'common.more', 'More'),
             items: [
-                { id: 'reference', labelKey: 'nav.reference', icon: TASK_STATUS_ICONS.reference },
                 ...(isObsidianEnabled
                     ? [{ id: 'obsidian', labelKey: 'nav.obsidian', fallbackLabel: 'Obsidian', icon: BookOpen }]
                     : []),
@@ -589,24 +606,23 @@ export function Layout({
         const previousStatus = task.status;
         const wasFocusedToday = task.isFocusedToday === true;
         const title = task.title;
-        void Promise.resolve(useTaskStore.getState().moveTask(taskId, nextStatus))
+        void Promise.resolve(nextStatus === 'done' ? useTaskStore.getState().moveTask(taskId, nextStatus) : moveTaskWithUndo(taskId, nextStatus))
             .then((result) => {
-                const outcome = result as StoreActionResult | undefined;
+                const outcome = result as (StoreActionResult & { undo?: TaskStatusMoveSnapshot }) | undefined;
                 if (outcome && outcome.success === false) {
                     throw new Error(outcome.error || 'Failed to change task status');
                 }
                 if (nextStatus === 'done') openProjectNextActionPrompt(taskId);
-                showUndoToast(formatTaskMovedMessage(t, title, nextStatus), () => {
-
-
-                    if (nextStatus === 'done') {
-                        void undoTaskCompletion(taskId, previousStatus, wasFocusedToday)
-                            .catch((error) => reportError('Failed to undo task status change', error));
-                        return;
-                    }
-                    void Promise.resolve(useTaskStore.getState().moveTask(taskId, previousStatus))
-                        .catch((error) => reportError('Failed to undo task status change', error));
-                }, t);
+                showUndoToast(
+                    formatTaskMovedMessage(t, title, nextStatus),
+                    () => (nextStatus === 'done'
+                        ? settleUndo(undoTaskCompletion(taskId, previousStatus, wasFocusedToday), 'Failed to undo task status change')
+                        : undoTaskStatusMoveOrReport(taskId, outcome?.undo)),
+                    t,
+                    nextStatus === 'done'
+                        ? { taskIds: [taskId], redo: () => useTaskStore.getState().moveTask(taskId, nextStatus) }
+                        : statusMoveRedoPlan(taskId, nextStatus),
+                );
             })
             .catch((error) => reportError('Failed to change task status', error));
     }, [clearCalendarDragNavTimeout, currentView, onViewChange, t]);
@@ -884,7 +900,7 @@ export function Layout({
                 <button
                     onClick={triggerInboxCapture}
                     className={cn(
-                        "w-full flex h-9 items-center gap-2.5 px-2.5 mb-6 rounded-md border border-primary/40 bg-primary/5 text-sm font-semibold text-primary transition-colors hover:bg-primary/10 hover:border-primary/60 focus-visible:ring-2 focus-visible:ring-primary/40",
+                        "w-full flex h-9 items-center gap-2.5 px-2.5 mb-3 rounded-md border border-primary/40 bg-primary/5 text-sm font-semibold text-primary transition-colors hover:bg-primary/10 hover:border-primary/60 focus-visible:ring-2 focus-visible:ring-primary/40",
                         isCollapsed && "h-10 justify-center px-2"
                     )}
                     title={inboxCaptureLabel}
@@ -895,6 +911,19 @@ export function Layout({
                         <span className="flex-1 text-left">{addTaskLabel}</span>
                     )}
                 </button>
+
+                <div className={cn("mb-5", isCollapsed && "flex flex-col items-center")} data-sidebar-area-filter>
+                    <SidebarAreaFilter
+                        areas={sortedAreas}
+                        selection={resolvedAreaFilter}
+                        onChange={handleAreaFilterChange}
+                        ariaLabel={t('projects.areaFilter')}
+                        allAreasLabel={t('projects.allAreas')}
+                        noAreaLabel={t('projects.noArea')}
+                        excludedLabel={tFallback(t, 'filters.excluded', 'Excluded')}
+                        collapsed={isCollapsed}
+                    />
+                </div>
 
                 <div className="flex-1 min-h-0 overflow-y-auto pr-1">
                     <div data-z-shortcuts className="mb-3 space-y-0.5 border-b border-border pb-3">
@@ -1054,20 +1083,10 @@ export function Layout({
                 </div>
 
                 <div className="mt-auto border-t border-border/60 px-2 py-1.5" data-sidebar-footer>
-                    <div className={cn("pb-1.5", isCollapsed && "flex flex-col items-center")}>
+                    <div className={cn(isCollapsed && "flex flex-col items-center")}>
                         <SidebarWorkspaceSwitcher collapsed={isCollapsed} />
-                        <SidebarAreaFilter
-                            areas={sortedAreas}
-                            selection={resolvedAreaFilter}
-                            onChange={handleAreaFilterChange}
-                            ariaLabel={t('projects.areaFilter')}
-                            allAreasLabel={t('projects.allAreas')}
-                            noAreaLabel={t('projects.noArea')}
-                            excludedLabel={tFallback(t, 'filters.excluded', 'Excluded')}
-                            collapsed={isCollapsed}
-                        />
                     </div>
-                    <div className={cn(!isCollapsed && "border-t border-border/50 pt-1.5")}>
+                    <div>
                         <div className={cn("flex gap-1.5", isCollapsed ? "flex-col items-center" : "items-center")}>
                             <button
                                 type="button"
@@ -1131,7 +1150,7 @@ export function Layout({
                 </aside>
             )}
 
-            {                  }
+            <div ref={editorContentRef} className="relative flex min-w-0 flex-1 overflow-hidden">
             <main
                 id="main-content"
 
@@ -1193,9 +1212,13 @@ export function Layout({
                             </button>
                         </div>
                     )}
-                    {children}
+                    <TaskEditorPaneContext.Provider value={editorPaneAvailable}>
+                        {children}
+                    </TaskEditorPaneContext.Provider>
                 </div>
             </main>
+            <TaskEditorPane contentRef={editorContentRef} contentView={contentView} available={editorPaneAvailable} />
+            </div>
             <ProjectNextActionPromptHost />
             <ToastHost />
         </div>

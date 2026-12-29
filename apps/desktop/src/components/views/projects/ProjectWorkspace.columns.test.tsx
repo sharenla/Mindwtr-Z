@@ -221,7 +221,7 @@ const columnTaskIds = (container: HTMLElement, columnIndex: number) => {
 describe('ProjectWorkspace sections-as-columns (#1019)', () => {
     beforeEach(() => {
         vi.clearAllMocks();
-        useUiStore.setState({ editingTaskId: null, projectLayouts: {} });
+        useUiStore.setState({ editingTaskId: null, editorPane: null, projectLayouts: {} });
         window.localStorage.clear();
     });
 
@@ -233,6 +233,40 @@ describe('ProjectWorkspace sections-as-columns (#1019)', () => {
         const withSections = renderWorkspace();
         fireEvent.click(withSections.getByRole('button', { name: 'More options: Tasks' }));
         expect(withSections.getByRole('menuitemcheckbox', { name: 'Columns' })).toBeInTheDocument();
+    });
+
+    it('shows the way back to the weekly review only on the project the review opened (#1459)', () => {
+        useUiStore.setState({ weeklyReviewReturn: { projectId: project.id, reopenRequested: false } });
+        const opened = renderWorkspace();
+        expect(opened.getByRole('button', { name: 'review.backToReview' })).toBeInTheDocument();
+        opened.unmount();
+
+        useUiStore.setState({ weeklyReviewReturn: { projectId: 'another-project', reopenRequested: false } });
+        const other = renderWorkspace();
+        expect(other.queryByRole('button', { name: 'review.backToReview' })).toBeNull();
+        other.unmount();
+        useUiStore.setState({ weeklyReviewReturn: { projectId: null, reopenRequested: false } });
+    });
+
+    it('reopens project notes the way they were left for each project (#1681)', () => {
+        useUiStore.setState({ openProjectNotes: [] });
+        const otherProject: Project = { ...project, id: 'project-2', title: 'Other' };
+        const store = { projects: [project, otherProject] };
+        const notesToggle = (container: HTMLElement) => container.querySelector('[data-project-notes-disclosure]') as HTMLElement;
+        const first = renderWorkspace({ store });
+        expect(notesToggle(first.container)).toHaveAttribute('aria-expanded', 'false');
+
+        fireEvent.click(notesToggle(first.container));
+        expect(notesToggle(first.container)).toHaveAttribute('aria-expanded', 'true');
+        first.unmount();
+
+        const other = renderWorkspace({ store, props: { selectedProjectId: otherProject.id } });
+        expect(notesToggle(other.container)).toHaveAttribute('aria-expanded', 'false');
+        other.unmount();
+
+        const back = renderWorkspace({ store });
+        expect(notesToggle(back.container)).toHaveAttribute('aria-expanded', 'true');
+        expect(window.localStorage.getItem('mindwtr:open-project-notes:v1')).toBe(JSON.stringify([project.id]));
     });
 
     it('remembers the layout per project as device-local state', () => {
@@ -346,6 +380,29 @@ describe('ProjectWorkspace sections-as-columns (#1019)', () => {
         }
     });
 
+    it.each(['list', 'columns'] as const)('scrolls to and highlights a section revealed after the workspace mounted (%s)', async (layout) => {
+        const scrollIntoView = vi.fn();
+        const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+        HTMLElement.prototype.scrollIntoView = scrollIntoView;
+        try {
+            const { container, unmount } = renderWorkspace({ layout });
+            const header = () => container.querySelector(`[data-section-id="${shipping.id}"]`);
+            expect(header()).not.toHaveAttribute('data-highlighted');
+
+            act(() => useUiStore.getState().setProjectView({ revealSectionId: shipping.id }));
+
+            await waitFor(() => expect(header()).toHaveAttribute('data-highlighted', 'true'));
+            expect(scrollIntoView.mock.contexts).toContain(header());
+            expect(useUiStore.getState().projectView.revealSectionId).toBeUndefined();
+            unmount();
+
+            const remounted = renderWorkspace({ layout });
+            expect(remounted.container.querySelector(`[data-section-id="${shipping.id}"]`)).not.toHaveAttribute('data-highlighted');
+        } finally {
+            HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+        }
+    });
+
     it('tells column rows they are narrow, so the actions strip stops starving the title', () => {
         const { container } = renderWorkspace({ layout: 'columns' });
 
@@ -449,6 +506,12 @@ describe('ProjectWorkspace sections-as-columns (#1019)', () => {
         expect(store.reorderSections).not.toHaveBeenCalled();
     });
 
+    it('keeps section dragging while the task editor pane is open beside the list', () => {
+        useUiStore.setState({ editingTaskId: 'task-1', editorPane: { taskId: 'task-1', inboxSession: false } });
+        const { getByRole } = renderWorkspace();
+        expect(getByRole('button', { name: 'Reorder sections: Shipping' })).toBeInTheDocument();
+    });
+
     it('disables section dragging while a section title draft is open', () => {
         const { getByRole, queryByRole, taskDragEndRef, store } = renderWorkspace();
         fireEvent.click(getByRole('button', { name: 'More options: Planning' }));
@@ -524,7 +587,7 @@ describe('ProjectWorkspace sections-as-columns (#1019)', () => {
 describe('ProjectWorkspace reference sections', () => {
     beforeEach(() => {
         vi.clearAllMocks();
-        useUiStore.setState({ editingTaskId: null, projectLayouts: {} });
+        useUiStore.setState({ editingTaskId: null, editorPane: null, projectLayouts: {} });
         window.localStorage.clear();
     });
 
@@ -604,7 +667,7 @@ describe('ProjectWorkspace reference sections', () => {
 describe('ProjectWorkspace section notes display', () => {
     beforeEach(() => {
         vi.clearAllMocks();
-        useUiStore.setState({ editingTaskId: null, projectLayouts: {} });
+        useUiStore.setState({ editingTaskId: null, editorPane: null, projectLayouts: {} });
         window.localStorage.clear();
     });
 
@@ -629,6 +692,18 @@ describe('ProjectWorkspace section notes display', () => {
         expect(previewTexts(container)).toEqual([]);
         const items = Array.from(container.querySelectorAll('[data-section-notes-body] li')).map((node) => node.textContent);
         expect(items).toEqual(['Topic 1', 'Topic 2', 'Topic 3', 'Topic 4']);
+    });
+
+    it('marks each section header as a fold toggle for its tasks (#1683)', () => {
+        const { container } = renderWorkspace({ store: { sections: withNotes(undefined, true) } });
+
+        const planningToggle = container.querySelector(`[data-fold-toggle="section:${planning.id}"]`);
+        const shippingToggle = container.querySelector(`[data-fold-toggle="section:${shipping.id}"]`);
+
+        expect(planningToggle).toHaveAttribute('aria-expanded', 'false');
+        expect(shippingToggle).toHaveAttribute('aria-expanded', 'true');
+        expect(container.querySelector(`[data-fold-member="section:${shipping.id}"]`)).not.toBeNull();
+        expect(container.querySelector(`[data-fold-member="section:${planning.id}"]`)).toBeNull();
     });
 
     it('shows the first notes line with ellipsis when a multi-line section is collapsed', () => {

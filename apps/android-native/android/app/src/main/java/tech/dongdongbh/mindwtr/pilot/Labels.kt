@@ -12,8 +12,8 @@ import java.util.Collections
 val LABEL_KEYS = listOf(
     "tab.inbox", "tab.next", "nav.projects",
     "savedFilters.saveTitle", "savedFilters.namePlaceholder", "savedFilters.moveEarlier", "savedFilters.moveLater",
-    "nav.addTask", "quickAdd.inputLabel", "quickAdd.bulkImportTextFile", "quickAdd.bulkImportTextFileLabel", "common.more", "common.retry", "common.done", "common.edit", "common.back",
-    "agenda.laterToday",
+    "nav.addTask", "quickAdd.inputLabel", "quickAdd.bulkImportTextFile", "quickAdd.bulkImportTextFileLabel", "common.more", "common.retry", "common.restart", "common.appStopped", "common.done", "common.edit", "common.back", "taskEdit.moreFields",
+    "agenda.laterToday", "calendar.chooseTask", "calendar.prevMonth", "calendar.nextMonth", "calendar.today", "calendar.year", "keybindings.toggleSidebar",
 
     "settings.reminderSoundVibration", "settings.pomodoroAlertPermissionAction", "settings.feedback.actionFailed",
     "settings.lastSyncError", "settings.feedbackFailed",
@@ -35,6 +35,8 @@ val LABEL_KEYS = listOf(
     "taskEdit.scheduling", "taskEdit.organization", "taskEdit.details", "taskEdit.editorLayoutHelpLabel", "taskEdit.editorLayoutHelpText",
     "task.destination", "taskEdit.areaLabel", "taskEdit.noAreaOption", "taskEdit.sectionLabel", "taskEdit.noSectionOption",
     "taskEdit.contextsLabel", "taskEdit.contextsPlaceholder", "taskEdit.tagsLabel", "taskEdit.tagsPlaceholder", "settings.browse",
+    "taskEdit.contextsAndTags", "taskEdit.addContextsOrTags", "bulk.removeContext", "bulk.removeTag",
+    "taskEdit.startChip", "taskEdit.dueChip", "taskEdit.reviewChip",
     "taskEdit.energyLevel", "energyLevel.low", "energyLevel.medium", "energyLevel.high",
     "taskEdit.assignedTo", "taskEdit.assignedToPlaceholder", "taskEdit.timeEstimateLabel", "taskEdit.locationLabel",
     "taskEdit.locationPlaceholder", "taskEdit.descriptionPlaceholder", "taskEdit.reviewDateLabel", "calendar.changeTime",
@@ -44,12 +46,13 @@ val LABEL_KEYS = listOf(
     "recurrence.customTitle", "recurrence.onLabel", "recurrence.onDayOfMonth", "recurrence.lastDay", "recurrence.lastDayOfMonth",
     "recurrence.onNthWeekday", "recurrence.weekdayMonFri", "recurrence.ordinal.first", "recurrence.ordinal.second",
     "recurrence.ordinal.third", "recurrence.ordinal.fourth", "recurrence.ordinal.last",
+    "recurrence.onlyInMonths", "recurrence.lastMonthHint",
     "taskEdit.resetChecklistOnRepeat", "taskEdit.resetChecklistOnRepeatHint",
     "taskEdit.suppressMindwtrReminders", "taskEdit.suppressMindwtrRemindersHint",
     "taskEdit.startModeAbsolute", "taskEdit.startModeRelative", "taskEdit.relativeStartAmount", "taskEdit.relativeStartBeforeDue",
     "taskEdit.dateOnly", "taskEdit.timeSpentLabel", "recurrence.weekUnit", "recurrence.monthUnit", "recurrence.yearUnit",
     "recurrence.endsLabel", "recurrence.endsNever", "recurrence.endsOnDate", "recurrence.endsAfterCount", "recurrence.occurrenceUnit",
-    "viewSections.somedaySection", "taskEdit.checklist", "checklist.progress", "task.addToChecklist", "taskEdit.tab.list", "attachments.title",
+    "viewSections.somedaySection", "taskEdit.checklist", "taskEdit.checklistChangesDropped", "task.linkNotFound", "checklist.progress", "checklist.hideDone", "checklist.showDone", "task.addToChecklist", "task.addChecklistItem", "taskEdit.tab.list", "attachments.title",
     "process.waitingFor", "process.waitingForDesc",
     "status.inbox", "status.next", "status.waiting", "status.someday", "status.reference", "status.done",
     "priority.low", "priority.medium", "priority.high", "priority.urgent",
@@ -128,7 +131,7 @@ val LABEL_KEYS = listOf(
     "sandbox.open", "sandbox.description", "sandbox.notice", "sandbox.title", "sandbox.label", "sandbox.reset", "sandbox.resetShort", "sandbox.exit", "sandbox.exitShort",
     "sandbox.switching", "sandbox.switchFailed", "sandbox.confirmTitle", "sandbox.confirmDescription", "sandbox.enter", "settings.taskEditorLayout", "settings.appearance", "settings.regionalFormats",
     "quickAdd.audioCaptureLabel",
-    "review.dueHelp", "review.overviewHelp",
+    "review.dueHelp", "review.overviewHelp", "review.expandEverything", "review.collapseEverything",
     "settings.off", "projects.repeatInvalidInterval", "projects.repeatTaskConflict", "projects.repeatSaveFailed",
 )
 
@@ -152,6 +155,10 @@ object Labels {
     }
 
     operator fun get(name: String): String = strings[name] ?: name.also(::missing)
+
+    fun loadedOr(name: String, english: String): String = strings[name] ?: english
+
+    fun isTranslated(text: String): Boolean = strings.containsValue(text)
 
     private fun missing(name: String) {
         if (logged.add(name)) Log.w(CoreHost.TAG, "Native Android label missing label=$name")
@@ -180,10 +187,12 @@ object SwipeTrays {
         return all.keys().asSequence().associateWith { key -> all.getJSONObject(key).let { Tray(side(it, "swipeRight"), side(it, "swipeLeft")) } }
     }
 
-    fun of(status: String, focused: Boolean): Tray? = trays[if (focused) "$status:focused" else status]
+    fun of(status: String, focused: Boolean, rowShowsFocusStar: Boolean): Tray? =
+        trays[listOfNotNull(status, "focused".takeIf { focused }, "rowStar".takeIf { rowShowsFocusStar }).joinToString(":")]
 }
 
 fun loadLabels(runtime: CoreHost) {
     Labels.load(runtime.strings(LABEL_KEYS))
     runCatching { SwipeTrays.load(runtime.swipeTrays()) }.onFailure { Log.w(CoreHost.TAG, "Native Android swipe trays not read ${failureForLog(it)}") }
+    AppClock.load(runtime)
 }

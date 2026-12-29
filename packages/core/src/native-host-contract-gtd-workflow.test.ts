@@ -10,8 +10,9 @@ import { flushPendingSave, resetForTests, setStorageAdapter, useTaskStore } from
 import type { AppData, Area, Task } from './types';
 import { generateUUID } from './uuid';
 import { getTranslator } from './i18n';
-import { buildGtdSettingsModel, resolveGtdPomodoroDurations } from './gtd-settings-model';
+import { buildGtdSettingsModel, resolveGtdPomodoroDurations, TASK_EDITOR_HEADER_FIELDS } from './gtd-settings-model';
 import { getSavedTaxonomyTokens } from './taxonomy-catalog';
+import { resolveNewProjectTaskStatus } from './project-task-status';
 
 const ID = '00000000-0000-4000-8000-000000000103';
 const AT = '2026-09-01T00:00:00.000Z';
@@ -51,7 +52,7 @@ async function open(start: AppData, fail?: () => boolean, failRead?: () => boole
 }
 
 async function planned(env: Awaited<ReturnType<typeof open>>,
-    edit: Extract<GtdWorkflowEdit, { type: 'defaultScheduleTime' | 'focusTaskLimit' | 'focusIncludeStartDates' | 'defaultProjectFlowMode' }>) {
+    edit: Extract<GtdWorkflowEdit, { type: 'defaultScheduleTime' | 'focusTaskLimit' | 'focusIncludeStartDates' | 'defaultProjectFlowMode' | 'defaultProjectTaskStatus' }>) {
     const options = await env.host.getGtdWorkflowOptions({});
     if (!options.ok) throw new Error(JSON.stringify(options));
     const request: NativeGtdWorkflowRequest = { requestId: ID, edit, expected: options.value.expected[edit.type] };
@@ -206,7 +207,7 @@ async function plannedSection(env: Awaited<ReturnType<typeof open>>,
         envelope: { request, prepared: plan.value.prepared } };
 }
 
-async function plannedOrder(env: Awaited<ReturnType<typeof open>>, field: 'status' | 'priority' | 'description',
+async function plannedOrder(env: Awaited<ReturnType<typeof open>>, field: 'dueDate' | 'priority' | 'description',
     direction: 'moveUp' | 'moveDown', requestId = generateUUID()) {
     const options = await env.host.getGtdTaskEditorFieldOptions({});
     if (!options.ok) throw new Error(JSON.stringify(options));
@@ -227,25 +228,26 @@ afterEach(async () => { vi.useRealTimers(); await flushPendingSave(); resetForTe
 describe('prepared GTD Task Editor field order', () => {
     it('uses the shared offered within-group move across interleaved slots, retaining tasks and fold defaults', async () => {
         const start = initial();
-        const interleaved = ['status', 'startTime', ...DEFAULT_TASK_EDITOR_ORDER.filter((id) =>
-            id !== 'status' && id !== 'startTime')] as typeof DEFAULT_TASK_EDITOR_ORDER;
+        const interleaved = ['description', 'startTime', ...DEFAULT_TASK_EDITOR_ORDER.filter((id) =>
+            id !== 'description' && id !== 'startTime')] as typeof DEFAULT_TASK_EDITOR_ORDER;
         start.settings.gtd = { ...start.settings.gtd, taskEditor: {
             order: interleaved, hidden: [...DEFAULT_TASK_EDITOR_HIDDEN], sections: {}, sectionOpen: { scheduling: true },
             legacy: 'keep' } as never };
         const env = await open(start);
         const first = await env.host.getGtdTaskEditorFieldOptions({});
         if (!first.ok) throw new Error(JSON.stringify(first));
-        const status = first.value.taskEditor.groups.flatMap((group) => group.fields)
-            .find((row) => row.id === 'status');
-        expect(status?.sheet.order.moveUp).toMatchObject({ disabled: true, edit: null });
-        expect(status?.sheet.order.moveDown).toMatchObject({ disabled: false,
+        const description = first.value.taskEditor.groups.flatMap((group) => group.fields)
+            .find((row) => row.id === 'description');
+        expect(description?.sheet.order.moveUp).toMatchObject({ disabled: true, edit: null });
+        expect(description?.sheet.order.moveDown).toMatchObject({ disabled: false,
             edit: { type: 'taskEditorOrder' } });
-        expect(status?.sheet.order.moveDown.edit?.value).toEqual([
-            interleaved[2], 'startTime', 'status', ...interleaved.slice(3)]);
-        const planned = await plannedOrder(env, 'status', 'moveDown');
+        expect(interleaved.slice(2, 6)).toEqual(['status', 'project', 'area', 'section']);
+        expect(description?.sheet.order.moveDown.edit?.value).toEqual([
+            'section', 'startTime', 'status', 'project', 'area', 'description', ...interleaved.slice(6)]);
+        const planned = await plannedOrder(env, 'description', 'moveDown');
         expect(new TextEncoder().encode(JSON.stringify(first.value)).length).toBeLessThanOrEqual(65_536);
         expect(new TextEncoder().encode(JSON.stringify(planned.envelope)).length).toBeLessThanOrEqual(8192);
-        expect(planned.prepared.result).toEqual({ type: 'taskEditorOrder', field: 'status',
+        expect(planned.prepared.result).toEqual({ type: 'taskEditorOrder', field: 'description',
             value: planned.request.edit.value, changed: true });
         expect(planned.prepared.after.selected?.order.value).toEqual(planned.request.edit.value);
         expect(env.host.validatePreparedGtdWorkflow(planned.envelope)).toEqual({ ok: true,
@@ -261,7 +263,7 @@ describe('prepared GTD Task Editor field order', () => {
         if (!next.ok) throw new Error(JSON.stringify(next));
         expect(next.value.taskEditor.expandedResetKey).toBe(first.value.taskEditor.expandedResetKey);
         expect(next.value.taskEditor.groups.flatMap((group) => group.fields)
-            .find((row) => row.id === 'status')?.sheet.order.moveUp.disabled).toBe(false);
+            .find((row) => row.id === 'description')?.sheet.order.moveUp.disabled).toBe(false);
     });
 
     it('materializes a partial legacy order while keeping hidden feature-off fields orderable', async () => {
@@ -286,9 +288,9 @@ describe('prepared GTD Task Editor field order', () => {
         const start = initial(); start.settings.gtd = { ...start.settings.gtd, taskEditor: {
             sections: Object.fromEntries(TASK_EDITOR_SECTIONABLE_FIELDS.map((field) => [field, 'basic'])) } as never };
         const env = await open(start);
-        const planned = await plannedOrder(env, 'status', 'moveDown');
+        const planned = await plannedOrder(env, 'description', 'moveDown');
         expect(planned.options.taskEditor.groups.map((group) => [group.id, group.count]))
-            .toEqual([['basic', DEFAULT_TASK_EDITOR_ORDER.length]]);
+            .toEqual([['basic', DEFAULT_TASK_EDITOR_ORDER.length - TASK_EDITOR_HEADER_FIELDS.length]]);
         expect(new TextEncoder().encode(JSON.stringify(planned.options)).length).toBeLessThanOrEqual(65_536);
         expect(new TextEncoder().encode(JSON.stringify(planned.envelope)).length).toBeLessThanOrEqual(8192);
         expect(env.saves()).toBe(0);
@@ -299,24 +301,25 @@ describe('prepared GTD Task Editor field order', () => {
         const options = await env.host.getGtdTaskEditorFieldOptions({});
         if (!options.ok) throw new Error(JSON.stringify(options));
         const rows = options.value.taskEditor.groups.flatMap((group) => group.fields);
-        const status = rows.find((row) => row.id === 'status');
+        const due = rows.find((row) => row.id === 'dueDate');
         const location = rows.find((row) => row.id === 'location');
         expect(location?.sheet.order.moveDown).toMatchObject({ disabled: true, edit: null });
-        const down = status?.sheet.order.moveDown.edit;
-        if (!down || down.type !== 'taskEditorOrder') throw new Error('Expected shared Status move');
+        const down = due?.sheet.order.moveDown.edit;
+        if (!down || down.type !== 'taskEditorOrder') throw new Error('Expected shared Due move');
         const current = [...DEFAULT_TASK_EDITOR_ORDER];
         const crossGroup = [...current]; [crossGroup[0], crossGroup[6]] = [crossGroup[6], crossGroup[0]];
         const duplicate = [...down.value]; duplicate[1] = duplicate[0];
         for (const edit of [
-            { type: 'taskEditorOrder', field: 'status', value: current },
+            { type: 'taskEditorOrder', field: 'dueDate', value: current },
             { type: 'taskEditorOrder', field: 'description', value: down.value },
-            { type: 'taskEditorOrder', field: 'status', value: crossGroup },
-            { type: 'taskEditorOrder', field: 'status', value: duplicate },
-            { type: 'taskEditorOrder', field: 'status', value: down.value.slice(1) },
-            { type: 'taskEditorOrder', field: 'status', value: [...down.value, 'status'] },
-            { type: 'taskEditorOrder', field: 'status', value: [...down.value.slice(0, -1), 'unknown'] },
+            { type: 'taskEditorOrder', field: 'status', value: down.value },
+            { type: 'taskEditorOrder', field: 'dueDate', value: crossGroup },
+            { type: 'taskEditorOrder', field: 'dueDate', value: duplicate },
+            { type: 'taskEditorOrder', field: 'dueDate', value: down.value.slice(1) },
+            { type: 'taskEditorOrder', field: 'dueDate', value: [...down.value, 'status'] },
+            { type: 'taskEditorOrder', field: 'dueDate', value: [...down.value.slice(0, -1), 'unknown'] },
             { type: 'taskEditorOrder', field: 'textDirection', value: down.value },
-            { type: 'taskEditorOrder', field: 'status', value: down.value, direction: 'down' },
+            { type: 'taskEditorOrder', field: 'dueDate', value: down.value, direction: 'down' },
         ]) expect(await env.host.prepareGtdWorkflow({ requestId: generateUUID(), edit,
             expected: options.value.expected })).toMatchObject({ ok: false,
                 error: { code: 'INVALID_INPUT' } });
@@ -345,7 +348,7 @@ describe('prepared GTD Task Editor field order', () => {
 
     it('rejects forged frozen results and receipts, plus stale layout, feature, and stamp witnesses', async () => {
         const env = await open(initial());
-        const { envelope } = await plannedOrder(env, 'status', 'moveDown');
+        const { envelope } = await plannedOrder(env, 'dueDate', 'moveDown');
         for (const mutate of [
             (copy: typeof envelope) => { copy.prepared.after.value = [...DEFAULT_TASK_EDITOR_ORDER]; },
             (copy: typeof envelope) => { copy.prepared.after.selected!.order.value = [...DEFAULT_TASK_EDITOR_ORDER]; },
@@ -376,7 +379,7 @@ describe('prepared GTD Task Editor field order', () => {
                     gtd: '2026-09-02T00:00:00.000Z' } } }),
         ]) {
             const other = await open(initial());
-            const planned = await plannedOrder(other, 'status', 'moveDown');
+            const planned = await plannedOrder(other, 'dueDate', 'moveDown');
             other.changeSaved(change);
             expect(await other.host.commitPreparedGtdWorkflow(planned.envelope)).toMatchObject({ ok: false,
                 error: { code: 'STALE_REVISION' } });
@@ -386,7 +389,7 @@ describe('prepared GTD Task Editor field order', () => {
 
     it('cold-replays one exact order receipt while preserving later unrelated task and settings changes', async () => {
         const env = await open(initial());
-        const { envelope, prepared } = await plannedOrder(env, 'status', 'moveDown');
+        const { envelope, prepared } = await plannedOrder(env, 'dueDate', 'moveDown');
         expect(await env.host.commitPreparedGtdWorkflow(envelope)).toEqual({ ok: true, value: prepared.result });
         env.changeSaved((data) => ({ ...data, tasks: data.tasks.map((task) => ({ ...task, title: 'later edit' })),
             settings: { ...data.settings, language: 'ko', gtd: { ...data.settings.gtd,
@@ -409,7 +412,9 @@ describe('GTD Task Editor field-options RN expansion metadata', () => {
             scheduling: false, organization: false, details: false });
         expect(defaults.value.taskEditor.expandedResetKey).toBe('[null,null,null]');
         expect(defaults.value.taskEditor.groups.reduce((sum, group) => sum + group.count, 0))
-            .toBe(DEFAULT_TASK_EDITOR_ORDER.length);
+            .toBe(DEFAULT_TASK_EDITOR_ORDER.length - TASK_EDITOR_HEADER_FIELDS.length);
+        expect(defaults.value.taskEditor.headerFields.map((row) => [row.id, row.status]))
+            .toEqual([['status', 'In header'], ['project', 'In header'], ['area', 'In header']]);
         for (const group of defaults.value.taskEditor.groups) expect(group.count).toBe(group.fields.length);
         expect(env.saves()).toBe(0);
 
@@ -431,7 +436,7 @@ describe('GTD Task Editor field-options RN expansion metadata', () => {
         const first = await empty.host.getGtdTaskEditorFieldOptions({});
         if (!first.ok) throw new Error(JSON.stringify(first));
         expect(first.value.taskEditor.groups.map((group) => [group.id, group.count]))
-            .toEqual([['basic', DEFAULT_TASK_EDITOR_ORDER.length]]);
+            .toEqual([['basic', DEFAULT_TASK_EDITOR_ORDER.length - TASK_EDITOR_HEADER_FIELDS.length]]);
         expect(first.value.taskEditor.initiallyExpanded).toEqual({ basic: true,
             scheduling: true, organization: false, details: false });
         expect(first.value.taskEditor.expandedResetKey).toBe('[true,null,false]');
@@ -513,7 +518,7 @@ describe('prepared GTD Task Editor field section assignment', () => {
         const options = await env.host.getGtdTaskEditorFieldOptions({});
         if (!options.ok) throw new Error(JSON.stringify(options));
         const fields = options.value.taskEditor.groups.flatMap((group) => group.fields);
-        expect(fields).toHaveLength(DEFAULT_TASK_EDITOR_ORDER.length);
+        expect(fields).toHaveLength(DEFAULT_TASK_EDITOR_ORDER.length - TASK_EDITOR_HEADER_FIELDS.length);
         for (const field of fields) {
             expect(field.sheet).toMatchObject({ title: field.label, visible: {
                 edit: field.visibility.edit }, doneLabel: expect.any(String) });
@@ -528,15 +533,17 @@ describe('prepared GTD Task Editor field section assignment', () => {
             { type: 'taskEditorFieldSection', field: 'description', value: 'unknown' },
             { type: 'taskEditorFieldSection', field: 'description', value: 3 },
             { type: 'taskEditorFieldSection', field: 'description', value: 'basic', extra: true },
+            { type: 'taskEditorFieldSection', field: 'status', value: 'details' },
+            { type: 'taskEditorFieldSection', field: 'project', value: 'details' },
         ]) expect(await env.host.prepareGtdWorkflow({ requestId: generateUUID(), edit,
             expected: options.value.expected })).toMatchObject({ ok: false,
                 error: { code: 'INVALID_INPUT' } });
         expect(env.saves()).toBe(0);
 
-        const statusToDetails = await plannedSection(env, 'status', 'details');
-        expect(await env.host.commitPreparedGtdWorkflow(statusToDetails.envelope)).toEqual({ ok: true,
-            value: statusToDetails.prepared.result });
-        expect(env.data().settings.gtd?.taskEditor?.sections?.status).toBe('details');
+        const dueToDetails = await plannedSection(env, 'dueDate', 'details');
+        expect(await env.host.commitPreparedGtdWorkflow(dueToDetails.envelope)).toEqual({ ok: true,
+            value: dueToDetails.prepared.result });
+        expect(env.data().settings.gtd?.taskEditor?.sections?.dueDate).toBe('details');
 
         const organization = await plannedSection(env, 'description', 'organization');
         expect(await env.host.commitPreparedGtdWorkflow(organization.envelope)).toEqual({ ok: true,
@@ -545,7 +552,7 @@ describe('prepared GTD Task Editor field section assignment', () => {
         const next = await env.host.getGtdTaskEditorFieldOptions({});
         if (!next.ok) throw new Error(JSON.stringify(next));
         expect(next.value.taskEditor.groups.find((group) => group.id === 'details')?.fields
-            .some((field) => field.id === 'status')).toBe(true);
+            .some((field) => field.id === 'dueDate')).toBe(true);
         expect(next.value.taskEditor.groups.find((group) => group.id === 'organization')?.fields
             .some((field) => field.id === 'description')).toBe(true);
         expect(next.value.taskEditor.groups.flatMap((group) => group.fields)
@@ -653,7 +660,7 @@ describe('prepared GTD Task Editor field visibility', () => {
         if (!options.ok) throw new Error(JSON.stringify(options));
         const groups = options.value.taskEditor.groups;
         expect(groups[0].id).toBe('basic');
-        const fields = groups.flatMap((group) => group.fields);
+        const fields = [...groups.flatMap((group) => group.fields), ...options.value.taskEditor.headerFields];
         expect(fields.map((row) => row.id).sort()).toEqual([...DEFAULT_TASK_EDITOR_ORDER].sort());
         for (const row of fields) expect(row.visibility.edit).toEqual({
             type: 'taskEditorFieldVisible', field: row.id, value: !row.visible });
@@ -771,72 +778,19 @@ describe('prepared GTD Task Editor field visibility', () => {
     });
 });
 
-describe('native task opening read', () => {
-    it.each([
-        [null, 'task', false, false, 'task'],
-        ['unknown', 'view', false, false, 'view'],
-        ['preview', 'task', false, false, 'view'],
-        ['edit', 'view', false, false, 'task'],
-        ['preview', 'view', true, false, 'task'],
-        ['edit', 'task', true, true, 'view'],
-    ] as const)('resolves %s / %s / explicit %s / readOnly %s', async (
-        rawMode, automaticTab, explicitEdit, readOnly, tab,
-    ) => {
-        const env = await open(initial());
-        expect(env.host.getTaskOpenTab({ rawMode, automaticTab, explicitEdit, readOnly }))
-            .toEqual({ ok: true, value: { tab } });
-        expect(env.saves()).toBe(0);
-    });
-
-    it('rejects malformed or unbounded requests before any read or write', async () => {
-        const env = await open(initial());
-        const valid = { rawMode: 'preview', automaticTab: 'task', explicitEdit: false, readOnly: false };
-        for (const input of [null, {}, { ...valid, automaticTab: 'other' },
-            { ...valid, explicitEdit: 1 }, { ...valid, readOnly: null },
-            { ...valid, rawMode: 1 }, { ...valid, rawMode: 'x'.repeat(201) },
-            { ...valid, extra: true }]) {
-            expect(env.host.getTaskOpenTab(input)).toMatchObject({ ok: false,
-                error: { code: 'INVALID_INPUT' } });
-        }
-        expect(env.host.getTaskOpenTab({ ...valid, rawMode: 'x'.repeat(200) }))
-            .toEqual({ ok: true, value: { tab: 'task' } });
-        expect(env.saves()).toBe(0);
-    });
-});
-
 describe('prepared GTD Task Editor presets', () => {
-    it('projects device-local opening choices without changing the GTD witness or saved data', async () => {
+    it('no longer offers the removed "Open tasks in" choice and reads nothing from the device (#1562)', async () => {
         const env = await open(initial());
-        const absent = await env.host.getGtdTaskEditorPresetOptions({});
-        if (!absent.ok) throw new Error(JSON.stringify(absent));
-        for (const rawMode of [null, 'automatic', 'preview', 'edit', 'unexpected']) {
-            const read = await env.host.getGtdTaskEditorPresetOptions({ rawMode });
-            if (!read.ok) throw new Error(JSON.stringify(read));
-            const { openMode } = read.value.taskEditor;
-            expect(Object.keys(openMode).sort()).toEqual(['description', 'label', 'options']);
-            expect(openMode.options.map((option) => option.value)).toEqual(['automatic', 'preview', 'edit']);
-            expect(openMode.options.map((option) => option.edit)).toEqual([
-                { type: 'taskOpenMode', value: 'automatic' },
-                { type: 'taskOpenMode', value: 'preview' },
-                { type: 'taskOpenMode', value: 'edit' },
-            ]);
-            expect(openMode.options.filter((option) => option.selected).map((option) => option.value))
-                .toEqual([rawMode === 'preview' || rawMode === 'edit' ? rawMode : 'automatic']);
-            expect(read.value.expected).toEqual(absent.value.expected);
-        }
-        expect(env.saves()).toBe(0);
-        expect(env.data()).toEqual(initial());
-    });
-
-    it('rejects malformed opening read requests but falls back for bounded unknown mode text', async () => {
-        const env = await open(initial());
-        for (const input of [{ rawMode: 1 }, { rawMode: false }, { rawMode: {} },
-            { rawMode: 'x'.repeat(201) }, { rawMode: null, extra: 1 }]) {
+        const read = await env.host.getGtdTaskEditorPresetOptions({});
+        if (!read.ok) throw new Error(JSON.stringify(read));
+        expect(Object.keys(read.value.taskEditor).sort()).toEqual(['description', 'presets', 'reset', 'title']);
+        expect('getTaskOpenTab' in env.host).toBe(false);
+        for (const input of [{ rawMode: 'edit' }, { rawMode: null }, { extra: 1 }]) {
             expect(await env.host.getGtdTaskEditorPresetOptions(input)).toMatchObject({ ok: false,
                 error: { code: 'INVALID_INPUT' } });
         }
-        expect((await env.host.getGtdTaskEditorPresetOptions({ rawMode: 'x'.repeat(200) })).ok).toBe(true);
         expect(env.saves()).toBe(0);
+        expect(env.data()).toEqual(initial());
     });
 
     it.each(['simple', 'standard', 'full'] as const)('uses shared %s preset layout and exact composite receipt', async (value) => {
@@ -949,8 +903,8 @@ describe('GTD Task Editor saved layout with unknown section keys', () => {
         if (!fields.ok) throw new Error(JSON.stringify(fields));
         expect(fields.value.taskEditor.groups.map((group) => group.id))
             .toEqual(['basic', 'scheduling', 'organization', 'details']);
-        expect(fields.value.taskEditor.groups.reduce((total, group) => total + group.fields.length, 0))
-            .toBe(DEFAULT_TASK_EDITOR_ORDER.length);
+        expect(fields.value.taskEditor.groups.reduce((total, group) => total + group.fields.length, 0)
+            + fields.value.taskEditor.headerFields.length).toBe(DEFAULT_TASK_EDITOR_ORDER.length);
         expect(fields.value.taskEditor.expandedResetKey).toBe('[true,null,null]');
         expect(env.saves()).toBe(0);
     });
@@ -1232,11 +1186,12 @@ describe('prepared GTD workflow defaults', () => {
         { type: 'focusTaskLimit', value: 5 },
         { type: 'focusIncludeStartDates', value: false },
         { type: 'defaultProjectFlowMode', value: 'sequential' },
+        { type: 'defaultProjectTaskStatus', value: 'someday' },
     ] as const)('saves and cold-replays $type with only the chosen raw field and GTD stamp', async (edit) => {
         const env = await open(initial());
         const { options, envelope, prepared } = await planned(env, edit);
         expect(Object.keys(options.expected).sort()).toEqual([
-            'defaultScheduleTime', 'focusTaskLimit', 'focusIncludeStartDates', 'defaultProjectFlowMode', 'pomodoro'].sort());
+            'defaultScheduleTime', 'focusTaskLimit', 'focusIncludeStartDates', 'defaultProjectFlowMode', 'defaultProjectTaskStatus', 'pomodoro', 'matrix'].sort());
         expect(options.expected[edit.type]).toMatchObject({ present: false, value: null, stampPresent: true, stamp: AT });
         expect(options.hub[edit.type].label).toEqual(expect.any(String));
         expect(env.host.validatePreparedGtdWorkflow(envelope)).toEqual({ ok: true, value: prepared.result });
@@ -1262,6 +1217,8 @@ describe('prepared GTD workflow defaults', () => {
                 focusIncludeStartDates: { value: false, edit: { type: 'focusIncludeStartDates', value: true } },
             } } });
             env.changeSaved((data) => ({ ...data, settings: { ...data.settings, language: 'ko' } }));
+        } else if (edit.type === 'defaultProjectTaskStatus') {
+            expect(resolveNewProjectTaskStatus(env.data().settings)).toBe('someday');
         } else {
             const project = env.host.prepareProjectCreate({ requestId: '10300000-0000-4000-8000-000000000103',
                 title: 'Uses saved GTD flow', areaId: null });
@@ -1303,6 +1260,10 @@ describe('prepared GTD workflow defaults', () => {
         }
         expect(options.value.hub.defaultProjectFlowMode.options.map((row) => row.value))
             .toEqual(['parallel', 'sequential']);
+        for (const value of ['waiting', 'inbox', '', true])
+            expect(await env.host.prepareGtdWorkflow({ requestId: ID,
+                edit: { type: 'defaultProjectTaskStatus', value }, expected: options.value.expected.defaultProjectTaskStatus }))
+                .toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
         for (const value of [0, 6, 100, '5'])
             expect(await env.host.prepareGtdWorkflow({ requestId: ID,
                 edit: { type: 'focusTaskLimit', value }, expected: options.value.expected.focusTaskLimit }))
@@ -1428,7 +1389,7 @@ describe('prepared GTD workflow defaults', () => {
                 error: { code: 'INVALID_INPUT' } });
         }
         for (const [type, bad] of [['focusTaskLimit', '5'], ['defaultScheduleTime', 930],
-            ['defaultProjectFlowMode', null]] as const) {
+            ['defaultProjectFlowMode', null], ['defaultProjectTaskStatus', null]] as const) {
             const start = initial(); start.settings.gtd = { ...start.settings.gtd, [type]: bad };
             const other = await open(start);
             expect(await other.host.getGtdWorkflowOptions({})).toMatchObject({ ok: false,
@@ -2689,5 +2650,104 @@ describe('GTD Capture audio retention uses the existing workflow receipt', () =>
             syncPreferencesUpdatedAt: { ...data.settings.syncPreferencesUpdatedAt, gtd: '2026-10-01T00:00:00.000Z' } } }));
         expect(await cold.host.commitPreparedGtdWorkflow(envelope)).toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } });
         expect(cold.saves()).toBe(0);
+    });
+});
+
+
+describe('durable Eisenhower matrix feature switch (#1179)', () => {
+    const matrixStart = (features: AppData['settings']['features']): AppData => {
+        const data = pomodoroStart(); data.settings.features = features;
+        return data;
+    };
+    const plannedMatrix = async (env: Awaited<ReturnType<typeof open>>, value: boolean) => {
+        const options = await env.host.getGtdWorkflowOptions({});
+        if (!options.ok || !options.value.expected.matrix) throw new Error(JSON.stringify(options));
+        const request: NativeGtdWorkflowRequest = { requestId: ID, edit: { type: 'matrix', value }, expected: options.value.expected.matrix };
+        const plan = await env.host.prepareGtdWorkflow(request);
+        if (!plan.ok || plan.value.kind !== 'prepared') throw new Error(JSON.stringify(plan));
+        return { options: options.value, request, envelope: { request, prepared: plan.value.prepared } };
+    };
+
+    it('offers the matrix row and witness only while Priorities is on', async () => {
+        const on = await open(initial());
+        const read = await on.host.getGtdWorkflowOptions({});
+        expect(read.ok).toBe(true); if (!read.ok) return;
+        expect(read.value.hub.matrix).toEqual(buildGtdSettingsModel({ settings: initial().settings, areas: [],
+            taskOpenMode: 'automatic', t: getTranslator('en') }).hub.matrix);
+        expect(read.value.hub.matrix).toMatchObject({ value: false, edit: { type: 'matrix', value: true } });
+        expect(read.value.expected.matrix).toEqual({ parentPresent: false, present: false, value: null, stampPresent: true, stamp: AT });
+        expect(read.value.expected.pomodoro).toEqual(read.value.expected.matrix);
+
+        const stored = await open(matrixStart({ priorities: true, matrix: true }));
+        const storedRead = await stored.host.getGtdWorkflowOptions({});
+        expect(storedRead.ok && storedRead.value.hub.matrix).toMatchObject({ value: true, edit: { type: 'matrix', value: false } });
+        expect(storedRead.ok && storedRead.value.expected.matrix).toMatchObject({ parentPresent: true, present: true, value: true });
+
+        const off = await open(matrixStart({ priorities: false, matrix: true }));
+        const offRead = await off.host.getGtdWorkflowOptions({});
+        expect(offRead.ok).toBe(true); if (!offRead.ok) return;
+        expect(offRead.value.hub.matrix).toBeNull();
+        expect(offRead.value.expected.matrix).toBeNull();
+        expect(Object.keys(offRead.value.expected)).toContain('matrix');
+        expect(JSON.parse(JSON.stringify(offRead.value.expected)).matrix).toBeNull();
+    });
+
+    it('writes features.matrix with a fresh witness and changes nothing else', async () => {
+        const start = matrixStart({ priorities: true, pomodoro: true });
+        const env = await open(start);
+        const frozen = await plannedMatrix(env, true);
+        expect(env.host.validatePreparedGtdWorkflow(frozen.envelope)).toEqual({ ok: true,
+            value: { type: 'matrix', value: true, changed: true } });
+        expect(await env.host.commitPreparedGtdWorkflow(frozen.envelope)).toEqual({ ok: true,
+            value: { type: 'matrix', value: true, changed: true } });
+        const saved = env.data().settings;
+        expect(saved.features).toEqual({ priorities: true, pomodoro: true, matrix: true });
+        const rest = (settings: AppData['settings']) => Object.fromEntries(Object.entries(settings)
+            .filter(([key]) => !['ai', 'features', 'syncPreferencesUpdatedAt'].includes(key)));
+        expect(rest(saved)).toEqual(rest(start.settings));
+        expect(Object.keys(saved.syncPreferencesUpdatedAt ?? {})).toEqual(Object.keys(start.settings.syncPreferencesUpdatedAt ?? {}));
+        expect(env.data().tasks).toEqual(start.tasks);
+        expect(await env.host.commitPreparedGtdWorkflow(frozen.envelope)).toEqual({ ok: true,
+            value: { type: 'matrix', value: true, changed: true } });
+
+        const flipped = await plannedMatrix(env, false);
+        expect(await env.host.commitPreparedGtdWorkflow(flipped.envelope)).toMatchObject({ ok: true });
+        expect(env.data().settings.features).toEqual({ priorities: true, pomodoro: true, matrix: false });
+    });
+
+    it('refuses a stale witness before preparing and before committing', async () => {
+        const env = await open(matrixStart({ priorities: true }));
+        const options = await env.host.getGtdWorkflowOptions({});
+        if (!options.ok || !options.value.expected.matrix) throw new Error(JSON.stringify(options));
+        env.changeSaved((data) => ({ ...data, settings: { ...data.settings, features: { priorities: true, matrix: true } } }));
+        expect(await env.host.prepareGtdWorkflow({ requestId: ID, edit: { type: 'matrix', value: true },
+            expected: options.value.expected.matrix })).toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } });
+
+        const fresh = await open(matrixStart({ priorities: true }));
+        const frozen = await plannedMatrix(fresh, true);
+        fresh.changeSaved((data) => ({ ...data, settings: { ...data.settings, features: { priorities: true, matrix: false } } }));
+        expect(await fresh.host.commitPreparedGtdWorkflow(frozen.envelope)).toMatchObject({ ok: false,
+            error: { code: 'STALE_REVISION' } });
+        expect(fresh.data().settings.features).toEqual({ priorities: true, matrix: false });
+    });
+
+    it('refuses writes while Priorities is off, even a no-op, and refuses the wrong inverse', async () => {
+        const live = await open(matrixStart({ priorities: true }));
+        const options = await live.host.getGtdWorkflowOptions({});
+        if (!options.ok || !options.value.expected.matrix) throw new Error(JSON.stringify(options));
+        expect(await live.host.prepareGtdWorkflow({ requestId: ID, edit: { type: 'matrix', value: false },
+            expected: options.value.expected.matrix })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+        expect(await live.host.prepareGtdWorkflow({ requestId: ID, edit: { type: 'matrix', value: 'yes' },
+            expected: options.value.expected.matrix } as never)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+        live.changeSaved((data) => ({ ...data, settings: { ...data.settings, features: { priorities: false } } }));
+        expect(await live.host.prepareGtdWorkflow({ requestId: ID, edit: { type: 'matrix', value: true },
+            expected: options.value.expected.matrix })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+
+        const noop = await open(matrixStart({ priorities: false, matrix: true }));
+        expect(await noop.host.prepareGtdWorkflow({ requestId: ID, edit: { type: 'matrix', value: true },
+            expected: { parentPresent: true, present: true, value: true, stampPresent: true, stamp: AT } }))
+            .toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+        expect(live.saves() + noop.saves()).toBe(0);
+        expect(noop.data().settings.features).toEqual({ priorities: false, matrix: true });
     });
 });

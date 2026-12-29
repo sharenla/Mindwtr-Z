@@ -74,16 +74,18 @@ export async function restoreDeletedTasksWithFeedback(
     taskIds: string[],
     restoreTask: (taskId: string) => Promise<unknown> | unknown,
     showToast: ShowToast,
-): Promise<void> {
+): Promise<boolean> {
     try {
         const results = await Promise.all(taskIds.map((taskId) => restoreTask(taskId)));
         results.forEach(assertTaskActionSucceeded);
+        return true;
     } catch (error) {
         reportError('Failed to restore deleted tasks', error);
         const message = error instanceof Error && error.message
             ? error.message
             : 'Failed to restore deleted tasks';
         showToast(message, 'error');
+        return false;
     }
 }
 
@@ -171,6 +173,13 @@ export function useTaskSelection(
         setMultiSelectedIds(new Set(visibleIds));
     }, [visibleIds]);
 
+    const replaceSelection = useCallback((ids: string[]) => {
+        const next = new Set(ids.filter((id) => visibleIdSet.has(id)));
+        anchorIdRef.current = null;
+        setMultiSelectedIds(next);
+        setSelectionMode(next.size > 0);
+    }, [visibleIdSet]);
+
     const clearTaskSelection = useCallback(() => {
         anchorIdRef.current = null;
         setMultiSelectedIds(new Set());
@@ -241,13 +250,14 @@ export function useTaskSelection(
             confirm: options?.confirm,
             afterSuccess: () => {
                 if (restoreTask) {
-                    const undo = registerUndoableAction(() => {
-                        void restoreDeletedTasksWithFeedback(
+                    const undo = registerUndoableAction(
+                        () => restoreDeletedTasksWithFeedback(
                             deletedIds,
                             restoreTask,
                             showToast ?? (() => undefined),
-                        );
-                    });
+                        ),
+                        { taskIds: deletedIds, redo: () => batchDeleteTasks(deletedIds) },
+                    );
                     if (undoNotificationsEnabled && showToast) {
                         const deletedMessage = deletedIds.length === 1
                             ? translate('list.taskDeleted', 'Task deleted')
@@ -387,6 +397,7 @@ export function useTaskSelection(
         moveSelectedTasks,
         moveSelectedTasksToDestination,
         organizeSelectedTasks,
+        replaceSelection,
         runSelectedTaskAction,
         selectedIdsArray,
         selectionMode,

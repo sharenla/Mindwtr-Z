@@ -10,6 +10,7 @@ import {
     type OptInSidebarViewId,
 } from '../lib/sidebar-views';
 import { getWorkspaceCache } from '../lib/workspace-cache';
+import type { TaskQuickEditField } from '../components/Task/TaskQuickActionMenu';
 
 type ToastPauseReason = 'pointer' | 'focus';
 
@@ -68,6 +69,9 @@ export const LIST_OPTIONS_STORAGE_KEY = 'mindwtr:list-options:v1';
 
 export type ProjectLayout = 'list' | 'columns';
 export const PROJECT_LAYOUTS_STORAGE_KEY = 'mindwtr:project-layouts:v1';
+export const OPEN_PROJECT_NOTES_STORAGE_KEY = 'mindwtr:open-project-notes:v1';
+export const MAX_OPEN_PROJECT_NOTES = 200;
+export const HIDE_DONE_CHECKLIST_ITEMS_STORAGE_KEY = 'mindwtr:view:checklist:hide-done:v1';
 
 const DEFAULT_LIST_OPTIONS: ListOptions = {
     showDetails: false,
@@ -163,6 +167,38 @@ function pruneProjectLayouts(layouts: Record<string, ProjectLayout>): Record<str
     return pruned;
 }
 
+function readStoredOpenProjectNotes(): string[] {
+    const storage = getPersistentStorage();
+    if (!storage) return [];
+    try {
+        const parsed = JSON.parse(storage.getItem(OPEN_PROJECT_NOTES_STORAGE_KEY) || '[]') as unknown;
+        return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
+    } catch {
+        return [];
+    }
+}
+
+function nextOpenProjectNotes(current: readonly string[], projectId: string, open: boolean): string[] {
+    const allProjects = useTaskStore.getState()._allProjects;
+    const liveIds = allProjects.length > 0
+        ? new Set(allProjects.filter((project) => !project.deletedAt).map((project) => project.id))
+        : null;
+    const next = current.filter((id) => id !== projectId && (!liveIds || liveIds.has(id)));
+    if (open) next.push(projectId);
+    return next.slice(-MAX_OPEN_PROJECT_NOTES);
+}
+
+function saveStoredOpenProjectNotes(projectIds: readonly string[]) {
+    const storage = getPersistentStorage();
+    if (!storage) return;
+    try {
+        if (projectIds.length === 0) storage.removeItem(OPEN_PROJECT_NOTES_STORAGE_KEY);
+        else storage.setItem(OPEN_PROJECT_NOTES_STORAGE_KEY, JSON.stringify(projectIds));
+    } catch {
+
+    }
+}
+
 function readStoredSidebarViews<T extends string>(storageKey: string, sanitize: (value: unknown) => T[]): T[] {
     const storage = getPersistentStorage();
     if (!storage) return [];
@@ -211,6 +247,27 @@ export type ProjectNextActionPromptState = {
     sectionTitle?: string;
 };
 
+export type TaskEditorPaneState = { taskId: string; inboxSession: boolean; field?: TaskQuickEditField | null };
+
+function readStoredHideDoneChecklistItems(): boolean {
+    try {
+        return getPersistentStorage()?.getItem(HIDE_DONE_CHECKLIST_ITEMS_STORAGE_KEY) === '1';
+    } catch {
+        return false;
+    }
+}
+
+function saveStoredHideDoneChecklistItems(hidden: boolean) {
+    const storage = getPersistentStorage();
+    if (!storage) return;
+    try {
+        if (hidden) storage.setItem(HIDE_DONE_CHECKLIST_ITEMS_STORAGE_KEY, '1');
+        else storage.removeItem(HIDE_DONE_CHECKLIST_ITEMS_STORAGE_KEY);
+    } catch {
+
+    }
+}
+
 interface UiState {
     projectNextActionPrompt: ProjectNextActionPromptState | null;
     setProjectNextActionPrompt: (value: ProjectNextActionPromptState | null) => void;
@@ -242,6 +299,8 @@ interface UiState {
     setListOptions: (partial: Partial<UiState['listOptions']>) => void;
     editingTaskId: string | null;
     setEditingTaskId: (value: string | null) => void;
+    editorPane: TaskEditorPaneState | null;
+    setEditorPane: (value: TaskEditorPaneState | null) => void;
     expandedTaskIds: Record<string, true>;
     collapseAllTaskDetails: () => void;
     setTaskExpanded: (taskId: string, expanded: boolean) => void;
@@ -252,15 +311,28 @@ interface UiState {
     setBoardFilters: (partial: Partial<UiState['boardFilters']>) => void;
     projectView: {
         selectedProjectId: string | null;
+        revealSectionId?: string;
+        createProjectRequested?: boolean;
     };
     setProjectView: (partial: Partial<UiState['projectView']>) => void;
+    weeklyReviewReturn: WeeklyReviewReturn;
+    setWeeklyReviewReturn: (value: WeeklyReviewReturn) => void;
     projectLayouts: Record<string, ProjectLayout>;
     setProjectLayout: (projectId: string, layout: ProjectLayout) => void;
+    openProjectNotes: string[];
+    setProjectNotesOpen: (projectId: string, open: boolean) => void;
+    hideDoneChecklistItems: boolean;
+    setHideDoneChecklistItems: (hidden: boolean) => void;
     hiddenSidebarViews: HideableSidebarViewId[];
     setSidebarViewHidden: (viewId: HideableSidebarViewId, hidden: boolean) => void;
     shownOptInSidebarViews: OptInSidebarViewId[];
     setOptInSidebarViewShown: (viewId: OptInSidebarViewId, shown: boolean) => void;
 }
+
+export type WeeklyReviewReturn = {
+    projectId: string | null;
+    reopenRequested: boolean;
+};
 
 export const useUiStore = createWithEqualityFn<UiState>()((set, get) => ({
     projectNextActionPrompt: null,
@@ -328,6 +400,8 @@ export const useUiStore = createWithEqualityFn<UiState>()((set, get) => ({
     setEditingTaskId: (value) => set(value === null
         ? { editingTaskId: null }
         : { editingTaskId: value, expandedTaskIds: {} }),
+    editorPane: null,
+    setEditorPane: (value) => set({ editorPane: value }),
     expandedTaskIds: {},
     collapseAllTaskDetails: () =>
         set((state) => (Object.keys(state.expandedTaskIds).length === 0 ? state : { expandedTaskIds: {} })),
@@ -351,6 +425,8 @@ export const useUiStore = createWithEqualityFn<UiState>()((set, get) => ({
     },
     setProjectView: (partial) =>
         set((state) => ({ projectView: { ...state.projectView, ...partial } })),
+    weeklyReviewReturn: { projectId: null, reopenRequested: false },
+    setWeeklyReviewReturn: (weeklyReviewReturn) => set({ weeklyReviewReturn }),
     projectLayouts: readStoredProjectLayouts(),
     setProjectLayout: (projectId, layout) =>
         set((state) => {
@@ -358,6 +434,18 @@ export const useUiStore = createWithEqualityFn<UiState>()((set, get) => ({
             saveStoredProjectLayouts(projectLayouts);
             return { projectLayouts };
         }),
+    openProjectNotes: readStoredOpenProjectNotes(),
+    setProjectNotesOpen: (projectId, open) =>
+        set((state) => {
+            const openProjectNotes = nextOpenProjectNotes(state.openProjectNotes, projectId, open);
+            saveStoredOpenProjectNotes(openProjectNotes);
+            return { openProjectNotes };
+        }),
+    hideDoneChecklistItems: readStoredHideDoneChecklistItems(),
+    setHideDoneChecklistItems: (hidden) => {
+        saveStoredHideDoneChecklistItems(hidden);
+        set({ hideDoneChecklistItems: hidden });
+    },
     hiddenSidebarViews: readStoredSidebarViews(HIDDEN_SIDEBAR_VIEWS_STORAGE_KEY, sanitizeHiddenSidebarViews),
     setSidebarViewHidden: (viewId, hidden) =>
         set((state) => {

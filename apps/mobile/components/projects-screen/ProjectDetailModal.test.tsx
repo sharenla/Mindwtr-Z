@@ -1576,7 +1576,7 @@ describe('ProjectDetailModal lifecycle actions', () => {
         expect(findContainingModal(archiveAction)?.props.visible).toBe(true);
         const description = archiveAction.findAll((node) => (
             typeof node.props.children === 'string'
-            && node.props.children.toLowerCase().includes('archived')
+            && node.props.children.toLowerCase().includes('moves it to completed')
         ));
         expect(description.length).toBeGreaterThan(0);
     });
@@ -1767,6 +1767,29 @@ describe('ProjectDetailModal reorder option under a custom sort', () => {
             tree.root.findAllByType(Text).some((node) =>
                 String(node.props.children) === 'Available when Sort is Default'),
         ).toBe(true);
+    });
+
+    it('offers no Order row while the project holds only hidden cancelled tasks (#1691)', () => {
+        const cancelled = {
+            id: 'cancelled-task',
+            title: 'Dropped',
+            status: 'archived',
+            cancelledAt: '2026-05-12T00:00:00.000Z',
+            projectId: project('active').id,
+            createdAt: '2026-05-12T00:00:00.000Z',
+            updatedAt: '2026-05-12T00:00:00.000Z',
+        } as Task;
+        let tree!: ReturnType<typeof create>;
+
+        act(() => {
+            tree = create(<ProjectDetailModal {...createProjectDetailModalProps({ tasks: [cancelled] })} />);
+        });
+
+        act(() => {
+            tree.root.findByProps({ testID: 'project-task-view-options-button' }).props.onPress();
+        });
+
+        expect(tree.root.findAllByProps({ testID: 'project-view-reorder-option' })).toHaveLength(0);
     });
 
     it('keeps the Order row enabled under the default sort', () => {

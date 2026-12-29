@@ -139,6 +139,9 @@ const t = (key: string) => {
         'recurrence.occurrenceUnit': 'occurrence(s)',
         'recurrence.monthlyOnDay': 'Monthly on same day',
         'recurrence.custom': 'Custom...',
+        'recurrence.onlyInMonths': 'Only in these months',
+        'recurrence.summaryOnlyInMonths': 'Only in {{months}}',
+        'recurrence.lastMonthHint': 'Choose another month before removing this one.',
         'status.inbox': 'Inbox',
         'status.next': 'Next',
         'status.waiting': 'Waiting',
@@ -1572,6 +1575,64 @@ describe('TaskItemFieldRenderer date clear buttons', () => {
         expect(setField).toHaveBeenCalledWith('recurrenceRRule', 'FREQ=MONTHLY;INTERVAL=3;BYMONTHDAY=15');
     });
 
+    it('limits a recurrence to chosen months behind the Only in these months option (#1664)', () => {
+        const { getByRole, getByLabelText, queryByRole } = render(
+            <LanguageProvider>
+                <DraftFieldHarness
+                    fieldId="recurrence"
+                    initialDraft={{ recurrence: 'weekly', recurrenceRRule: 'FREQ=WEEKLY;BYDAY=SA', dueDate: '2027-07-03' }}
+                />
+            </LanguageProvider>
+        );
+        fireEvent.click(getByRole('button', { name: 'Weekly on Sat · Ends: Never' }));
+        expect(queryByRole('group', { name: 'Only in these months' })).toBeNull();
+
+        fireEvent.click(getByRole('checkbox', { name: 'Only in these months' }));
+        const months = getByRole('group', { name: 'Only in these months' });
+        expect(within(months).getByRole('button', { name: 'July' })).toHaveAttribute('aria-pressed', 'true');
+        expect(within(months).getAllByRole('button')).toHaveLength(12);
+
+        fireEvent.click(within(months).getByRole('button', { name: 'January' }));
+        expect(getByRole('button', { name: 'Weekly on Sat · Only in Jan, Jul · Ends: Never' })).toBeTruthy();
+
+        fireEvent.click(within(months).getByRole('button', { name: 'July' }));
+        const lastMonth = within(months).getByRole('button', { name: 'January' });
+        expect(lastMonth).toHaveAttribute('aria-disabled', 'true');
+        expect(lastMonth).toHaveAttribute('title', 'Choose another month before removing this one.');
+        fireEvent.click(lastMonth);
+        expect(lastMonth).toHaveAttribute('aria-pressed', 'true');
+
+        fireEvent.change(getByLabelText('Recurrence'), { target: { value: 'daily' } });
+        expect(getByRole('button', { name: 'Daily · Only in Jan · Ends: Never' })).toBeTruthy();
+
+        fireEvent.click(getByRole('checkbox', { name: 'Only in these months' }));
+        expect(getByRole('button', { name: 'Daily · Ends: Never' })).toBeTruthy();
+        expect(queryByRole('group', { name: 'Only in these months' })).toBeNull();
+
+        fireEvent.click(getByRole('checkbox', { name: 'Only in these months' }));
+        fireEvent.change(getByLabelText('Recurrence'), { target: { value: 'yearly' } });
+        expect(getByRole('button', { name: 'Yearly · Ends: Never' })).toBeTruthy();
+        expect(queryByRole('checkbox', { name: 'Only in these months' })).toBeNull();
+    });
+
+    it('shows the months of an imported yearly rule and lets them be removed (#1664)', () => {
+        const { getByRole, queryByRole } = render(
+            <LanguageProvider>
+                <DraftFieldHarness
+                    fieldId="recurrence"
+                    initialDraft={{ recurrence: 'yearly', recurrenceRRule: 'FREQ=YEARLY;BYMONTH=1,7' }}
+                />
+            </LanguageProvider>
+        );
+        fireEvent.click(getByRole('button', { name: 'Yearly · Only in Jan, Jul · Ends: Never' }));
+        const months = getByRole('group', { name: 'Only in these months' });
+        expect(within(months).getByRole('button', { name: 'July' })).toHaveAttribute('aria-pressed', 'true');
+
+        fireEvent.click(getByRole('checkbox', { name: 'Only in these months' }));
+        expect(getByRole('button', { name: 'Yearly · Ends: Never' })).toBeTruthy();
+        expect(queryByRole('checkbox', { name: 'Only in these months' })).toBeNull();
+    });
+
     it('rests a set recurrence rule as a one-sentence summary row', () => {
         const { getByRole, queryByLabelText } = render(
             <LanguageProvider>
@@ -2175,5 +2236,103 @@ describe('browser description image paste', () => {
             extra: { releaseCheck: 'v1.3.8/description-clipboard-images', count: 1 },
         });
         delete (window as typeof window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    });
+});
+
+describe('description rich HTML paste (#1684)', () => {
+    const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+    const clipboard = (html: string, text: string, files: File[] = []) => ({
+        items: files.map((file) => ({ kind: 'file', type: file.type, getAsFile: () => file })),
+        files,
+        types: ['text/html', 'text/plain', ...(files.length ? ['Files'] : [])],
+        getData: (type: string) => (type === 'text/html' ? html : type === 'text/plain' ? text : ''),
+    });
+    const attachmentFor = (id: string, file: File) => ({ id, kind: 'file' as const, title: file.name, uri: `/data/attachments/${id}.png`, mimeType: file.type, createdAt: baseTask.createdAt, updatedAt: baseTask.updatedAt });
+
+    afterEach(() => {
+        cleanup();
+        delete (window as typeof window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    });
+
+    it('converts pasted email HTML to Markdown and saves its embedded image as an attachment', async () => {
+        logMocks.logInfo.mockClear();
+        const addDroppedFileAttachments = vi.fn(async (files: File[]) => [attachmentFor('mail-image', files[0])]);
+        const { getByRole } = render(<DraftFieldHarness fieldId="description" initialDraft={{ description: 'Notes: ' }} attachments={{ addDroppedFileAttachments }} />);
+        const textarea = getByRole('textbox', { name: 'Description' }) as HTMLTextAreaElement;
+        textarea.setSelectionRange(7, 7);
+        const html = `<div>See <a href="https://example.com/plan">the plan</a> and <b>reply</b>.</div><div><img src="${PNG}" alt="chart"></div><img src="https://t.example.com/o.gif" width="1" height="1">`;
+        await act(async () => {
+            fireEvent.paste(textarea, { clipboardData: clipboard(html, 'See the plan and reply.') });
+        });
+        await vi.waitFor(() => expect(textarea.value).toBe('Notes: See [the plan](https://example.com/plan) and **reply**.\n![chart](mindwtr://attachment/mail-image)'));
+        expect(addDroppedFileAttachments).toHaveBeenCalledOnce();
+        expect(addDroppedFileAttachments.mock.calls[0][0][0]).toMatchObject({ type: 'image/png', name: 'pasted-image-1.png' });
+        expect(logMocks.logInfo).toHaveBeenCalledWith('Rich paste images saved as attachments', {
+            scope: 'attachment',
+            extra: { releaseCheck: 'v1.4.1/rich-html-paste-images', images: 1, withData: 1, saved: 1 },
+        });
+    });
+
+    it('fills cid images from clipboard image files and keeps the text when an image fails', async () => {
+        const photo = new File(['photo'], 'image.png', { type: 'image/png' });
+        const addDroppedFileAttachments = vi.fn(async (files: File[]) => (files[0].name === 'pasted-image-1.png' ? [attachmentFor('photo', files[0])] : []));
+        const { getByRole } = render(<DraftFieldHarness fieldId="description" initialDraft={{ description: '' }} attachments={{ addDroppedFileAttachments }} />);
+        const textarea = getByRole('textbox', { name: 'Description' }) as HTMLTextAreaElement;
+        const html = `<div><b>Site visit</b></div><div><img src="cid:one@mail" alt="photo"></div><div><img src="${PNG}" alt="too big"></div><div>End</div>`;
+        await act(async () => {
+            fireEvent.paste(textarea, { clipboardData: clipboard(html, 'Site visit\nEnd', [photo]) });
+        });
+        await vi.waitFor(() => expect(textarea.value).toBe('**Site visit**\n![photo](mindwtr://attachment/photo)\nEnd'));
+        expect(addDroppedFileAttachments).toHaveBeenCalledTimes(2);
+    });
+
+    it('logs pictures that arrive without data and skips clipboard files when their count does not match', async () => {
+        logMocks.logInfo.mockClear();
+        const extra = new File(['photo'], 'image.png', { type: 'image/png' });
+        const addDroppedFileAttachments = vi.fn(async () => []);
+        const { getByRole } = render(<DraftFieldHarness fieldId="description" initialDraft={{ description: '' }} attachments={{ addDroppedFileAttachments }} />);
+        const textarea = getByRole('textbox', { name: 'Description' }) as HTMLTextAreaElement;
+        const html = '<div><b>Report</b></div><div><img src="cid:a@mail"></div><div><img src="cid:b@mail"></div><div>Done</div>';
+        await act(async () => {
+            fireEvent.paste(textarea, { clipboardData: clipboard(html, 'Report\nDone', [extra]) });
+        });
+        await vi.waitFor(() => expect(textarea.value).toBe('**Report**\nDone'));
+        expect(addDroppedFileAttachments).not.toHaveBeenCalled();
+        expect(logMocks.logInfo).toHaveBeenCalledWith('Rich paste images saved as attachments', {
+            scope: 'attachment',
+            extra: { releaseCheck: 'v1.4.1/rich-html-paste-images', images: 2, withData: 0, saved: 0 },
+        });
+    });
+
+    it('keeps the single image paste path when the HTML holds only that image', async () => {
+        const image = new File(['image'], 'image.png', { type: 'image/png' });
+        const addDroppedFileAttachments = vi.fn(async () => [attachmentFor('copied-image', image)]);
+        const { getByRole } = render(<DraftFieldHarness fieldId="description" initialDraft={{ description: '' }} attachments={{ addDroppedFileAttachments }} />);
+        const textarea = getByRole('textbox', { name: 'Description' }) as HTMLTextAreaElement;
+        await act(async () => {
+            fireEvent.paste(textarea, { clipboardData: clipboard('<meta charset="utf-8"><img src="https://cdn.example.com/photo.png" alt="">', '', [image]) });
+        });
+        await vi.waitFor(() => expect(textarea.value).toBe('![Image](mindwtr://attachment/copied-image)'));
+    });
+
+    it('leaves plain HTML, code blocks and Ctrl+Shift+V to the plain text paste', () => {
+        const addDroppedFileAttachments = vi.fn(async () => []);
+        const { getByRole } = render(<DraftFieldHarness fieldId="description" initialDraft={{ description: '```\ncode\n```' }} attachments={{ addDroppedFileAttachments }} />);
+        const textarea = getByRole('textbox', { name: 'Description' }) as HTMLTextAreaElement;
+        const rich = clipboard('<p><b>Bold</b> <a href="https://example.com">link</a></p>', 'Bold link');
+
+        textarea.setSelectionRange(5, 5);
+        expect(fireEvent.paste(textarea, { clipboardData: rich })).toBe(true);
+
+        textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+        expect(fireEvent.paste(textarea, { clipboardData: clipboard('<p>Just text</p>', 'Just text') })).toBe(true);
+
+        fireEvent.keyDown(textarea, { key: 'V', code: 'KeyV', ctrlKey: true, shiftKey: true });
+        expect(fireEvent.paste(textarea, { clipboardData: rich })).toBe(true);
+        expect(textarea.value).toBe('```\ncode\n```');
+
+        textarea.setSelectionRange(0, 0);
+        expect(fireEvent.paste(textarea, { clipboardData: rich })).toBe(false);
+        expect(addDroppedFileAttachments).not.toHaveBeenCalled();
     });
 });

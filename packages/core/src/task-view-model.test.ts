@@ -318,12 +318,34 @@ describe('a Reference list ticks like a checklist (#1416)', () => {
         const readOnly = viewRow(true);
         expect(readOnly).toMatchObject({ tappable: false, add: null });
         expect(readOnly?.type === 'checklist' && readOnly.items.map((item) => item.accessibilityLabel))
-            .toEqual(['Alien. common.done', 'Brazil. status.active']);
+            .toEqual(['Alien. status.done', 'Brazil. status.active']);
     });
 
     it('keeps pasted - [x] entries checked', () => {
         const result = applyTaskChecklistEdit([{ id: 'a', title: '', isCompleted: false }], { kind: 'rename', index: 0, text: '- [x] Alien\n- [ ] Brazil\n- [x] Casablanca' }, { newId: ids() });
         expect(result?.checklist.map((item) => [item.title, item.isCompleted])).toEqual([['Alien', true], ['Brazil', false], ['Casablanca', true]]);
+    });
+});
+
+describe('the View tab offers + Add Item on a task with no checklist (#1692)', () => {
+    const checklistRow = (task: Partial<Task>, options: { readOnly?: boolean; showChecklistField?: boolean } = {}) => buildTaskViewModel({
+        task, projects: [], sections: [], areas: [], attachments: [],
+        prioritiesEnabled: false, timeEstimatesEnabled: false, showStatusField: false, readOnly: options.readOnly ?? false,
+        showChecklistField: options.showChecklistField ?? true,
+        t: (key) => key, formatDate: (value) => value, formatDueDate: (value) => value, formatTimeEstimateLabel: (value) => value,
+    }).find((row) => row.type === 'checklist');
+
+    it('shows an empty checklist with the add field on an editable task', () => {
+        expect(checklistRow({ status: 'next' })).toMatchObject({ type: 'checklist', label: 'taskEdit.checklist', items: [], add: { label: 'taskEdit.addItem' } });
+        expect(checklistRow({ status: 'reference' })).toMatchObject({ label: 'taskEdit.tab.list', items: [] });
+    });
+
+    it('stays hidden when the checklist field is off, the task is read-only, finished or deleted', () => {
+        expect(checklistRow({ status: 'next' }, { showChecklistField: false })).toBeUndefined();
+        expect(checklistRow({ status: 'next' }, { readOnly: true })).toBeUndefined();
+        expect(checklistRow({ status: 'done' })).toBeUndefined();
+        expect(checklistRow({ status: 'archived' })).toBeUndefined();
+        expect(checklistRow({ status: 'next', deletedAt: '2026-12-01T00:00:00.000Z' })).toBeUndefined();
     });
 });
 
@@ -390,5 +412,22 @@ describe('a file the sync server refused', () => {
         } finally {
             clearAttachmentUploadGiveUps();
         }
+    });
+});
+
+describe('the open labels on project, context and tag rows follow the app language (#1562)', () => {
+    it('reads them from the locale', async () => {
+        const german = await loadTranslations('de');
+        const rows = buildTaskViewModel({
+            task: { status: 'next', projectId: 'p1', contexts: ['@home'], tags: ['#launch'], checklist: [] },
+            projects: [{ id: 'p1', title: 'Launch' } as Project], sections: [], areas: [], attachments: [],
+            prioritiesEnabled: false, timeEstimatesEnabled: false, showStatusField: false, readOnly: false,
+            t: (key) => german[key] || key, formatDate: (value) => value, formatDueDate: (value) => value, formatTimeEstimateLabel: (value) => value,
+        });
+        const project = rows.find((row) => row.type === 'field' && row.field === 'project');
+        const tokens = rows.flatMap((row) => (row.type === 'tokens' ? row.items.map((item) => item.accessibilityLabel) : []));
+        expect(project?.type === 'field' && project.project?.accessibilityLabel).toBe('Projekt Launch öffnen');
+        expect(tokens).toEqual([german['task.aria.openContext'].replace('{{name}}', '@home'), german['task.aria.openTag'].replace('{{name}}', '#launch')]);
+        expect(tokens[0]).not.toBe('Open context @home');
     });
 });

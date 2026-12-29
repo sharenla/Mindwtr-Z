@@ -2,8 +2,10 @@ import { tFallback } from './i18n';
 import { getProjectSectionsForView } from './project-utils';
 import { createReferenceSearchPredicate } from './reference';
 import { taskMatchesFilterSelections } from './task-filter-selections';
+import { resolveNonDoneTaskSortBy } from './task-list-sort-options';
+import { isTaskActionable, isTaskCancelled } from './task-status';
 import { compareTasksByProjectOrder, getProjectFlowMode, sortDoneTasksForListView, sortTasksBy, splitCompletedTasks } from './task-utils';
-import type { FilterCriteria, Project, Section, Task, TaskSortBy, TaskStatus } from './types';
+import type { AppSettings, FilterCriteria, Project, Section, Task, TaskSortBy, TaskStatus } from './types';
 
 
 export const PROJECT_NO_SECTION_ID = 'no-section';
@@ -71,6 +73,11 @@ export type ProjectTaskListModelInput = {
     t: (key: string) => string;
 };
 
+
+export function getProjectCompletedGroupTitle(tasks: readonly Pick<Task, 'status' | 'cancelledAt'>[], t: (key: string) => string): string {
+    const completed = tFallback(t, 'list.done', tFallback(t, 'status.done', 'Completed'));
+    return tasks.some((task) => isTaskCancelled(task)) ? `${completed} / ${tFallback(t, 'task.cancelled', 'Cancelled')}` : completed;
+}
 
 export function sortProjectTasksByOrder<T extends { createdAt: string; id: string; order?: number; orderNum?: number }>(tasks: readonly T[]): T[] {
     return [...tasks].sort(compareTasksByProjectOrder);
@@ -173,7 +180,7 @@ export function buildProjectTaskListModel(input: ProjectTaskListModelInput): Pro
                 type: 'section',
                 id: syntheticIds.completed,
                 synthetic: 'completed',
-                title: tFallback(t, 'list.done', tFallback(t, 'status.done', 'Completed')),
+                title: getProjectCompletedGroupTitle(completedTasks, t),
                 count: completedTasks.length,
                 muted: true,
                 collapsible: true,
@@ -249,4 +256,24 @@ export function buildProjectTaskListModel(input: ProjectTaskListModelInput): Pro
         unsectioned.forEach((task) => items.push({ type: 'task', task, reorderSectionId }));
     }
     return { items: appendPiles(items), orderedTasks, sections };
+}
+
+export function getOpenTasksInProjectPageOrder(input: {
+    project: Pick<Project, 'id' | 'status' | 'taskSortBy'>;
+    projectTasks: readonly Task[];
+    sectionsById: ReadonlyMap<string, Section>;
+    settings: AppSettings;
+}): Task[] {
+    const { project, projectTasks, sectionsById, settings } = input;
+    const openTasks = projectTasks.filter(isTaskActionable);
+    const sortBy = resolveNonDoneTaskSortBy(project.taskSortBy, settings);
+    const sortedTasks = sortBy === 'default' ? sortProjectTasksByOrder(openTasks) : sortTasksBy(openTasks, sortBy);
+    const usedSectionIds = new Set(openTasks.map((task) => task.sectionId));
+    const usedSections = [...usedSectionIds].flatMap((id) => (id && sectionsById.get(id)) || []);
+    const sectionRankById = new Map<string | undefined, number>(
+        getProjectSectionsForView(project, usedSections).map((section, index) => [section.id, index]),
+    );
+    if (sectionRankById.size === 0) return sortedTasks;
+    const sectionRank = (task: Task) => sectionRankById.get(task.sectionId) ?? sectionRankById.size;
+    return sortedTasks.sort((a, b) => sectionRank(a) - sectionRank(b));
 }

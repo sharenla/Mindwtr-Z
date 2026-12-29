@@ -283,10 +283,12 @@ internal fun MarkdownReferenceList(assist: MarkdownAssist, field: TextFieldValue
     val frame = android.graphics.Rect().also { view.getWindowVisibleDisplayFrame(it) }
     val windowTop = IntArray(2).also { view.rootView.getLocationOnScreen(it) }[1]
     val gap = with(density) { 8.dp.roundToPx() }
-    val (lineTop, lineBottom) = assist.lineInWindow(field.selection.start) ?: (frame.top - windowTop to frame.top - windowTop)
+    val foldTop = LocalCrossedWindow.current?.foregroundFrame?.let { ((it.y + it.height) * density.density).roundToInt() } ?: Int.MAX_VALUE
+    val (typedTop, lineBottom) = assist.lineInWindow(field.selection.start) ?: (frame.top - windowTop to frame.top - windowTop)
+    val bottom = minOf(frame.bottom - windowTop - gap, foldTop)
+    val lineTop = minOf(typedTop, bottom + gap)
     val wanted = with(density) { minOf(320.dp, 20.dp + 60.dp * shown.items.size).roundToPx() }
-    val card = referenceCard(lineTop, lineBottom, frame.top - windowTop + gap, frame.bottom - windowTop - gap, gap, wanted)
-    val bottom = frame.bottom - windowTop - gap
+    val card = referenceCard(lineTop, lineBottom, frame.top - windowTop + gap, bottom, gap, wanted)
     val position = remember(card, lineTop, bottom, gap) {
         object : PopupPositionProvider {
             override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection, popupContentSize: IntSize) =
@@ -317,12 +319,14 @@ internal fun MarkdownReferenceList(assist: MarkdownAssist, field: TextFieldValue
 
 @Composable
 internal fun MarkdownInput(draft: MarkdownDraft, store: (String) -> Unit, enabled: Boolean, placeholder: String, description: String, style: TextStyle,
-                           modifier: Modifier, decoration: @Composable (@Composable () -> Unit) -> Unit, onBlur: () -> Unit = {}, assist: MarkdownAssist? = null) {
+                           modifier: Modifier, decoration: @Composable (@Composable () -> Unit) -> Unit, onBlur: () -> Unit = {}, assist: MarkdownAssist? = null,
+                           paste: NotePaste? = null) {
     val c = LocalTheme.current.colors
     val keyboard = LocalSoftwareKeyboardController.current
     LaunchedEffect(draft, enabled) { if (enabled) { draft.focus.requestFocus(); keyboard?.show() } }
     assist?.let { MarkdownReferenceList(it, draft.field, draft.focused) { next -> draft.change(next, store) } }
-    BasicTextField(draft.field, { typed ->
+    BasicTextField(draft.field, { pasted ->
+        val typed = paste?.typed(pasted, { draft.field }) { next -> draft.change(next, store) } ?: pasted
         val before = draft.field
         draft.change(typed, store)
         assist?.changed(before, typed, { draft.field }) { next -> draft.rewrite(next, store) }
@@ -352,7 +356,7 @@ internal fun MarkdownToolbar(model: InboxViewModel, draft: MarkdownDraft, store:
     if (shown == null || !draft.focused || !WindowInsets.isImeVisible) return
     val c = LocalTheme.current.colors
 
-    val width = LocalConfiguration.current.screenWidthDp
+    val width = LocalDialogPlace.current?.card?.width?.toInt() ?: LocalConfiguration.current.screenWidthDp
     val button = ((width - 16 - 18 - 2 * (shown.size - 1)) / (shown.size + 1)).coerceIn(32, 40)
     val iconSize = (button * 0.58f).roundToInt().coerceIn(18, 22)
     val fontSize = (button * 0.36f).roundToInt().coerceIn(12, 14)

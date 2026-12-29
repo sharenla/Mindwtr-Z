@@ -395,6 +395,25 @@ describe.each(ROSTERS)('%s', (_name, axes) => {
     });
 });
 
+describe('groupTasks group values (#1703)', () => {
+    it('marks the value each project, area, context and tag group shows, and nothing for other axes', () => {
+        const areas: Area[] = [{ id: 'a1', name: 'Work', order: 0, createdAt: '', updatedAt: '' }];
+        const project = { id: 'p1', title: 'Launch', status: 'active', color: '#000', order: 0, tagIds: [], areaId: 'a1', createdAt: '', updatedAt: '' } as Project;
+        const tasks = [
+            baseTask({ id: 't1', projectId: 'p1', contexts: ['@home'], tags: ['#fun'], priority: 'high' }),
+            baseTask({ id: 't2' }),
+        ];
+        const inputs = { tasks, areas, projectMap: new Map([[project.id, project]]), t: (key: string) => key };
+        const shows = (axis: TaskGroupAxis) => groupTasks(axis, inputs).map((group) => [group.id, group.shows ?? null]);
+        expect(shows('project')).toEqual([['project:p1', { kind: 'project', value: 'p1' }], ['project:none', { kind: 'project', value: 'none' }]]);
+        expect(shows('area')).toEqual([['area:a1', { kind: 'area', value: 'a1' }], ['general', { kind: 'area', value: 'general' }]]);
+        expect(shows('context')).toEqual([['context:@home', { kind: 'context', value: '@home' }], ['context:none', { kind: 'context', value: 'none' }]]);
+        expect(shows('tag')).toEqual([['tag:#fun', { kind: 'tag', value: '#fun' }], ['tag:none', { kind: 'tag', value: 'none' }]]);
+        expect(shows('priority').every(([, value]) => value === null)).toBe(true);
+        expect(shows('status').every(([, value]) => value === null)).toBe(true);
+    });
+});
+
 describe('sanitizeAxis', () => {
     it('falls back for anything the roster does not offer', () => {
         expect(sanitizeAxis(REFERENCE_AXES, 'energy', 'none')).toBe('none');
@@ -460,5 +479,34 @@ describe('contexts view state persistence', () => {
     it('still rejects an axis the Contexts dropdown does not offer', () => {
         const state = sanitizeContextsViewState({ groupBy: 'energy' }, DEFAULT_CONTEXTS_VIEW_STATE);
         expect(state.groupBy).toBe('none');
+    });
+});
+
+describe('grouping by energy (#1702)', () => {
+    it('lists high, medium and low energy, then a muted No energy group, with translated titles', () => {
+        const labels: Record<string, string> = {
+            'energyLevel.low': 'Low energy',
+            'energyLevel.medium': 'Medium energy',
+            'energyLevel.high': 'High energy',
+            'focus.group.noEnergy': 'No energy',
+        };
+        const groups = groupTasks('energy', {
+            tasks: [
+                baseTask({ id: 'high', energyLevel: 'high' }),
+                baseTask({ id: 'none' }),
+                baseTask({ id: 'low', energyLevel: 'low' }),
+                baseTask({ id: 'medium', energyLevel: 'medium' }),
+            ],
+            areas: [],
+            projectMap: new Map(),
+            t: (key: string) => labels[key] ?? key,
+        });
+        expect(groups.map((group) => [group.id, group.title, group.tasks.map((task) => task.id)])).toEqual([
+            ['energy:high', 'High energy', ['high']],
+            ['energy:medium', 'Medium energy', ['medium']],
+            ['energy:low', 'Low energy', ['low']],
+            ['energy:none', 'No energy', ['none']],
+        ]);
+        expect(groups.map((group) => group.muted === true)).toEqual([false, false, false, true]);
     });
 });

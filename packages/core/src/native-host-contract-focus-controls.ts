@@ -18,7 +18,9 @@ import {
     planFocusFilterDelete,
     planFocusFilterMove,
     planFocusFilterSave,
+    normalizeFocusSortBy,
     planFocusGroupChange,
+    planFocusSortChange,
     type FocusControlEdit,
     type FocusControlsModel,
     type FocusControlState,
@@ -63,8 +65,10 @@ export type NativeFocusControlsInput = {
 };
 
 
+const syncedFocusSortBy = (): SortField => normalizeFocusSortBy(useTaskStore.getState().settings.gtd?.focusSortBy);
+
 export function readNativeFocusControls(value: unknown): FocusControlState | null {
-    if (value === undefined) return DEFAULT_FOCUS_CONTROL_STATE;
+    if (value === undefined) return { ...DEFAULT_FOCUS_CONTROL_STATE, sortBy: syncedFocusSortBy() };
     if (!isObjectRecord(value) || Object.keys(value).some((key) => !CONTROL_KEYS.has(key))) return null;
     if (value.preservedCriteria !== undefined && !isPreservedFilterCriteria(value.preservedCriteria)) return null;
     const filters = readFilterState(value.filters);
@@ -77,7 +81,7 @@ export function readNativeFocusControls(value: unknown): FocusControlState | nul
     return {
         filters,
         savedFilterId: (value.savedFilterId as string | null | undefined) ?? null,
-        sortBy: (value.sortBy as SortField | undefined) ?? DEFAULT_FOCUS_SORT_BY,
+        sortBy: (value.sortBy as SortField | undefined) ?? syncedFocusSortBy(),
         ...(value.preservedCriteria ? { preservedCriteria: value.preservedCriteria as FilterCriteria } : {}),
     };
 }
@@ -309,13 +313,13 @@ export function buildNativeFocusControls(model: FocusControlsModel, ctx: { t: Tr
             doneLabel: tf('common.done', 'Done'),
             sort: {
                 label: tf('sort.label', 'Sort'),
-                options: getFocusSortOptions(model.prioritiesEnabled).map((value) => ({
+                options: getFocusSortOptions(model.prioritiesEnabled, model.options.visibility.energyLevel).map((value) => ({
                     value, label: getFocusSortByLabel(value, t), selected: perspective.effectiveSortBy === value, edit: { type: 'sort', sortBy: value },
                 })),
             },
             group: {
                 label: tf('focus.groupBy', 'Group next actions by'),
-                options: getFocusGroupByOptions(model.prioritiesEnabled).map((value) => ({
+                options: getFocusGroupByOptions(model.prioritiesEnabled, model.matrixEnabled, model.options.visibility.energyLevel).map((value) => ({
                     value, label: getFocusGroupByLabel(value, t), selected: perspective.effectiveGroupBy === value,
                 })),
             },
@@ -446,6 +450,14 @@ export type NativeFocusGroupWriteRequest = {
     expected: NativeFocusGroupExpected;
 };
 export type NativeFocusGroupResult = { groupBy: FocusGroupBy; controls: FocusControlState };
+export type NativeFocusSortExpected = { sortBy: string | null; updatedAt: string | null };
+export type NativeFocusSortWriteRequest = {
+    requestId: string;
+    controls: NativeFocusControlsInput;
+    sortBy: SortField;
+    expected: NativeFocusSortExpected;
+};
+export type NativeFocusSortResult = { sortBy: SortField; controls: FocusControlState };
 
 const hasExactKeys = (value: Record<string, unknown>, keys: readonly string[]) => (
     Object.keys(value).length === keys.length && keys.every((key) => Object.prototype.hasOwnProperty.call(value, key))
@@ -456,6 +468,13 @@ const rawGroup = (): NativeHostResult<string | null> => {
     return typeof gtd.focusGroupBy === 'string'
         ? { ok: true, value: gtd.focusGroupBy }
         : fail('INVALID_INPUT', 'Stored Focus grouping has an unsupported value');
+};
+const rawSort = (): NativeHostResult<string | null> => {
+    const gtd = useTaskStore.getState().settings.gtd;
+    if (!gtd || !Object.prototype.hasOwnProperty.call(gtd, 'focusSortBy')) return { ok: true, value: null };
+    return typeof gtd.focusSortBy === 'string'
+        ? { ok: true, value: gtd.focusSortBy }
+        : fail('INVALID_INPUT', 'Stored Focus sort has an unsupported value');
 };
 const rawGtdStamp = (): NativeHostResult<string | null> => {
     const stamps = useTaskStore.getState().settings.syncPreferencesUpdatedAt;
@@ -520,7 +539,7 @@ export function createFocusControlMethods(deps: FocusControlDeps) {
             return { ok: true, value: {
                 revision, controls: model.filter.state,
                 expected: { groupBy: groupBy.value, updatedAt: updatedAt.value },
-                choices: getFocusGroupByOptions(model.prioritiesEnabled).map((value) => ({
+                choices: getFocusGroupByOptions(model.prioritiesEnabled, model.matrixEnabled, model.options.visibility.energyLevel).map((value) => ({
                     value, label: getFocusGroupByLabel(value, t), selected: model.perspective.effectiveGroupBy === value,
                 })),
             } };
@@ -563,7 +582,7 @@ export function createFocusControlMethods(deps: FocusControlDeps) {
                 hasActiveSavedFilter: model.filter.activeSavedFilter !== null,
                 settings: useTaskStore.getState().settings,
             });
-            return !plan && getFocusGroupByOptions(model.prioritiesEnabled).includes(checked.value.groupBy)
+            return !plan && getFocusGroupByOptions(model.prioritiesEnabled, model.matrixEnabled, model.options.visibility.energyLevel).includes(checked.value.groupBy)
                 ? checked : fail('STALE_REVISION', 'Focus grouping outcome is not present');
         },
 
@@ -591,11 +610,98 @@ export function createFocusControlMethods(deps: FocusControlDeps) {
                     hasActiveSavedFilter: model.filter.activeSavedFilter !== null,
                     settings: useTaskStore.getState().settings,
                 });
-                if (!getFocusGroupByOptions(model.prioritiesEnabled).includes(groupBy)) {
+                if (!getFocusGroupByOptions(model.prioritiesEnabled, model.matrixEnabled, model.options.visibility.energyLevel).includes(groupBy)) {
                     return fail('INVALID_INPUT', 'That grouping is not offered');
                 }
                 if (!plan) return { ok: true, value: checked.value };
                 const written = await runStoreWrite(() => useTaskStore.getState().updateSettings(plan.settingsUpdate));
+                return settleWrite(written, checked.value);
+            });
+        },
+
+
+        getFocusSortOptions(input: { controls: NativeFocusControlsInput }): NativeHostResult<{
+            revision: string;
+            controls: FocusControlState;
+            expected: NativeFocusSortExpected;
+            choices: { value: SortField; label: string; selected: boolean }[];
+        }> {
+            const ready = deps.readiness();
+            if (!ready.ok) return ready;
+            const controls = isObjectRecord(input) && isObjectRecord(input.controls) ? readNativeFocusControls(input.controls) : null;
+            if (!controls || !isObjectRecord(input) || !hasExactKeys(input, ['controls'])) {
+                return fail('INVALID_INPUT', 'Focus controls are required');
+            }
+            const sortBy = rawSort();
+            if (!sortBy.ok) return sortBy;
+            const updatedAt = rawGtdStamp();
+            if (!updatedAt.ok) return updatedAt;
+            const { model, revision } = deps.focusModel(controls, new Date());
+            const t = deps.t();
+            return { ok: true, value: {
+                revision, controls: model.filter.state,
+                expected: { sortBy: sortBy.value, updatedAt: updatedAt.value },
+                choices: getFocusSortOptions(model.prioritiesEnabled, model.options.visibility.energyLevel).map((value) => ({
+                    value, label: getFocusSortByLabel(value, t), selected: model.perspective.effectiveSortBy === value,
+                })),
+            } };
+        },
+
+
+        validateFocusSortWrite(input: unknown): NativeHostResult<NativeFocusSortResult> {
+            if (!isObjectRecord(input) || !hasExactKeys(input, ['requestId', 'controls', 'sortBy', 'expected'])
+                || typeof input.requestId !== 'string' || !deps.requestIdPattern.test(input.requestId)
+                || !isObjectRecord(input.controls) || !isObjectRecord(input.expected)
+                || !hasExactKeys(input.expected, ['sortBy', 'updatedAt'])
+                || !FOCUS_SORT_OPTIONS.includes(input.sortBy as SortField)
+                || (input.expected.sortBy !== null && !isText(input.expected.sortBy, 500))
+                || (input.expected.updatedAt !== null && !isText(input.expected.updatedAt, 500))) {
+                return fail('INVALID_INPUT', 'A checked Focus sort request is required');
+            }
+            const controls = readNativeFocusControls(input.controls);
+            if (!controls) return fail('INVALID_INPUT', 'Valid Focus controls are required');
+            if (!isNativeJsonWithinBytes(input, 32_768)) return fail('INVALID_INPUT', 'Focus sort request is too large');
+            const sortBy = input.sortBy as SortField;
+            return { ok: true, value: { sortBy, controls: { ...controls, savedFilterId: null, sortBy } } };
+        },
+
+
+        probeFocusSortOutcome(input: NativeFocusSortWriteRequest): NativeHostResult<NativeFocusSortResult> {
+            const checked = this.validateFocusSortWrite(input);
+            if (!checked.ok) return checked;
+            const ready = deps.readiness();
+            if (!ready.ok) return ready;
+            const current = rawSort();
+            if (!current.ok) return current;
+            if (current.value === checked.value.sortBy) return checked;
+            return fail('STALE_REVISION', 'Focus sort outcome is not present');
+        },
+
+        async setFocusSortChecked(input: NativeFocusSortWriteRequest): Promise<NativeHostResult<NativeFocusSortResult>> {
+            const checked = this.validateFocusSortWrite(input);
+            if (!checked.ok) return checked;
+            const ready = deps.readiness();
+            if (!ready.ok) return ready;
+            const { sortBy } = checked.value;
+            const expected = input.expected;
+            const originalControls = readNativeFocusControls(input.controls)!;
+            return receipts.run(input.requestId, JSON.stringify(['checkedSort', input]), async () => {
+                const current = rawSort();
+                if (!current.ok) return current;
+                const { model } = deps.focusModel(originalControls, new Date());
+                if (!getFocusSortOptions(model.prioritiesEnabled, model.options.visibility.energyLevel).includes(sortBy)) {
+                    return fail('INVALID_INPUT', 'That sort is not offered');
+                }
+                if (current.value === sortBy) return { ok: true, value: checked.value };
+                const stamp = rawGtdStamp();
+                if (!stamp.ok) return stamp;
+                if (current.value !== expected.sortBy || stamp.value !== expected.updatedAt) {
+                    return fail('STALE_REVISION', 'Focus sort changed while editing');
+                }
+                const settings = useTaskStore.getState().settings;
+                const written = await runStoreWrite(() => useTaskStore.getState().updateSettings({
+                    gtd: { ...(settings.gtd ?? {}), focusSortBy: sortBy },
+                }));
                 return settleWrite(written, checked.value);
             });
         },
@@ -607,7 +713,7 @@ export function createFocusControlMethods(deps: FocusControlDeps) {
                 (value) => (typeof value.groupBy === 'string' ? ['group', value.groupBy] : null),
                 async (value, state, model) => {
                     const groupBy = value.groupBy as FocusGroupBy;
-                    if (!getFocusGroupByOptions(model.prioritiesEnabled).includes(groupBy)) return fail('INVALID_INPUT', 'That grouping is not offered');
+                    if (!getFocusGroupByOptions(model.prioritiesEnabled, model.matrixEnabled, model.options.visibility.energyLevel).includes(groupBy)) return fail('INVALID_INPUT', 'That grouping is not offered');
                     const settings = useTaskStore.getState().settings;
                     const plan = planFocusGroupChange(groupBy, {
                         effectiveGroupBy: model.perspective.effectiveGroupBy,
@@ -618,6 +724,29 @@ export function createFocusControlMethods(deps: FocusControlDeps) {
                     const controls = { ...state, savedFilterId: null };
 
                     if (settings.gtd?.focusGroupBy === groupBy) return unchanged(controls);
+                    const written = await runStoreWrite(() => useTaskStore.getState().updateSettings(plan.settingsUpdate));
+                    return settleWrite(written, { controls, changed: true });
+                },
+            );
+        },
+
+
+        setFocusSortBy(input: { requestId: string; controls?: NativeFocusControlsInput; sortBy: SortField }) {
+            return command(
+                input,
+                (value) => (typeof value.sortBy === 'string' ? ['sort', value.sortBy] : null),
+                async (value, state, model) => {
+                    const sortBy = value.sortBy as SortField;
+                    if (!getFocusSortOptions(model.prioritiesEnabled, model.options.visibility.energyLevel).includes(sortBy)) return fail('INVALID_INPUT', 'That sort is not offered');
+                    const settings = useTaskStore.getState().settings;
+                    const plan = planFocusSortChange(sortBy, {
+                        effectiveSortBy: model.perspective.effectiveSortBy,
+                        hasActiveSavedFilter: model.filter.activeSavedFilter !== null,
+                        settings,
+                    });
+                    if (!plan) return unchanged(state);
+                    const controls = { ...state, savedFilterId: null, sortBy };
+                    if (settings.gtd?.focusSortBy === sortBy) return { ok: true, value: { controls, changed: true } };
                     const written = await runStoreWrite(() => useTaskStore.getState().updateSettings(plan.settingsUpdate));
                     return settleWrite(written, { controls, changed: true });
                 },

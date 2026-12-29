@@ -53,6 +53,8 @@ export type SyncRunResult = {
 
     fileAttachmentUploadBlocked?: 'too-large';
 
+    attachmentCleanup?: { remoteDeleteError?: string };
+
 
     remoteFenceDeferred?: 'busy' | 'cleanup';
 
@@ -68,6 +70,8 @@ export type SyncRunResult = {
 
 
     activationMissingAttachments?: ActivationMissingAttachment[];
+
+    remoteHadNoData?: true;
 };
 
 export type ActivationMissingAttachment = {
@@ -85,6 +89,7 @@ export type SyncRemoteWriteOutcome = {
 
 
     serverMergedRemoteData?: boolean;
+    remoteHasUnreadChanges?: boolean;
 } | void;
 
 
@@ -105,6 +110,11 @@ export interface SyncBackendIO {
     readRemote(): Promise<AppData | null | undefined>;
 
 
+    readRemoteIfModified?(
+        fingerprint: string,
+    ): Promise<{ modified: false } | { modified: true; data: AppData | null | undefined }>;
+
+
     writeRemote(
         sanitized: AppData,
         assertRemoteMutationFenceHeld?: (minRemainingMs?: number) => Promise<void>,
@@ -112,6 +122,7 @@ export interface SyncBackendIO {
 
 
     requiresRemoteRepair?(): boolean;
+    isRemoteFileUnreadable?(): boolean;
 
 
     readRemoteFingerprint?(): Promise<string | null>;
@@ -133,10 +144,19 @@ export type SyncStatusUpdates = Partial<Pick<AppSettings,
 >>;
 
 
+export type CloudKitLibrarySizeStore = {
+    load(): Promise<string | null>;
+    save(size: string): Promise<void>;
+    forgetReadPosition(): Promise<void>;
+};
+
 export interface SyncRunStorage {
 
 
     readPersistedLocal(options?: SqliteStaleOption): Promise<AppData>;
+
+
+    isCarriedIdleSnapshotFresh?(): Promise<boolean>;
 
 
     persistLocal(data: AppData, options?: { token?: SqliteReadToken } & SqliteStaleOption): Promise<AppData | void>;
@@ -160,6 +180,8 @@ export interface SyncRunStorage {
 
     readUnreachableAttachments?(): Promise<string | null>;
     writeUnreachableAttachments?(raw: string): Promise<void>;
+
+    cloudKitLibrarySize?: CloudKitLibrarySizeStore;
 
     injectExternalCalendars(data: AppData): Promise<AppData>;
 
@@ -276,6 +298,9 @@ export type SyncRunAttachmentHelpers = {
     onTransferBatchDeferred?: () => void;
 
 
+    onDownloadBlocked?: () => void;
+
+
     phase?: SyncRunAttachmentPhase;
 
 
@@ -354,7 +379,7 @@ export interface SyncRunPlatformHooks {
     runAttachmentCleanup?(
         data: AppData,
         context: SyncRunAttachmentCleanupContext,
-    ): Promise<{ data: AppData; invalidateFastSyncState: boolean } | null>;
+    ): Promise<{ data: AppData; invalidateFastSyncState: boolean; remoteDeleteError?: string } | null>;
 
     formatErrorMessage(error: unknown, backend: SyncBackend): string;
 
@@ -405,6 +430,8 @@ export type SyncRunOptions = {
 
 
     ignorePendingRemoteWriteBackoff?: boolean;
+
+    runAttachmentCleanupNow?: boolean;
 
 
     acceptMissingAttachmentIds?: readonly string[];

@@ -17,7 +17,7 @@ import type {
 } from '@mindwtr/core';
 
 import type { TaskListScope } from '../../../contexts/keybinding-context';
-import { focusTaskRowWhenMounted, useRegisteredTaskListScope } from './task-list-scope';
+import { focusTaskRowWhenMounted, useRegisteredTaskListScope, type TaskListScopeDeps } from './task-list-scope';
 import { useTaskSelection } from './useTaskSelection';
 
 type ShowToast = (
@@ -35,6 +35,7 @@ type UseListSelectionOptions = {
         updates: Array<{ id: string; updates: Partial<Task> }>
     ) => Promise<unknown> | unknown;
     filteredTasks: Task[];
+    recentlyCompleted?: ReadonlyMap<string, Task>;
     selectableTaskIds?: string[];
     highlightTaskId: string | null;
     isProcessing: boolean;
@@ -48,6 +49,8 @@ type UseListSelectionOptions = {
     t: (key: string) => string;
     tasksById: Map<string, Task>;
     undoNotificationsEnabled: boolean;
+    foldGroup?: TaskListScopeDeps['foldGroup'];
+    foldAllGroups?: TaskListScopeDeps['foldAllGroups'];
 };
 
 type UseListSelectionResult = {
@@ -96,6 +99,7 @@ export function useListSelection({
     batchMoveTasks,
     batchUpdateTasks,
     filteredTasks,
+    recentlyCompleted,
     selectableTaskIds,
     highlightTaskId,
     isProcessing,
@@ -109,6 +113,8 @@ export function useListSelection({
     t,
     tasksById,
     undoNotificationsEnabled,
+    foldGroup,
+    foldAllGroups,
 }: UseListSelectionOptions): UseListSelectionResult {
     const [selectedIndex, setSelectedIndex] = useState(0);
     const [tagPromptOpen, setTagPromptOpen] = useState(false);
@@ -144,6 +150,7 @@ export function useListSelection({
         multiSelectedIds,
         moveSelectedTasks,
         organizeSelectedTasks,
+        replaceSelection,
         selectedIdsArray,
         selectionMode,
         selectAllVisibleTasks,
@@ -223,6 +230,7 @@ export function useListSelection({
         const active = document.activeElement;
         const activeToggle = active && typeof active.closest === 'function'
             ? (active.closest('[data-task-view-toggle]') as HTMLElement | null)
+                ?? (active.matches('[data-task-id]') ? active as HTMLElement : null)
             : null;
         if (!activeToggle) return;
 
@@ -352,6 +360,10 @@ export function useListSelection({
         setSelectedIndex,
         t,
         toggleSelect: toggleSelectTask,
+        setSelectedIds: replaceSelection,
+        getRecentlyCompletedFrom: recentlyCompleted && ((taskId) => recentlyCompleted.get(taskId)),
+        foldGroup,
+        foldAllGroups,
     });
 
     const handleSelectIndex = useCallback((index: number) => {

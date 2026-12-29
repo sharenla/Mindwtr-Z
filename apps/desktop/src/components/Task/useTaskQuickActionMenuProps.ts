@@ -26,12 +26,13 @@ import { dispatchNavigateEvent } from '../../lib/navigation-events';
 import { resolveNativeDateInputLocale } from '../../lib/native-date-input-locale';
 import { getSystemDefaultLocale } from '../../lib/system-locale';
 import { reportError } from '../../lib/report-error';
-import { registerUndoableAction } from '../../lib/undo-registry';
+import { registerUndoableAction, settleUndo } from '../../lib/undo-registry';
 import { undoTaskCompletion } from '../../lib/undo-task-completion';
+import { statusMoveRedoPlan, undoTaskStatusMoveOrReport } from '../../lib/undo-task-status-move';
 import { openProjectNextActionPrompt } from './ProjectNextActionPromptHost';
 import { useUiStore } from '../../store/ui-store';
 import { runAfterTaskEditExit } from './task-edit-session';
-import { formatTaskMarkedDoneMessage, formatTaskMovedMessage } from '@mindwtr/core';
+import { formatTaskMarkedDoneMessage, formatTaskMovedMessage, moveTaskWithUndo } from '@mindwtr/core';
 import { TaskQuickActionMenu, type TaskQuickActionMenuProps } from './TaskQuickActionMenu';
 import { useTaskItemProjectContext } from './useTaskItemProjectContext';
 
@@ -45,6 +46,9 @@ export type TaskQuickActionMenuOverrides = {
     onBeforeDelete?: () => void;
 
     onStatusChange?: (status: TaskStatus) => void;
+    onEditField?: TaskQuickActionMenuProps['onEditField'];
+    onPromoteToProject?: () => void;
+    onSetCompletedAt?: () => void;
 
     extraActions?: Array<{
         id: string;
@@ -60,9 +64,10 @@ export function deleteTaskWithUndo(
 ): void {
     onBeforeDelete?.();
     void useTaskStore.getState().deleteTask(taskId);
-    const undo = registerUndoableAction(() => {
-        void useTaskStore.getState().restoreTask(taskId);
-    });
+    const undo = registerUndoableAction(
+        () => useTaskStore.getState().restoreTask(taskId),
+        { taskIds: [taskId], redo: () => useTaskStore.getState().deleteTask(taskId) },
+    );
     if (useTaskStore.getState().settings?.undoNotificationsEnabled === false) return;
     useUiStore.getState().showToast(
 
@@ -323,21 +328,23 @@ export function useTaskQuickActionMenuProps(
         if (task.status === nextStatus) return;
         const previousStatus = task.status;
         const wasFocusedToday = task.isFocusedToday === true;
-        void useTaskStore.getState().moveTask(task.id, nextStatus)
+        const move: ReturnType<typeof moveTaskWithUndo> = nextStatus === 'done'
+            ? useTaskStore.getState().moveTask(task.id, nextStatus)
+            : moveTaskWithUndo(task.id, nextStatus);
+        void move
             .then((result) => {
                 if (!result.success) {
                     throw new Error(result.error || 'Failed to change task status');
                 }
                 if (nextStatus === 'done') openProjectNextActionPrompt(task.id);
-                const undo = registerUndoableAction(() => {
-                    if (nextStatus === 'done') {
-                        void undoTaskCompletion(task.id, previousStatus, wasFocusedToday)
-                            .catch((error) => reportError('Failed to undo task status change', error));
-                        return;
-                    }
-                    void useTaskStore.getState().moveTask(task.id, previousStatus)
-                        .catch((error) => reportError('Failed to undo task status change', error));
-                });
+                const undo = registerUndoableAction(
+                    () => (nextStatus === 'done'
+                        ? settleUndo(undoTaskCompletion(task.id, previousStatus, wasFocusedToday), 'Failed to undo task status change')
+                        : undoTaskStatusMoveOrReport(task.id, result.undo)),
+                    nextStatus === 'done'
+                        ? { taskIds: [task.id], redo: () => useTaskStore.getState().moveTask(task.id, nextStatus) }
+                        : statusMoveRedoPlan(task.id, nextStatus),
+                );
                 if (useTaskStore.getState().settings?.undoNotificationsEnabled === false) return;
                 useUiStore.getState().showToast(
                     nextStatus === 'done'
@@ -366,8 +373,12 @@ export function useTaskQuickActionMenuProps(
         sections,
         readOnly,
         prioritiesEnabled: resolveFeatureFlags(settings).priorities,
+        timeEstimatesEnabled: resolveFeatureFlags(settings).timeEstimates,
         focusAction: overrides?.focusAction,
         onRename: overrides?.onRename,
+        onEditField: overrides?.onEditField,
+        onPromoteToProject: overrides?.onPromoteToProject,
+        onSetCompletedAt: overrides?.onSetCompletedAt,
         onDuplicate,
         onDelete,
         onStatusChange: overrides?.onStatusChange ?? defaultOnStatusChange,

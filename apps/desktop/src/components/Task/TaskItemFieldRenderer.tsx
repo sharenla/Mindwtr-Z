@@ -1,4 +1,5 @@
 import { getClipboardImageFiles, getImageExtension, isEmptyPasteEvent, readAsyncClipboardImageFiles } from '../../lib/clipboard-images';
+import { planNotePaste, resolveRichPasteMarkdown, type RichNotePaste } from '../../lib/rich-paste';
 import { Calendar, CalendarClock, CalendarDays, Navigation, type LucideIcon } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from 'react';
 import {
@@ -112,6 +113,7 @@ export type TaskEditorEnv = {
     defaultScheduleTime: string;
     timeSpentEnabled: boolean;
     showObsidianNoteAttachment: boolean;
+    remindersInitiallyExpanded?: boolean;
 };
 
 
@@ -262,7 +264,7 @@ export function TaskItemFieldRenderer({
     const reminderSettings = useTaskStore((state) => state.settings);
     const reminders = getTaskEditorReminders(draft, t, reminderSettings);
 
-    const [remindersExpanded, setRemindersExpanded] = useState(false);
+    const [remindersExpanded, setRemindersExpanded] = useState(env.remindersInitiallyExpanded === true);
     const [descriptionExpanded, setDescriptionExpanded] = useState(false);
     const descriptionTextareaRef = useRef<HTMLTextAreaElement | null>(null);
     const lastDescriptionPairSelectionRef = useRef<{ value: string; selection: MarkdownSelection } | null>(null);
@@ -309,6 +311,7 @@ export function TaskItemFieldRenderer({
             safeParseDate(editDueDate || editStartTime || task.dueDate || task.startTime) ?? new Date(),
             'yyyy-MM-dd'
         );
+    const recurrenceDefaultMonth = (safeParseDate(editDueDate || editStartTime || task.dueDate || task.startTime) ?? new Date()).getMonth() + 1;
     const buildRecurrenceRRule = (
         rule: RecurrenceRule,
         overrides: RRuleEditOverrides = {},
@@ -536,19 +539,46 @@ export function TaskItemFieldRenderer({
             if (textarea.isConnected && document.activeElement === textarea) restoreDescriptionTextareaSelection(textarea, selection);
         }).catch((error) => setDescriptionAudioError(error instanceof Error ? error.message : t('attachments.fileNotReadable')));
     };
+    const pasteDescriptionMarkdown = (textarea: HTMLTextAreaElement, paste: RichNotePaste) => {
+        const pastedValue = textarea.value;
+        const pastedSelection = { start: textarea.selectionStart, end: textarea.selectionEnd };
+        const insertMarkdown = (markdown: string) => {
+            if (!markdown) return;
+            const value = latestDescriptionRef.current;
+            const start = value === pastedValue ? pastedSelection.start : value.length;
+            const end = value === pastedValue ? pastedSelection.end : value.length;
+            const selection = { start: start + markdown.length, end: start + markdown.length };
+            lastDescriptionPairSelectionRef.current = null;
+            applyDescriptionValue(`${value.slice(0, start)}${markdown}${value.slice(end)}`, { baseSelection: { start, end }, nextSelection: selection });
+            descriptionSelectionRef.current = selection;
+            if (textarea.isConnected && document.activeElement === textarea) restoreDescriptionTextareaSelection(textarea, selection);
+        };
+        void resolveRichPasteMarkdown(paste, (file) => addDroppedFileAttachments([file])).then((markdown) => {
+            if (markdown === null || !descriptionRendererActiveRef.current) return;
+            insertMarkdown(markdown);
+        });
+    };
     const handleDescriptionPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-        const images = getClipboardImageFiles(event.clipboardData);
-        if (images.length > 0) {
+        const plan = planNotePaste(event.clipboardData, event.currentTarget);
+        if (plan.kind === 'rich') {
             event.preventDefault();
-            pasteDescriptionImages(event.currentTarget, images, event.clipboardData.getData('text/plain'));
+            pasteDescriptionMarkdown(event.currentTarget, plan.paste);
             return;
         }
-        if (isEmptyPasteEvent(event.clipboardData)) {
-            const textarea = event.currentTarget;
-            void readAsyncClipboardImageFiles().then((files) => {
-                if (files.length > 0 && descriptionRendererActiveRef.current) pasteDescriptionImages(textarea, files, '');
-            });
-            return;
+        if (plan.kind === 'default') {
+            const images = getClipboardImageFiles(event.clipboardData);
+            if (images.length > 0) {
+                event.preventDefault();
+                pasteDescriptionImages(event.currentTarget, images, event.clipboardData.getData('text/plain'));
+                return;
+            }
+            if (isEmptyPasteEvent(event.clipboardData)) {
+                const textarea = event.currentTarget;
+                void readAsyncClipboardImageFiles().then((files) => {
+                    if (files.length > 0 && descriptionRendererActiveRef.current) pasteDescriptionImages(textarea, files, '');
+                });
+                return;
+            }
         }
         const pastedText = event.clipboardData.getData('text/plain');
         if (!pastedText) return;
@@ -1203,6 +1233,7 @@ export function TaskItemFieldRenderer({
                     completedOccurrences={getRecurrenceCompletedOccurrencesValue(task.recurrence)}
                     recurrenceEndMode={recurrenceEndMode}
                     recurrenceDefaultEndDate={recurrenceDefaultEndDate}
+                    recurrenceDefaultMonth={recurrenceDefaultMonth}
                     dateFormatSetting={dateFormatSetting}
                     nativeDateInputLocale={nativeDateInputLocale}
                     projectedRecurrenceDateLabel={projectedRecurrenceDateLabel}

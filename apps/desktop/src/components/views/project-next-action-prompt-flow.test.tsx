@@ -6,6 +6,7 @@ import { LanguageProvider } from '../../contexts/language-context';
 import { KeybindingProvider } from '../../contexts/keybinding-context';
 import { useUiStore } from '../../store/ui-store';
 import { ProjectNextActionPromptHost } from '../Task/ProjectNextActionPromptHost';
+import { registerTaskEditExitRequest } from '../Task/task-edit-session';
 import { AgendaView } from './AgendaView';
 import { ListView } from './ListView';
 import { ProjectsView } from './ProjectsView';
@@ -78,23 +79,23 @@ describe('project next-action prompt after completing the last next action', () 
         }));
     });
 
-    it('opens from Next Actions after the completed row leaves the list', async () => {
+    it('opens from Next Actions while the completed row stays dimmed in the list', async () => {
         const view = render(app(<ListView title="Next" statusFilter="next" />, 'next'));
         completeRow(view.container, 'Book flights');
         await waitFor(() => expect(useTaskStore.getState()._tasksById.get('last-next')?.status).toBe('done'));
         expect(await findPrompt(view.container)).toBeInTheDocument();
-        expect(view.queryByText('Book flights')).not.toBeInTheDocument();
+        expect(view.container.querySelector('[data-task-id="last-next"]')).toHaveAttribute('data-recently-completed', 'true');
         expect(view.getByRole('button', { name: 'Complete project' })).toBeInTheDocument();
     });
 
-    it('opens from the project view after the completed row leaves the list', async () => {
+    it('opens from the project view after a row is completed', async () => {
         const view = render(app(<ProjectsView />, 'projects'));
         completeRow(view.container, 'Book flights');
         await waitFor(() => expect(useTaskStore.getState()._tasksById.get('last-next')?.status).toBe('done'));
         expect(await findPrompt(view.container)).toBeInTheDocument();
     });
 
-    it('opens from Focus after the completed row leaves the list', async () => {
+    it('opens from Focus after a row is completed', async () => {
         useTaskStore.setState({
             _allTasks: [
                 makeTask('last-next', { title: 'Book flights', isFocusedToday: true }),
@@ -154,6 +155,24 @@ describe('project next-action prompt after completing the last next action', () 
         fireEvent.click(within(prompt).getByRole('button', { name: /Pack bags/ }));
         await waitFor(() => expect(useTaskStore.getState()._tasksById.get('later')?.status).toBe('next'));
         await waitFor(() => expect(view.queryByRole('dialog', { name: "What's the next action?" })).not.toBeInTheDocument());
+    });
+
+    it('Save & edit asks the open editor to finish before it opens the new next action', async () => {
+        const view = render(app(<ListView title="Next" statusFilter="next" />, 'next'));
+        completeRow(view.container, 'Book flights');
+        const prompt = await findPrompt(view.container);
+        const pendingExits: (() => void)[] = [];
+        const release = registerTaskEditExitRequest((action) => { pendingExits.push(action); });
+        act(() => useUiStore.setState({ editingTaskId: 'open-elsewhere' }));
+        fireEvent.change(within(prompt).getByPlaceholderText('New next action...'), { target: { value: 'Rent a car' } });
+        fireEvent.click(within(prompt).getByRole('button', { name: 'Save & edit' }));
+
+        await waitFor(() => expect(pendingExits).toHaveLength(1));
+        expect(useUiStore.getState().editingTaskId).toBe('open-elsewhere');
+        release();
+        act(() => pendingExits[0]());
+        const created = useTaskStore.getState()._allTasks.find((task) => task.title === 'Rent a car');
+        expect(useUiStore.getState().editingTaskId).toBe(created?.id);
     });
 
     it('adds a new next action in the project and closes', async () => {

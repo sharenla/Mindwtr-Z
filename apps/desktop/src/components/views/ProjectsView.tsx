@@ -50,7 +50,8 @@ import {
     type ProjectsDragData,
     type TaskSidebarDropTarget,
 } from './projects/projects-view-dnd';
-import type { ProjectAreaSection } from './projects/project-area-collapse';
+import { isProjectAreaCollapsed, type ProjectAreaSection } from './projects/project-area-collapse';
+import { planKeyboardMove, type KeyboardMove, type ReorderDirection } from '../../lib/keyboard-reorder';
 import {
     DEFAULT_AREA_COLOR,
     getProjectColor,
@@ -82,6 +83,7 @@ import { usePersistedViewState } from '../../hooks/usePersistedViewState';
 import { useIsFocusMode } from './list/ViewChrome';
 import { getWorkspaceCache } from '../../lib/workspace-cache';
 import { runAfterTaskEditExit } from '../Task/task-edit-session';
+import { TOGGLE_PROJECTS_PANEL_EVENT } from '../../contexts/keybinding-context';
 
 const projectsViewDndMeasuring = {
     droppable: {
@@ -177,6 +179,7 @@ export function ProjectsView() {
         settings,
         focusedProjectCount,
         projectTaskSummaryById,
+        tasksByProjectId,
     } = useProjectsViewStore();
     const { t, language } = useLanguage();
     const selectedProjectId = useUiStore((state) => state.projectView.selectedProjectId);
@@ -270,6 +273,20 @@ export function ProjectsView() {
             projectsSidebarCollapsed: !current.projectsSidebarCollapsed,
         }));
     }, [focusModeOwnsSidebar, isCompactProjectsLayout, setPersistedViewState]);
+
+    const createProjectRequested = useUiStore((state) => state.projectView.createProjectRequested === true);
+    useEffect(() => {
+        if (!createProjectRequested) return;
+        setProjectView({ createProjectRequested: false });
+        setIsCreating(true);
+        if (projectsSidebarEffectivelyCollapsed) toggleProjectsSidebarCollapsed();
+        window.setTimeout(() => document.getElementById('new-project-title')?.focus(), 0);
+    }, [createProjectRequested, projectsSidebarEffectivelyCollapsed, setProjectView, toggleProjectsSidebarCollapsed]);
+
+    useEffect(() => {
+        window.addEventListener(TOGGLE_PROJECTS_PANEL_EVENT, toggleProjectsSidebarCollapsed);
+        return () => window.removeEventListener(TOGGLE_PROJECTS_PANEL_EVENT, toggleProjectsSidebarCollapsed);
+    }, [toggleProjectsSidebarCollapsed]);
 
     useEffect(() => {
         if (!isCompactProjectsLayout) setCompactSidebarOpen(false);
@@ -588,6 +605,40 @@ export function ProjectsView() {
             .catch(failProjectMove);
     }, [NO_AREA, projectDndStates, reorderProjects, showToast, t, updateProject]);
 
+    const moveProjectByKeyboard = useCallback((projectId: string, direction: ReorderDirection): KeyboardMove | null => {
+        const sections: Array<[ProjectAreaSection, Array<[string, Project[]]>]> = [
+            ['active', groupedActiveProjects],
+            ['deferred', groupedDeferredProjects],
+            ['archived', groupedArchivedProjects],
+        ];
+        for (const [section, groups] of sections) {
+            const openGroups = groups.filter(([areaId]) => !isProjectAreaCollapsed(collapsedAreas, section, areaId));
+            const idGroups = openGroups.map(([, areaProjects]) => areaProjects.map((project) => project.id));
+            if (!idGroups.some((ids) => ids.includes(projectId))) continue;
+            const plan = planKeyboardMove(idGroups, [projectId], direction);
+            if (!plan) return null;
+            const areaArg = (groupIndex: number) => (openGroups[groupIndex][0] === NO_AREA ? undefined : openGroups[groupIndex][0]);
+            const write = async (fromGroup: number, toGroup: number, fromIds: string[], toIds: string[]) => {
+                if (fromGroup !== toGroup) {
+                    const result = await Promise.resolve(updateProject(projectId, { areaId: areaArg(toGroup) }));
+                    if (result && result.success === false) throw new Error(result.error || 'Failed to move project');
+                    if (fromIds.length > 0) await Promise.resolve(reorderProjects(fromIds, areaArg(fromGroup)));
+                }
+                await Promise.resolve(reorderProjects(toIds, areaArg(toGroup)));
+            };
+            const { sourceGroup, destinationGroup } = plan;
+            const destinationIds = plan.groups[destinationGroup];
+            return {
+                mergeKey: `projects:${projectId}`,
+                position: destinationIds.indexOf(projectId) + 1,
+                count: destinationIds.length,
+                commit: () => write(sourceGroup, destinationGroup, plan.groups[sourceGroup], destinationIds),
+                restore: () => write(destinationGroup, sourceGroup, idGroups[destinationGroup], idGroups[sourceGroup]),
+            };
+        }
+        return null;
+    }, [NO_AREA, collapsedAreas, groupedActiveProjects, groupedArchivedProjects, groupedDeferredProjects, reorderProjects, updateProject]);
+
     const handleTaskSidebarDrop = useCallback((taskId: string, target: TaskSidebarDropTarget) => {
         const task = allTasks.find((candidate) => candidate.id === taskId);
         if (!task) return;
@@ -779,6 +830,7 @@ export function ProjectsView() {
             groupedArchivedProjects={groupedArchivedProjects}
             areaById={areaById}
             collapsedAreas={collapsedAreas}
+            onMoveProject={moveProjectByKeyboard}
             onToggleAreaCollapse={toggleAreaCollapse}
             showDeferredProjects={showDeferredProjects}
             onToggleDeferredProjects={() => setShowDeferredProjects((prev) => !prev)}
@@ -794,6 +846,7 @@ export function ProjectsView() {
                 ? () => setCompactSidebarOpen(true)
                 : undefined}
             getProjectColor={getProjectColorForTask}
+            tasksByProjectId={tasksByProjectId}
             projectTaskSummaryById={projectTaskSummaryById}
             projects={projects}
             focusedProjectCount={focusedProjectCount}

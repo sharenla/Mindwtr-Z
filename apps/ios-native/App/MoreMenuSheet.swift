@@ -4,14 +4,15 @@ struct MoreMenuSheet: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let model: CoreModel
     let palette: AppPalette
+    @Environment(\.windowLayout) private var windowLayout
 
     var body: some View {
         GeometryReader { geometry in
-            ZStack(alignment: .bottom) {
+            ZStack(alignment: windowLayout.panelAlignment) {
                 Button { model.closeMore() } label: {
                     Color.black.opacity(0.36).contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).ignoresSafeArea(edges: .top).disabled(model.busy || model.retryNeeded)
+                .buttonStyle(.plain).ignoresSafeArea(edges: windowLayout.opensTaskInSheet ? .top : .all).disabled((model.busy && !model.navigatesWhileBusy) || model.retryNeeded)
                 .accessibilityLabel(model.label("common.close")).accessibilityIdentifier("menu-dismiss")
                 VStack(spacing: 0) {
                     Capsule().fill(palette.border).frame(width: 44, height: 5).padding(.bottom, 18).accessibilityHidden(true)
@@ -21,13 +22,13 @@ struct MoreMenuSheet: View {
                     }
                 }
                 .padding(.top, 10).padding(.horizontal, 18).padding(.bottom, 16)
-                .frame(maxWidth: 860, maxHeight: geometry.size.height * 0.82, alignment: .bottom)
+                .frame(maxWidth: windowLayout.panelWidth, maxHeight: geometry.size.height * 0.82, alignment: windowLayout.panelAlignment)
                 .fixedSize(horizontal: false, vertical: true)
                 .background(palette.card, in: RoundedRectangle(cornerRadius: 24))
                 .overlay(RoundedRectangle(cornerRadius: 24).stroke(palette.border, lineWidth: 0.5))
-                .background(alignment: .bottom) { palette.card.frame(height: 24) }
+                .background(alignment: .bottom) { if windowLayout.compact { palette.card.frame(height: 24) } }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: windowLayout.panelAlignment)
             .accessibilityElement(children: .contain)
             .accessibilityAction(.escape) { model.closeMore() }
         }
@@ -35,6 +36,10 @@ struct MoreMenuSheet: View {
 
     private var content: some View {
         VStack(spacing: 0) {
+            if model.navigationReadPending && model.moreMenu.isEmpty {
+                ProgressView().frame(maxWidth: .infinity, minHeight: 58)
+                    .accessibilityLabel(model.label("common.loading")).accessibilityIdentifier("menu-loading")
+            }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: dynamicTypeSize.isAccessibilitySize ? 2 : 4), spacing: 4) {
                 let utilities = model.moreMenu.objects("utilities")
                 ForEach(utilities.indices, id: \.self) { index in compactItem(utilities[index]) }
@@ -75,13 +80,7 @@ struct MoreMenuSheet: View {
         let isSettings = item.text("id") == "settings" && item.text("route") == "/settings"
         let isSavedSearch = item.text("route").hasPrefix("/saved-search/")
         let supported = isHistory || isTrash || isBoard || isSettings || isSavedSearch
-        return Button {
-            if isHistory { Task { await model.openHistory() } }
-            else if isTrash { Task { await model.openTrash() } }
-            else if isBoard { Task { await model.openBoard() } }
-            else if isSettings { Task { await model.openSettings() } }
-            else if isSavedSearch { Task { await model.openSavedSearch(item) } }
-        } label: {
+        return Button { model.navigate { await $0.openDestination(item) } } label: {
             VStack(spacing: 4) {
                 Image(systemName: item.text("icon")).font(.system(size: 18))
                     .foregroundStyle(palette.einkSafe(Color(hex: item.text("iconColor")))).opacity(supported ? 1 : 0.64).accessibilityHidden(true)
@@ -90,25 +89,14 @@ struct MoreMenuSheet: View {
             }
             .padding(.horizontal, 2).padding(.vertical, 4).frame(maxWidth: .infinity, minHeight: 58).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).disabled(!supported || model.busy || model.retryNeeded).opacity(supported ? 1 : 0.55)
+        .buttonStyle(.plain).disabled(!supported || (model.busy && (isSavedSearch || !model.navigatesWhileBusy)) || model.retryNeeded).opacity(supported ? 1 : 0.55)
         .accessibilityLabel(item.text("label")).accessibilityIdentifier("menu-" + item.text("id"))
     }
 
     private func tile(_ item: CoreObject) -> some View {
         let supported = ["projects", "waiting", "someday", "reference", "contexts", "review", "calendar", "board"].contains(item.text("id"))
-        let enabled = supported && !model.busy && !model.retryNeeded
-        return Button {
-            Task {
-                if item.text("id") == "contexts" { await model.openContexts() }
-                else if item.text("id") == "waiting" { await model.openWaiting() }
-                else if item.text("id") == "someday" { await model.openSomeday() }
-                else if item.text("id") == "reference" { await model.openReference() }
-                else if item.text("id") == "projects" { await model.openProjects() }
-                else if item.text("id") == "review" { await model.openReview() }
-                else if item.text("id") == "calendar" { await model.openCalendar() }
-                else if item.text("id") == "board" { await model.openBoard() }
-            }
-        } label: {
+        let enabled = supported && (!model.busy || model.navigatesWhileBusy) && !model.retryNeeded
+        return Button { model.navigate { await $0.openDestination(item) } } label: {
             VStack(spacing: 8) {
                 Image(systemName: item.text("icon")).font(.system(size: 24))
                     .foregroundStyle(palette.einkSafe(Color(hex: item.text("iconColor")))).frame(width: 44, height: 44)

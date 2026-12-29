@@ -10,7 +10,9 @@ const RELEASE_CHECK_FIELD_NAMES = [
 
     'staleTaskCount', 'staleProjectCount',
     'pruned',
+    'askedNow',
     'adopted', 'rowsBefore', 'rowsAfter',
+    'presentation', 'adoptedFields', 'conflicts', 'importRunning',
     'section', 'grouping', 'collapsed', 'refresh',
 
     'entityType',
@@ -20,7 +22,7 @@ const RELEASE_CHECK_FIELD_NAMES = [
 
     'version',
     'target',
-    'completionSource', 'scope',
+    'completionSource', 'scope', 'writeScope',
     'originalViewport', 'currentViewport', 'originalArea', 'currentArea', 'originalRow', 'currentRow',
     'rebaseReason', 'columnOrdinal', 'originalColumn', 'currentColumn',
     'validity', 'x', 'y', 'height',
@@ -38,8 +40,12 @@ const RELEASE_CHECK_FIELD_NAMES = [
 
     'restored',
 
-    'held', 'attempts',
+    'mergedTasks', 'mergedFields', 'sameFieldConflicts', 'syncWins', 'storedWins',
+
+    'held', 'attempts', 'attempt',
     'tasksWithBoardOrder',
+    'waitingSinceCount',
+    'taskFields', 'projectFields', 'settingsFields',
 
     'job', 'reminders',
 
@@ -74,6 +80,9 @@ const RELEASE_CHECK_FIELD_NAMES = [
 
 
     'step', 'gateWaitMs',
+
+    'accounts', 'birthTime',
+
     'includeStartDates',
 
     'nullEntries', 'untitledTasks', 'untitledProjects', 'untitledSections', 'unnamedAreas', 'missingCreatedAt', 'orphanSections',
@@ -103,7 +112,7 @@ const RELEASE_CHECK_FIELD_NAMES = [
 
     'adopted', 'refused',
 
-    'requested', 'rearmed', 'skipped', 'failed', 'bootEnabled', 'exactAllowed',
+    'requested', 'rearmed', 'skipped', 'failed', 'bootEnabled', 'exactAllowed', 'kept',
 
     'rendererRun', 'navigationSequence', 'previousView', 'nextView', 'actualView',
     'taskCountBucket', 'projectCountBucket', 'trashCountBucket', 'historyCountBucket',
@@ -122,6 +131,8 @@ const RELEASE_CHECK_FIELD_NAMES = [
     'axis', 'collapsedCount',
 
     'publishMode', 'canPublishTrustedLocal',
+    'command', 'outcome', 'reads', 'maxWaitMs', 'count',
+    'alarms',
     'localOnlyTasks', 'remoteOnlyTasks', 'differingTasks',
     'localOnlyProjects', 'remoteOnlyProjects', 'differingProjects',
     'localOnlySections', 'remoteOnlySections', 'differingSections',
@@ -162,7 +173,7 @@ const RELEASE_CHECK_FIELD_NAMES = [
     'forwardedEventCount',
 
 
-    'method',
+    'method', 'cause', 'dropped', 'settled', 'databaseCheck',
 
 
     'retainedSectionCount',
@@ -201,7 +212,8 @@ const RELEASE_CHECK_FIELD_NAMES = [
 
     'scheduled', 'cancelled',
 
-    'keptAside', 'openedAsTarget', 'rewrappedWithOriginalName',
+    'keptAside', 'openedAsTarget', 'rewrappedWithOriginalName', 'hadJournal',
+    'remoteOnlyAttachments', 'unverifiedAttachments', 'unreferencedAttachments',
     'groups',
 
     'tagged', 'replaced', 'taggedRemoved',
@@ -213,6 +225,7 @@ const RELEASE_CHECK_FIELD_NAMES = [
     'presenceDue', 'hasScope', 'check', 'skipped', 'publication',
 
     'checked', 'cleared', 'complete',
+    'remembered', 'starred', 'explicitStatus',
 
     'decision', 'registered', 'storedInterval', 'interval', 'appState',
 
@@ -239,6 +252,12 @@ const RELEASE_CHECK_FIELD_NAMES = [
     'reason', 'detail',
 
     'items', 'outcome',
+
+    'goal', 'beside',
+
+    'editor', 'capture', 'processing', 'ingested',
+
+    'store', 'fallback',
 
     'fromVersion', 'toVersion',
     'modeset', 'nvidiaMajor',
@@ -281,6 +300,7 @@ const RELEASE_CHECK_FIELD_NAMES = [
 
 
     'stage', 'type', 'providerReady', 'dataReady', 'disabled',
+    'code',
     'fileCount', 'candidateCount', 'attachedCount', 'skippedCount',
 
 
@@ -312,9 +332,24 @@ const RELEASE_CHECK_FIELD_NAMES = [
     'migrated', 'fossBuild', 'credentialCopy',
     'sentRows', 'totalRows', 'deletedRows', 'purgedGoneRows', 'vanishedLiveRows',
     'retryAfterMs', 'nextRetryMs', 'baselineTrimmed', 'readPosition',
+    'panel', 'focusLanded', 'focusTo', 'afterMs',
+    'itemsAtTop', 'desktopWindow', 'desktopPointer',
+    'writer',
+    'rule', 'monthCount',
+    'typedActions', 'checklistActions', 'projectDatesSet', 'projectAttachments', 'conversion', 'keptRows', 'keptRemoved', 'deleted', 'keptLive', 'sealed', 'failed',
+    'hashed',
+    'errorName',
+    'interface', 'pathStatus', 'expensive', 'constrained', 'reused', 'privateAddress', 'suppressed', 'queuedMs',
+    'side',
+    'strategy',
+    'ask',
 ];
 
 describe('release diagnostics field names', () => {
+    it('preserves the month-limited recurrence receipt', () => {
+        const receipt = { releaseCheck: 'v1.4.1/recurrence-only-in-months', rule: 'monthly', monthCount: '4', outcome: 'advanced' };
+        expect(sanitizeLogContext(receipt)).toEqual(receipt);
+    });
     it('preserves the OpenAI-compatible provider split receipt', () => {
         for (const credentialCopy of ['copied', 'skipped', 'failed', 'kept-for-speech']) {
             const receipt = { releaseCheck: 'v1.4.0/ai-openai-compatible-split', migrated: 'true', fossBuild: 'false', credentialCopy };
@@ -452,6 +487,32 @@ describe('release diagnostics field names', () => {
         expect(sanitizeLogContext(upgradedReceipt)).toEqual(upgradedReceipt);
     });
 
+    it('preserves the content-free kept remote attachments upgrade receipt', () => {
+        const receipt = {
+            releaseCheck: 'v1.4.1/encryption-upgrade-keeps-remote-attachments',
+            outcome: 'upgraded',
+            publishMode: 'trusted-local',
+            remoteOnlyAttachments: '1',
+            unverifiedAttachments: '0',
+            unreferencedAttachments: '0',
+        };
+        expect(sanitizeLogContext(receipt)).toEqual(receipt);
+    });
+
+    it('preserves the content-free resumed encryption upgrade receipt', () => {
+        const receipt = {
+            releaseCheck: 'v1.4.1/encryption-upgrade-resume-finished',
+            outcome: 'finished-remote-upgraded',
+            hadJournal: 'true',
+        };
+        expect(sanitizeLogContext(receipt)).toEqual(receipt);
+    });
+
+    it('preserves the content-free encryption transition read retry receipt', () => {
+        const receipt = { releaseCheck: 'v1.4.1/encryption-transition-read-retry', kind: 'artifact', attempt: '2' };
+        expect(sanitizeLogContext(receipt)).toEqual(receipt);
+    });
+
     it('preserves Linux WebKit DMABUF startup diagnostics', () => {
         const receipt = {
             releaseCheck: 'v1.4.0/linux-webkit-dmabuf',
@@ -459,6 +520,47 @@ describe('release diagnostics field names', () => {
             reason: 'nvidia-kms-ready',
             modeset: 'true',
             nvidiaMajor: '620',
+        };
+        expect(sanitizeLogContext(receipt)).toEqual(receipt);
+    });
+
+    it('preserves the read-check direct stable JSON comparison receipt', () => {
+        const receipt = {
+            releaseCheck: 'v1.4.1/sync-read-check-json-compare',
+            backend: 'webdav',
+            outcome: 'unchanged',
+            hashed: 'false',
+        };
+        expect(sanitizeLogContext(receipt)).toEqual(receipt);
+    });
+
+    it('preserves the iOS sync yields core receipt', () => {
+        const receipt = {
+            releaseCheck: 'v1.4.1/ios-sync-yields-core',
+            command: 'syncStored',
+            outcome: 'yielded',
+            reads: '5',
+            writes: '1',
+            maxWaitMs: '12',
+        };
+        expect(sanitizeLogContext(receipt)).toEqual(receipt);
+    });
+
+    it('preserves the iOS delivered 1.3.x reminder cleanup receipt', () => {
+        const receipt = {
+            releaseCheck: 'v1.4.1/ios-rn-delivered-reminder-cleanup',
+            outcome: 'retired',
+            count: '2',
+        };
+        expect(sanitizeLogContext(receipt)).toEqual(receipt);
+    });
+
+    it('preserves the iOS background due badge refresh receipt', () => {
+        const receipt = {
+            releaseCheck: 'v1.4.1/ios-background-due-badge',
+            source: 'background-sync',
+            outcome: 'applied',
+            count: '2',
         };
         expect(sanitizeLogContext(receipt)).toEqual(receipt);
     });

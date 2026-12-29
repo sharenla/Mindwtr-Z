@@ -24,6 +24,7 @@ import {
   getProject,
   getSection,
   getPerson,
+  listAllTasks,
   listAreas,
   listPeople,
   listProjects,
@@ -46,8 +47,9 @@ import {
   type UpdateTaskInput,
 } from './queries.js';
 import { applyLinkAttachmentsWithResult, buildLinkAttachments, type LinkAttachmentInput } from './link-attachments.js';
-import { closeCoreAdapter, runCoreService, type AreaWriteResult } from './core-adapter.js';
+import { closeCoreAdapter, runCoreService, type AreaWriteResult, isRetryableSqliteWriteError } from './core-adapter.js';
 import { normalizeMcpAddTaskInput, normalizeMcpUpdateTaskPatch } from './task-domain.js';
+import type { ReviewSnapshot } from './review-summary.js';
 
 import { listViewSectionsFromSettings, logViewSectionWrite, normalizeViewSectionIds, type ListViewSectionsInput, type ViewSectionEntry } from './view-sections.js';
 
@@ -90,30 +92,15 @@ const SQLITE_WRITE_RETRY_BASE_DELAY_MS = 100;
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-const isRetryableSqliteWriteError = (error: unknown): boolean => {
-  const message = error instanceof Error ? error.message : String(error);
-  const normalized = message.toLowerCase();
-  return (
-    normalized.includes('sqlite_busy')
-    || normalized.includes('sqlite_locked')
-    || normalized.includes('database is locked')
-    || normalized.includes('database is busy')
-    || normalized.includes('database schema is locked')
-    || normalized.includes('resource busy')
-    || normalized.includes('temporarily unavailable')
-  );
-};
-
-
 const runCoreWriteWithRetries = async <T>(
-  options: DbOptions,
+  resolveOptions: () => Promise<DbOptions>,
   deps: ServiceDeps,
   fn: Parameters<typeof runCoreService<T>>[1],
 ): Promise<T> => {
   let lastError: unknown;
   for (let attempt = 0; attempt < SQLITE_WRITE_RETRY_ATTEMPTS; attempt += 1) {
     try {
-      return await deps.runCoreService(options, fn);
+      return await deps.runCoreService(await resolveOptions(), fn);
     } catch (error) {
       lastError = error;
       if (!isRetryableSqliteWriteError(error) || attempt + 1 >= SQLITE_WRITE_RETRY_ATTEMPTS) {
@@ -128,10 +115,15 @@ const runCoreWriteWithRetries = async <T>(
 const createDbAccessor = (options: DbOptions, deps: ServiceDeps) => {
   let dbHandlePromise: Promise<Awaited<ReturnType<typeof openMindwtrDb>>> | null = null;
   const getDbHandle = async () => {
-    if (!dbHandlePromise) {
-      dbHandlePromise = deps.openMindwtrDb(options);
-    }
+    dbHandlePromise ??= deps.openMindwtrDb(options).catch((error) => {
+      dbHandlePromise = null;
+      throw error;
+    });
     return await dbHandlePromise;
+  };
+  const resolveOptions = async (): Promise<DbOptions> => {
+    const { path } = await getDbHandle();
+    return { ...options, dbPath: path };
   };
   const withDb = async <T>(
     fn: (db: Awaited<ReturnType<typeof openMindwtrDb>>['db']) => T | Promise<T>,
@@ -147,7 +139,12 @@ const createDbAccessor = (options: DbOptions, deps: ServiceDeps) => {
       deps.closeDb(handle.db);
     }
   };
-  return { withDb, close };
+  return { withDb, resolveOptions, close };
+};
+
+const readSettings = (db: Awaited<ReturnType<typeof openMindwtrDb>>['db']): AppSettings => {
+  const row = db.prepare('SELECT data FROM settings WHERE id = 1').get<{ data: string }>();
+  return row?.data ? JSON.parse(row.data) : {};
 };
 
 const parseInputStatus = (value: string | undefined): Task['status'] | undefined => {
@@ -296,9 +293,23 @@ const validateSectionTitle = (title: string): string => {
   return trimmed;
 };
 
+export type BackendOptionalTool =
+  | 'mindwtr_restore_task'
+  | 'mindwtr_list_view_sections'
+  | 'mindwtr_get_section'
+  | 'mindwtr_add_section'
+  | 'mindwtr_update_section'
+  | 'mindwtr_delete_section'
+  | 'mindwtr_update_area'
+  | 'mindwtr_delete_area'
+  | 'mindwtr_get_person'
+  | 'mindwtr_add_person'
+  | 'mindwtr_update_person'
+  | 'mindwtr_rename_person'
+  | 'mindwtr_delete_person';
+
 export type MindwtrService = {
-
-
+  unsupportedTools?: ReadonlySet<BackendOptionalTool>;
   listTasks: (input: ListTasksInput) => Promise<TaskRow[]>;
   listProjects: () => Promise<Project[]>;
   listViewSections: (input?: ListViewSectionsInput) => Promise<ViewSectionEntry[]>;
@@ -309,6 +320,7 @@ export type MindwtrService = {
   getProject: (input: GetProjectInput) => Promise<Project>;
   getSection: (input: GetSectionInput) => Promise<Section>;
   getPerson: (input: GetPersonInput) => Promise<Person>;
+  getReviewSnapshot: () => Promise<ReviewSnapshot>;
   addTask: (input: AddTaskInput) => Promise<Task>;
   updateTask: (input: UpdateTaskInput) => Promise<Task>;
   completeTask: (id: string, controls?: { expectedVersion?: string }) => Promise<Task>;
@@ -353,15 +365,11 @@ export const createService = (
   deps: ServiceDeps = defaultServiceDeps,
   logInfo?: McpOperationalLogger,
 ): MindwtrService => {
-  const { withDb, close } = createDbAccessor(options, deps);
+  const { withDb, resolveOptions, close } = createDbAccessor(options, deps);
   return {
     listTasks: async (input) => withDb((db) => deps.listTasks(db, input)),
     listProjects: async () => withDb((db) => deps.listProjects(db)),
-    listViewSections: async (input = {}) => withDb((db) => {
-      const row = db.prepare('SELECT data FROM settings WHERE id = 1').get<{ data: string }>();
-      const settings: AppSettings = row?.data ? JSON.parse(row.data) : {};
-      return listViewSectionsFromSettings(settings, input);
-    }),
+    listViewSections: async (input = {}) => withDb((db) => listViewSectionsFromSettings(readSettings(db), input)),
     listSections: async (input = {}) => withDb((db) => deps.listSections(db, input)),
     listAreas: async () => withDb((db) => deps.listAreas(db)),
     listPeople: async (input = {}) => withDb((db) => deps.listPeople(db, input)),
@@ -369,12 +377,18 @@ export const createService = (
     getProject: async (input) => withDb((db) => deps.getProject(db, input)),
     getSection: async (input) => withDb((db) => deps.getSection(db, input)),
     getPerson: async (input) => withDb((db) => deps.getPerson(db, input)),
+    getReviewSnapshot: async () => withDb((db) => ({
+      tasks: listAllTasks(db),
+      projects: deps.listProjects(db),
+      sections: deps.listSections(db),
+      settings: readSettings(db),
+    })),
     addTask: async (input) => {
       const normalized = normalizeMcpAddTaskInput(input, {
         attachmentsMode: 'build',
         parseStatus: parseInputStatus,
       });
-      const created = await runCoreWriteWithRetries(options, deps, async (core) => {
+      const created = await runCoreWriteWithRetries(resolveOptions, deps, async (core) => {
         if (normalized.quickAdd) {
           const snapshot = await core.getQuickAddSnapshot();
           const { projects, areas, tasks, people, settings } = snapshot;
@@ -428,7 +442,7 @@ export const createService = (
         parseStatus: parseInputStatus,
       }) as Partial<Task>;
       let preservedNetworkLinkCount = 0;
-      const updated = await runCoreWriteWithRetries(options, deps, async (core) => {
+      const updated = await runCoreWriteWithRetries(resolveOptions, deps, async (core) => {
         if (input.attachments !== undefined) {
           return core.updateTask({
             id: input.id,
@@ -452,13 +466,13 @@ export const createService = (
     },
     completeTask: async (id, controls) => {
       if (controls?.expectedVersion !== undefined) throw new ValidationError('Conditional completion requires the desktop Local API backend.');
-      return runCoreWriteWithRetries(options, deps, (core) => core.completeTask(id));
+      return runCoreWriteWithRetries(resolveOptions, deps, (core) => core.completeTask(id));
     },
-    deleteTask: async (id) => runCoreWriteWithRetries(options, deps, (core) => core.deleteTask(id)),
-    restoreTask: async (id) => runCoreWriteWithRetries(options, deps, (core) => core.restoreTask(id)),
+    deleteTask: async (id) => runCoreWriteWithRetries(resolveOptions, deps, (core) => core.deleteTask(id)),
+    restoreTask: async (id) => runCoreWriteWithRetries(resolveOptions, deps, (core) => core.restoreTask(id)),
     addProject: async (input) => {
       const viewSectionIds = normalizeViewSectionIds(input.viewSectionIds);
-      const created = await runCoreWriteWithRetries(options, deps, async (core) => {
+      const created = await runCoreWriteWithRetries(resolveOptions, deps, async (core) => {
         const title = validateProjectTitle(input.title);
         return core.addProject({
           title,
@@ -485,7 +499,7 @@ export const createService = (
     updateProject: async (input) => {
       const viewSectionIds = normalizeViewSectionIds(input.viewSectionIds, true);
       let preservedNetworkLinkCount = 0;
-      const updated = await runCoreWriteWithRetries(options, deps, async (core) => {
+      const updated = await runCoreWriteWithRetries(resolveOptions, deps, async (core) => {
         const updates: Partial<CoreProject> = {};
         if (viewSectionIds !== undefined) updates.viewSectionIds = viewSectionIds;
         if (input.title !== undefined) updates.title = validateProjectTitle(input.title);
@@ -521,9 +535,9 @@ export const createService = (
       logViewSectionWrite(logInfo, 'project', 'update', input.viewSectionIds);
       return updated;
     },
-    deleteProject: async (id) => runCoreWriteWithRetries(options, deps, (core) => core.deleteProject(id)),
+    deleteProject: async (id) => runCoreWriteWithRetries(resolveOptions, deps, (core) => core.deleteProject(id)),
     addSection: async (input) =>
-      runCoreWriteWithRetries(options, deps, async (core) => {
+      runCoreWriteWithRetries(resolveOptions, deps, async (core) => {
         const projectId = input.projectId.trim();
         if (!projectId) throw new ValidationError('Section projectId is required');
         const title = validateSectionTitle(input.title);
@@ -534,7 +548,7 @@ export const createService = (
         return core.addSection({ projectId, title, props });
       }),
     updateSection: async (input) =>
-      runCoreWriteWithRetries(options, deps, async (core) => {
+      runCoreWriteWithRetries(resolveOptions, deps, async (core) => {
         const updates: Partial<CoreSection> = {};
         if (input.title !== undefined) updates.title = validateSectionTitle(input.title);
         if (input.description !== undefined) updates.description = input.description ?? undefined;
@@ -542,9 +556,9 @@ export const createService = (
         if (input.isCollapsed !== undefined) updates.isCollapsed = input.isCollapsed;
         return core.updateSection({ id: input.id, updates });
       }),
-    deleteSection: async (id) => runCoreWriteWithRetries(options, deps, (core) => core.deleteSection(id)),
+    deleteSection: async (id) => runCoreWriteWithRetries(resolveOptions, deps, (core) => core.deleteSection(id)),
     addArea: async (input) =>
-      runCoreWriteWithRetries(options, deps, async (core) => {
+      runCoreWriteWithRetries(resolveOptions, deps, async (core) => {
         const name = validateAreaName(input.name);
         return core.addArea({
           name,
@@ -555,16 +569,16 @@ export const createService = (
         });
       }),
     updateArea: async (input) =>
-      runCoreWriteWithRetries(options, deps, async (core) => {
+      runCoreWriteWithRetries(resolveOptions, deps, async (core) => {
         const updates: Partial<CoreArea> = {};
         if (input.name !== undefined) updates.name = validateAreaName(input.name);
         if (input.color !== undefined) updates.color = input.color ?? undefined;
         if (input.icon !== undefined) updates.icon = input.icon ?? undefined;
         return core.updateArea({ id: input.id, updates });
       }),
-    deleteArea: async (id) => runCoreWriteWithRetries(options, deps, (core) => core.deleteArea(id)),
+    deleteArea: async (id) => runCoreWriteWithRetries(resolveOptions, deps, (core) => core.deleteArea(id)),
     addPerson: async (input) =>
-      runCoreWriteWithRetries(options, deps, async (core) => {
+      runCoreWriteWithRetries(resolveOptions, deps, async (core) => {
         const name = validatePersonName(input.name);
         const props: Partial<CorePerson> = {};
         if (input.note !== undefined) props.note = input.note ?? undefined;
@@ -575,7 +589,7 @@ export const createService = (
         });
       }),
     updatePerson: async (input) =>
-      runCoreWriteWithRetries(options, deps, async (core) => {
+      runCoreWriteWithRetries(resolveOptions, deps, async (core) => {
         const updates: Partial<CorePerson> = {};
         if (input.name !== undefined) updates.name = validatePersonName(input.name);
         if (input.note !== undefined) updates.note = input.note ?? undefined;
@@ -583,14 +597,14 @@ export const createService = (
         return core.updatePerson({ id: input.id, updates });
       }),
     renamePerson: async (input) =>
-      runCoreWriteWithRetries(options, deps, async (core) => {
+      runCoreWriteWithRetries(resolveOptions, deps, async (core) => {
         return core.renamePerson({
           id: input.id,
           name: validatePersonName(input.name),
           updateTasks: input.updateTasks,
         });
       }),
-    deletePerson: async (id) => runCoreWriteWithRetries(options, deps, (core) => core.deletePerson(id)),
+    deletePerson: async (id) => runCoreWriteWithRetries(resolveOptions, deps, (core) => core.deletePerson(id)),
 
 
     close: async () => {

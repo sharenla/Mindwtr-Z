@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, waitFor } from '@testing-library/react';
 import type { ComponentProps } from 'react';
-import type { Area, Project, Task } from '@mindwtr/core';
+import type { Area, Project, Task, TaskGroupShows } from '@mindwtr/core';
 import { configureDateFormatting, formatTimeEstimateLabel, getDateFormattingConfig, getTaskAgeLabel, hasTimeComponent, safeFormatDate, useTaskStore } from '@mindwtr/core';
 
 import { LanguageProvider } from '../../contexts/language-context';
 import { TaskItemDisplay } from './TaskItemDisplay';
+import { TaskGroupShowsContext } from './task-group-shows-context';
 
 const initialTaskState = useTaskStore.getState();
 
@@ -78,6 +79,25 @@ describe('TaskItemDisplay', () => {
         expect(view.getByText('Friday')).toBeInTheDocument();
     });
 
+    it('shows how long a waiting task has waited on a collapsed row, without the Show task age setting', () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date('2026-12-13T12:00:00.000Z'));
+        const waitingSince = '2026-12-01T12:00:00.000Z';
+        const waiting: Task = { ...baseTask, status: 'waiting', assignedTo: 'Ana', createdAt: '2026-10-01T12:00:00.000Z', waitingSince };
+        const view = render(clockRow(waiting));
+        const badge = view.getByText(`Waiting since ${safeFormatDate(waitingSince, 'P')} · 12 days`);
+        expect(badge.closest('.metadata-badge')).toHaveAttribute('title', `Waiting since ${safeFormatDate(waitingSince, 'Pp')}`);
+
+        view.rerender(clockRow(waiting, true));
+        expect(view.queryByText(getTaskAgeLabel(waiting.createdAt, 'en')!)).not.toBeInTheDocument();
+
+        view.rerender(clockRow({ ...waiting, waitingSince: undefined }));
+        expect(view.getByText(`Waiting since ${safeFormatDate(waiting.createdAt, 'P')} · 73 days`)).toBeInTheDocument();
+
+        view.rerender(clockRow({ ...waiting, status: 'next' }));
+        expect(view.queryByText(/Waiting since/)).not.toBeInTheDocument();
+    });
+
     it.each(['light', 'eink'])('renders project and area dots safely on %s', (theme) => {
         const props: ComponentProps<typeof TaskItemDisplay> = {
             task: baseTask, language: 'en', selectionMode: false, isViewOpen: true,
@@ -100,6 +120,57 @@ describe('TaskItemDisplay', () => {
         expect(view.container.querySelector('.metadata-badge__dot')).toHaveStyle({
             backgroundColor: theme === 'eink' ? '#000000' : baseArea.color,
         });
+    });
+
+    it.each([false, true])('hides only the chip its group already shows, and shows every chip outside a group (open: %s) (#1703)', (isViewOpen) => {
+        const task: Task = { ...baseTask, status: 'next', projectId: baseProject.id,
+            contexts: ['@home', '@phone', '@desk'], tags: ['#fun', '#quick'] };
+        const props: ComponentProps<typeof TaskItemDisplay> = {
+            task, language: 'en', selectionMode: false, isViewOpen, project: baseProject, projectColor: baseProject.color,
+            actions: { onToggleView: vi.fn(), onEdit: vi.fn(), onDelete: vi.fn(),
+                onDuplicate: vi.fn(), onStatusChange: vi.fn(), openAttachment: vi.fn() },
+            visibleAttachments: [], recurrenceRule: '', recurrenceStrategy: 'strict',
+            prioritiesEnabled: false, timeEstimatesEnabled: false, isStagnant: false,
+            showQuickDone: false, readOnly: false, t: (key) => key,
+        };
+        const row = (shows?: TaskGroupShows, extra: Partial<ComponentProps<typeof TaskItemDisplay>> = {}) => (
+            <LanguageProvider><TaskGroupShowsContext.Provider value={shows}><TaskItemDisplay {...props} {...extra} /></TaskGroupShowsContext.Provider></LanguageProvider>
+        );
+        const labels = (variant: string) => Array.from(view.container.querySelectorAll(`.metadata-badge--${variant}`), (badge) => badge.textContent?.trim());
+        const view = render(row());
+        const plainProjects = labels('project');
+        const plainContexts = labels('context');
+        const plainTags = labels('tag');
+        expect(plainProjects).toContain('Project Alpha');
+        expect(plainContexts).toEqual(['@home', '@phone', '@desk']);
+        expect(plainTags.join(' ')).toContain('fun');
+
+        view.rerender(row({ kind: 'project', value: baseProject.id }));
+        expect(labels('project')).toEqual([]);
+        expect(labels('context')).toEqual(plainContexts);
+        view.rerender(row({ kind: 'project', value: 'other' }));
+        expect(labels('project')).toEqual(plainProjects);
+
+        const section = { id: 'section-1', projectId: baseProject.id, title: 'Phase 1', order: 0, createdAt: '', updatedAt: '' };
+        view.rerender(row(undefined, { section }));
+        expect(labels('project')).toContain('Project Alpha · Phase 1');
+        view.rerender(row({ kind: 'project', value: baseProject.id }, { section }));
+        expect(labels('project')).toEqual(plainProjects.map(() => 'Phase 1'));
+        view.rerender(row({ kind: 'context', value: '@phone' }, { section }));
+        expect(labels('project')).toEqual(plainProjects.map(() => 'Project Alpha · Phase 1'));
+
+        view.rerender(row({ kind: 'context', value: '@phone' }));
+        expect(labels('context')).toEqual(['@home', '@desk']);
+        expect(labels('project')).toEqual(plainProjects);
+
+        view.rerender(row({ kind: 'tag', value: '#fun' }));
+        expect(labels('tag').join(' ')).not.toContain('fun');
+        expect(labels('tag').join(' ')).toContain('quick');
+
+        view.rerender(row({ kind: 'area', value: baseArea.id }, { project: undefined, task: { ...task, projectId: undefined, areaId: baseArea.id }, area: baseArea }));
+        expect(labels('project')).toEqual([]);
+        view.rerender(row(undefined, { project: undefined, task: { ...task, projectId: undefined, areaId: baseArea.id }, area: baseArea }));
+        expect(labels('project')).toEqual([baseArea.name]);
     });
 
     it.each([
@@ -1276,6 +1347,50 @@ describe('TaskItemDisplay', () => {
         expect(checklistTitle).toHaveClass('min-w-0', '[overflow-wrap:anywhere]');
     });
 
+    it('keeps row actions on the title line so expanded details span the full row width (#1665)', () => {
+        const { container, getByRole } = render(
+            <LanguageProvider>
+                <TaskItemDisplay
+                    task={{
+                        ...baseTask,
+                        status: 'next',
+                        checklist: [{ id: 'item-1', title: 'Ask the neighbours about the compost bin', isCompleted: false }],
+                    }}
+                    language="en"
+                    selectionMode={false}
+                    isViewOpen
+                    actions={{
+                        onToggleView: vi.fn(),
+                        onEdit: vi.fn(),
+                        onDelete: vi.fn(),
+                        onDuplicate: vi.fn(),
+                        onStatusChange: vi.fn(),
+                        openAttachment: vi.fn(),
+                        onToggleChecklistItem: vi.fn(),
+                        onOpenQuickActions: vi.fn(),
+                    }}
+                    visibleAttachments={[]}
+                    recurrenceRule=""
+                    recurrenceStrategy="strict"
+                    prioritiesEnabled={false}
+                    timeEstimatesEnabled={false}
+                    isStagnant={false}
+                    showQuickDone={false}
+                    readOnly={false}
+                    t={(key: string) => key}
+                />
+            </LanguageProvider>
+        );
+
+        const actions = container.querySelector('.task-item-display__actions');
+        const titleLine = actions?.parentElement;
+        const checklistItem = getByRole('button', { name: 'Ask the neighbours about the compost bin' });
+        expect(titleLine).toContainElement(container.querySelector('.task-item-display__title') as HTMLElement);
+        expect(titleLine).not.toContainElement(checklistItem);
+        expect(titleLine?.parentElement).toContainElement(checklistItem);
+        expect(container.querySelector('.task-item-display__main')).toContainElement(actions as HTMLElement);
+    });
+
     it('wraps expanded context and tag metadata groups', () => {
         const metadataHeavyTask: Task = {
             ...baseTask,
@@ -2128,31 +2243,31 @@ describe('TaskItemDisplay', () => {
         });
     });
 
-    it('keeps Someday task age neutral while preserving staleness colors on active lists', () => {
+    it('keeps task age grey at every age on Inbox, Next and Someday, like the phones (#1302)', () => {
         const dayMs = 24 * 60 * 60 * 1000;
-        for (const ageDays of [2, 10, 20, 40]) {
-            const createdAt = new Date(Date.now() - (ageDays * dayMs)).toISOString();
-            const label = getTaskAgeLabel(createdAt)!;
-            const view = render(clockRow({ ...baseTask, status: 'someday', createdAt }, true));
-            const badge = view.getByText(label).closest('.metadata-badge');
-            expect(badge).toHaveClass('metadata-badge--info', 'text-muted-foreground');
-            expect(badge).not.toHaveClass(
-                'metadata-badge--age',
-                'metadata-badge--age-fresh',
-                'metadata-badge--age-aging',
-                'metadata-badge--age-stale',
-                'metadata-badge--age-very-stale',
-            );
-            view.unmount();
+        for (const status of ['inbox', 'next', 'someday'] as const) {
+            for (const ageDays of [2, 10, 20, 40]) {
+                const createdAt = new Date(Date.now() - (ageDays * dayMs)).toISOString();
+                const label = getTaskAgeLabel(createdAt)!;
+                const view = render(clockRow({ ...baseTask, status, createdAt }, true));
+                const badge = view.getByText(label).closest('.metadata-badge');
+                expect(badge).toHaveClass('metadata-badge--info', 'text-muted-foreground');
+                expect(badge).not.toHaveClass(
+                    'metadata-badge--age',
+                    'metadata-badge--age-fresh',
+                    'metadata-badge--age-aging',
+                    'metadata-badge--age-stale',
+                    'metadata-badge--age-very-stale',
+                );
+                view.unmount();
+            }
         }
 
         const activeAgeLabel = getTaskAgeLabel(baseTask.createdAt)!;
-        for (const status of ['inbox', 'next', 'waiting'] as const) {
-            const view = render(clockRow({ ...baseTask, status }, true));
-            const badge = view.getByText(activeAgeLabel).closest('.metadata-badge');
-            expect(badge).toHaveClass('metadata-badge--age', 'metadata-badge--age-stale');
-            view.unmount();
-        }
+        const waiting = render(clockRow({ ...baseTask, status: 'waiting' }, true));
+        expect(waiting.queryByText(activeAgeLabel)).not.toBeInTheDocument();
+        expect(waiting.getByText(/^Waiting since /)).toBeInTheDocument();
+        waiting.unmount();
 
         for (const status of ['reference', 'done', 'archived'] as const) {
             const view = render(clockRow({
@@ -2217,5 +2332,182 @@ describe('TaskItemDisplay', () => {
         const referenceChecklist = renderClosedRow({ ...checklistTask, status: 'reference' });
         expect(referenceChecklist.queryByText('1/2')).not.toBeInTheDocument();
         referenceChecklist.unmount();
+    });
+
+    it('adds trimmed inline checklist items on Enter, keeps focus, ignores IME composing, and blurs on Escape (#1302)', () => {
+        const onAddChecklistItem = vi.fn();
+        const onToggleView = vi.fn();
+        const onToggleSelect = vi.fn();
+        const checklistTask: Task = {
+            ...baseTask,
+            status: 'next',
+            checklist: [{ id: 'item-1', title: 'Pack charger', isCompleted: false }],
+        };
+        const { getByRole } = render(
+            <LanguageProvider>
+                <TaskItemDisplay
+                    task={checklistTask}
+                    language="en"
+                    selectionMode={false}
+                    isViewOpen
+                    actions={{
+                        onToggleSelect,
+                        onToggleView,
+                        onEdit: vi.fn(),
+                        onDelete: vi.fn(),
+                        onDuplicate: vi.fn(),
+                        onStatusChange: vi.fn(),
+                        openAttachment: vi.fn(),
+                        onToggleChecklistItem: vi.fn(),
+                        onAddChecklistItem,
+                        onDeleteChecklistItem: vi.fn(),
+                    }}
+                    visibleAttachments={[]}
+                    recurrenceRule=""
+                    recurrenceStrategy="strict"
+                    prioritiesEnabled={false}
+                    timeEstimatesEnabled={false}
+                    isStagnant={false}
+                    showQuickDone={false}
+                    readOnly={false}
+                    t={(key: string) => key}
+                />
+            </LanguageProvider>
+        );
+
+        const input = getByRole('textbox', { name: 'Add Item' }) as HTMLInputElement;
+        fireEvent.pointerDown(input);
+        fireEvent.click(input);
+        input.focus();
+        expect(onToggleView).not.toHaveBeenCalled();
+        expect(onToggleSelect).not.toHaveBeenCalled();
+
+        fireEvent.change(input, { target: { value: '   ' } });
+        fireEvent.keyDown(input, { key: 'Enter' });
+        expect(onAddChecklistItem).not.toHaveBeenCalled();
+
+        fireEvent.change(input, { target: { value: '  Buy milk  ' } });
+        fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+        expect(onAddChecklistItem).not.toHaveBeenCalled();
+
+        fireEvent.keyDown(input, { key: 'Enter' });
+        expect(onAddChecklistItem).toHaveBeenCalledTimes(1);
+        expect(onAddChecklistItem).toHaveBeenCalledWith('Buy milk');
+        expect(input.value).toBe('');
+        expect(document.activeElement).toBe(input);
+
+        fireEvent.keyDown(input, { key: 'Escape' });
+        expect(document.activeElement).not.toBe(input);
+    });
+
+    it('deletes the clicked checklist item by id and keeps the add field after clearing the last item (#1302, #1692)', () => {
+        const onDeleteChecklistItem = vi.fn();
+        const onToggleChecklistItem = vi.fn();
+        const onToggleView = vi.fn();
+        const taskWithTwo: Task = {
+            ...baseTask,
+            status: 'next',
+            checklist: [
+                { id: 'item-1', title: 'First step', isCompleted: false },
+                { id: 'item-2', title: 'Second step', isCompleted: false },
+            ],
+        };
+        const renderRow = (task: Task, isViewOpen = true, offersChecklistAdd = true) => (
+            <LanguageProvider>
+                <TaskItemDisplay
+                    task={task}
+                    language="en"
+                    selectionMode={false}
+                    isViewOpen={isViewOpen}
+                    offersChecklistAdd={offersChecklistAdd}
+                    actions={{
+                        onToggleView,
+                        onEdit: vi.fn(),
+                        onDelete: vi.fn(),
+                        onDuplicate: vi.fn(),
+                        onStatusChange: vi.fn(),
+                        openAttachment: vi.fn(),
+                        onToggleChecklistItem,
+                        onAddChecklistItem: vi.fn(),
+                        onDeleteChecklistItem,
+                    }}
+                    visibleAttachments={[]}
+                    recurrenceRule=""
+                    recurrenceStrategy="strict"
+                    prioritiesEnabled={false}
+                    timeEstimatesEnabled={false}
+                    isStagnant={false}
+                    showQuickDone={false}
+                    readOnly={false}
+                    t={(key: string) => key}
+                />
+            </LanguageProvider>
+        );
+
+        const view = render(renderRow(taskWithTwo, true));
+        fireEvent.click(view.getByRole('button', { name: 'Delete: Second step' }));
+        expect(onDeleteChecklistItem).toHaveBeenCalledWith('item-2');
+        expect(onToggleChecklistItem).not.toHaveBeenCalled();
+        expect(onToggleView).not.toHaveBeenCalled();
+
+        const taskWithOne: Task = { ...baseTask, status: 'next', checklist: [taskWithTwo.checklist![0]] };
+        view.rerender(renderRow(taskWithOne, true));
+        fireEvent.click(view.getByRole('button', { name: 'Delete: First step' }));
+        expect(onDeleteChecklistItem).toHaveBeenCalledWith('item-1');
+
+        const taskWithNone: Task = { ...baseTask, status: 'next', checklist: [] };
+        view.rerender(renderRow(taskWithNone, true));
+        expect(view.getByRole('textbox', { name: 'Add Item' })).toBeInTheDocument();
+
+        view.rerender(renderRow(taskWithNone, false));
+        expect(view.queryByRole('textbox', { name: 'Add Item' })).not.toBeInTheDocument();
+        view.rerender(renderRow(taskWithNone, true));
+        expect(view.getByRole('textbox', { name: 'Add Item' })).toBeInTheDocument();
+
+        view.rerender(renderRow(taskWithNone, true, false));
+        expect(view.queryByRole('textbox', { name: 'Add Item' })).not.toBeInTheDocument();
+        view.rerender(renderRow(taskWithOne, true, false));
+        expect(view.getByRole('textbox', { name: 'Add Item' })).toBeInTheDocument();
+    });
+
+    it('hides inline checklist add and delete controls when readOnly is true (#1302)', () => {
+        const checklistTask: Task = {
+            ...baseTask,
+            status: 'next',
+            checklist: [{ id: 'item-1', title: 'Read-only step', isCompleted: false }],
+        };
+        const { queryByRole } = render(
+            <LanguageProvider>
+                <TaskItemDisplay
+                    task={checklistTask}
+                    language="en"
+                    selectionMode={false}
+                    isViewOpen
+                    actions={{
+                        onToggleView: vi.fn(),
+                        onEdit: vi.fn(),
+                        onDelete: vi.fn(),
+                        onDuplicate: vi.fn(),
+                        onStatusChange: vi.fn(),
+                        openAttachment: vi.fn(),
+                        onToggleChecklistItem: vi.fn(),
+                        onAddChecklistItem: vi.fn(),
+                        onDeleteChecklistItem: vi.fn(),
+                    }}
+                    visibleAttachments={[]}
+                    recurrenceRule=""
+                    recurrenceStrategy="strict"
+                    prioritiesEnabled={false}
+                    timeEstimatesEnabled={false}
+                    isStagnant={false}
+                    showQuickDone={false}
+                    readOnly
+                    t={(key: string) => key}
+                />
+            </LanguageProvider>
+        );
+
+        expect(queryByRole('button', { name: /Delete/ })).not.toBeInTheDocument();
+        expect(queryByRole('textbox', { name: 'Add Item' })).not.toBeInTheDocument();
     });
 });

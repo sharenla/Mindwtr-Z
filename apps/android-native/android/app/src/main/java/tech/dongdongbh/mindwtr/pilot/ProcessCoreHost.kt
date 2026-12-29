@@ -30,7 +30,6 @@ import tech.dongdongbh.mindwtr.pilot.core.WidgetAudioDrain
 import tech.dongdongbh.mindwtr.pilot.core.debugProperty
 import tech.dongdongbh.mindwtr.pilot.core.traced
 import java.io.File
-import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.ExecutionException
@@ -52,6 +51,7 @@ internal object ProcessCoreHost {
         val error: String,
         val menuPage: MenuPage?,
         val editor: TaskEditor? = null,
+        val chosen: UserStep? = null,
         val screen: Screen = Screen.Inbox,
         val focus: FocusView? = null,
         val projects: ProjectsView? = null,
@@ -152,6 +152,8 @@ internal object ProcessCoreHost {
             if (legacy != null) {
                 runtime.logLine("Native Android legacy import preflight releaseCheck=v1.3.5/native-android-legacy-preflight", JSONObject()
                     .put("releaseCheck", "v1.3.5/native-android-legacy-preflight").put("outcome", if (legacy.preflight) "passed" else "skipped"))
+                runtime.logLine("Native Android legacy guard database check releaseCheck=v1.4.1/android-legacy-guard-no-copy", JSONObject()
+                    .put("releaseCheck", "v1.4.1/android-legacy-guard-no-copy").put("databaseCheck", legacy.databaseCheck))
             }
             setLanguage(runtime, language ?: legacy?.language)
             loadTheme(runtime, legacy?.theme)
@@ -533,24 +535,32 @@ internal object ProcessCoreHost {
             false -> Unit
         }
         return try {
-            val ingested = runtime.ingestPendingCaptures(UUID.randomUUID().toString()).optInt("ingested")
-
-            runCatching { CoreWork.owedUploads(app).add(ingested) }.onFailure { Log.w(CoreHost.TAG, "Native Android owed upload count not stored", it) }
-            runtime.logLine("Native Android queue drain", JSONObject().put("outcome", "drained").put("ingested", ingested))
+            val ingest = StartOrder.ingested(runtime.ingestPendingCaptures(UUID.randomUUID().toString())) { saved ->
+                runCatching { CoreWork.owedUploads(app).add(saved) }.onFailure { Log.w(CoreHost.TAG, "Native Android owed upload count not stored", it) }
+            }
+            runtime.logLine("Native Android queue drain", JSONObject().put("outcome", "drained").put("ingested", ingest.saved))
+            if (ingest.left > 0) logQueueLeft(runtime, ingest.saved)
             drained
         } catch (error: Throwable) {
             val message = error.message ?: error.javaClass.simpleName
             runtime.logLine("Native Android queue drain", JSONObject().put("outcome", "failed").put("error", message.substringBefore(':')))
-            StartOrder.Drain.Failed(message)
+            StartOrder.ingestFailed(message, drained).also { result ->
+                if (result !is StartOrder.Drain.Failed) logQueueLeft(runtime, 0)
+            }
         }
     }
+
+
+    private fun logQueueLeft(runtime: CoreHost, saved: Int): Unit =
+        runtime.logLine("Native Android queue drain kept items without a lock releaseCheck=v1.4.1/android-queue-left-unlocked",
+            JSONObject().put("releaseCheck", "v1.4.1/android-queue-left-unlocked").put("outcome", "left").put("ingested", saved))
 
 
     fun queue(app: Application) = File(app.filesDir, PendingCaptureWriter.DIRECTORY)
 
 
     private fun setLanguage(runtime: CoreHost, stored: String?): Unit = traced("boot:language") {
-        runtime.language(stored ?: "", Locale.getDefault().toLanguageTag())
+        runtime.language(stored ?: "", PhoneLocale.tag())
         loadLabels(runtime)
     }
 

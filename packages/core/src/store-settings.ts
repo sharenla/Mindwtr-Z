@@ -41,6 +41,7 @@ import { DEFAULT_TOMBSTONE_RETENTION_DAYS, purgeExpiredTombstones } from './sync
 import { buildLoadContext, runAutoArchive, runLoadMigrations } from './store-load-migrations';
 import { createSeedGettingStartedAction } from './getting-started-seed';
 import { beginNotifyProfile, endNotifyProfile, profilerNow, recordDerivedStateRebuild, type NotifyProfile } from './store-notify-profiler';
+import { withUntrackedTaskWrites } from './task-reopen-snapshots';
 import { buildGeneralSettingsUpdate } from './general-settings-model';
 import { buildGtdSettingsUpdate, GTD_DEFAULT_AREA_ACTIVE_OPTION, isGtdSettingStored, type GtdSettingsEdit } from './gtd-settings-model';
 import type { PomodoroDurations } from './pomodoro';
@@ -134,7 +135,7 @@ export const appLockWitness = (settings: AppSettings): AppLockWitness | null => 
 };
 
 export type GtdWorkflowDirectType = 'defaultScheduleTime' | 'focusTaskLimit' | 'focusIncludeStartDates'
-    | 'defaultProjectFlowMode' | 'autoArchiveDays';
+    | 'defaultProjectFlowMode' | 'defaultProjectTaskStatus' | 'autoArchiveDays';
 export type GtdWorkflowReviewType = 'dailyReviewFocusStep' | 'weeklyReviewContextStep';
 export type GtdWorkflowInboxType = 'inboxTwoMinute' | 'inboxProjectFirst' | 'inboxContextStep' | 'inboxSchedule';
 export type GtdWorkflowCaptureParseType = 'quickAddAutoClean' | 'naturalLanguageDates';
@@ -157,7 +158,7 @@ export const gtdWorkflowPomodoroField = (type: Exclude<GtdWorkflowPomodoroType, 
 } as const)[type];
 export type GtdWorkflowTaskEditorSection = 'scheduling' | 'organization' | 'details';
 export type GtdWorkflowType = GtdWorkflowDirectType | GtdWorkflowReviewType | GtdWorkflowInboxType
-    | GtdWorkflowCaptureParseType | 'saveAudioAttachments' | GtdWorkflowPomodoroType | 'defaultArea' | 'taskEditorSectionOpen' | 'taskEditorPreset'
+    | GtdWorkflowCaptureParseType | 'saveAudioAttachments' | GtdWorkflowPomodoroType | 'matrix' | 'defaultArea' | 'taskEditorSectionOpen' | 'taskEditorPreset'
     | 'taskEditorFieldVisible' | 'taskEditorFieldSection' | 'taskEditorOrder' | 'taskEditorReset';
 export type GtdWorkflowDirectWitness = { present: boolean; value: string | number | boolean | null;
     stampPresent: boolean; stamp: string | null };
@@ -250,7 +251,7 @@ const presetRaw = <T>(parent: Record<string, unknown> | undefined, field: string
 };
 
 export function gtdWorkflowWitness(settings: AppSettings, type: GtdWorkflowDirectType): GtdWorkflowDirectWitness | null;
-export function gtdWorkflowWitness(settings: AppSettings, type: 'pomodoro'): GtdWorkflowReviewWitness | null;
+export function gtdWorkflowWitness(settings: AppSettings, type: 'pomodoro' | 'matrix'): GtdWorkflowReviewWitness | null;
 export function gtdWorkflowWitness(settings: AppSettings, type: Exclude<GtdWorkflowPomodoroBooleanType, 'pomodoro'>): GtdWorkflowPomodoroWitness | null;
 export function gtdWorkflowWitness(settings: AppSettings, type: 'pomodoroDurations'): GtdWorkflowPomodoroDurationsWitness | null;
 export function gtdWorkflowWitness(settings: AppSettings, type: GtdWorkflowReviewType): GtdWorkflowReviewWitness | null;
@@ -268,22 +269,22 @@ export function gtdWorkflowWitness(settings: AppSettings, type: GtdWorkflowType,
 export function gtdWorkflowWitness(settings: AppSettings, type: GtdWorkflowType, section?: GtdWorkflowTaskEditorSection): GtdWorkflowWitness | null {
     const group = settings.gtd;
     const stamps = settings.syncPreferencesUpdatedAt;
-    if (type !== 'quickAddAutoClean' && type !== 'pomodoro' && group !== undefined && (!group || typeof group !== 'object' || Array.isArray(group))
+    if (type !== 'quickAddAutoClean' && type !== 'pomodoro' && type !== 'matrix' && group !== undefined && (!group || typeof group !== 'object' || Array.isArray(group))
         || stamps !== undefined && (!stamps || typeof stamps !== 'object' || Array.isArray(stamps))) return null;
     const stampPresent = stamps !== undefined && owns(stamps, 'gtd') && stamps.gtd !== undefined;
     const stamp = stampPresent ? stamps?.gtd : null;
     if (stampPresent && !(typeof stamp === 'string' && stamp.length <= 40
         && Number.isFinite(Date.parse(stamp)) && new Date(stamp).toISOString() === stamp)) return null;
-    if (type === 'pomodoro' || type === 'pomodoroDurations' || type === 'pomodoroLinkTask'
+    if (type === 'pomodoro' || type === 'matrix' || type === 'pomodoroDurations' || type === 'pomodoroLinkTask'
         || type === 'pomodoroAutoStartBreaks' || type === 'pomodoroAutoStartFocus' || type === 'pomodoroCompletionAlert') {
         const featuresPresent = owns(settings, 'features') && settings.features !== undefined;
         const features = featuresPresent ? settings.features : undefined;
         if (featuresPresent && !plain(features)) return null;
-        const enabled = presetRaw(features as Record<string, unknown> | undefined, 'pomodoro',
+        const enabled = presetRaw(features as Record<string, unknown> | undefined, type === 'matrix' ? 'matrix' : 'pomodoro',
             (value): value is boolean => typeof value === 'boolean');
         if (!enabled) return null;
         const stampFields = { stampPresent, stamp: stampPresent ? stamp! : null };
-        if (type === 'pomodoro') return { parentPresent: featuresPresent, ...enabled, ...stampFields };
+        if (type === 'pomodoro' || type === 'matrix') return { parentPresent: featuresPresent, ...enabled, ...stampFields };
         const gate = { featuresPresent, enabled };
         const parentPresent = group !== undefined && owns(group, 'pomodoro') && group.pomodoro !== undefined;
         const parent = parentPresent ? group?.pomodoro : undefined;
@@ -616,7 +617,7 @@ export const createSettingsActions = ({
             if (notifyProfilingEnabled) beginNotifyProfile();
             try {
                 await measureCoreStartupPhase('core.fetch_data.zustand_set_state', async () => {
-                    set((state) => {
+                    withUntrackedTaskWrites(() => set((state) => {
                         const producerStartedAt = Date.now();
                         if (!isResultStillRelevant()) {
                             stateUpdateSkipped = true;
@@ -746,7 +747,7 @@ export const createSettingsActions = ({
                             isLoading: false,
                             lastDataChangeAt: nextLastDataChangeAt,
                         };
-                    });
+                    }));
                     if (dataChangeAdvance) {
                         options?.onDataChangeAdvanced?.(dataChangeAdvance.previousChangeAt, dataChangeAdvance.nextChangeAt);
                     }

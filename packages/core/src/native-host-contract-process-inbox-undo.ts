@@ -12,6 +12,8 @@ import type { NativeRequestReceipts } from './native-request-receipts';
 import { useTaskStore } from './store';
 import type { PreparedChecklistEffect, TaskStore } from './store-types';
 import type { AppSettings, Area, Project, Section, Task } from './types';
+import { withUntrackedTaskWrites } from './task-reopen-snapshots';
+import { matchesSavedJournal } from './saved-journal-match';
 
 export type NativeInboxDecisionEnvelope = { request: NativeInboxWriteRequest; prepared: NativePreparedInboxWrite };
 export type NativeInboxUndoRequest = { requestId: string; decisionRequestId: string; taskId: string };
@@ -222,7 +224,7 @@ export function readNativePreparedInboxUndo(input: unknown): NativeInboxUndoEnve
             : witness.deviceIdToInitialize !== null)
         || !Number.isSafeInteger(witness.focusCount) || witness.focusCount < 0 || !Number.isSafeInteger(witness.focusLimit)
         || witness.focusLimit !== normalizeFocusTaskLimit(witness.settings.gtd?.focusTaskLimit)) return null;
-    try { return same(plan(prepared.decision, witness), prepared.effect) ? value as NativeInboxUndoEnvelope : null; }
+    try { return matchesSavedJournal(plan(prepared.decision, witness), prepared.effect, same) ? value as NativeInboxUndoEnvelope : null; }
     catch { return null; }
 }
 
@@ -282,7 +284,7 @@ export function createInboxUndoMethods(deps: { readiness: () => NativeHostResult
             const saved = deps.receipts.saved<NativeInboxUndoResult>(envelope.request.requestId, payload);
             if (saved) return saved.ok && !same(saved.value, envelope.prepared.result) ? fail('INVALID_INPUT', 'Saved Undo result does not match its journal') : saved;
             if (!savedDecision(envelope.prepared.decision)) return fail('STALE_REVISION', 'Process Inbox decision has no exact saved receipt');
-            return deps.receipts.run(envelope.request.requestId, payload, async () => {
+            return withUntrackedTaskWrites(() => deps.receipts.run(envelope.request.requestId, payload, async () => {
                 const state = useTaskStore.getState(), prepared = envelope.prepared;
                 const source = state._tasksById.get(envelope.request.taskId);
                 if (!source) return fail('STALE_REVISION', 'Process Inbox task is gone');
@@ -290,11 +292,11 @@ export function createInboxUndoMethods(deps: { readiness: () => NativeHostResult
                     deviceIdBefore: state.settings.deviceId ?? null,
                     focusCount: countFocusedTasksBeforeBoundary(state.tasks, prepared.witness.futureBoundary),
                     focusLimit: normalizeFocusTaskLimit(state.settings.gtd?.focusTaskLimit) };
-                try { if (!same(plan(prepared.decision, current), prepared.effect)) return fail('STALE_REVISION', 'Process Inbox Undo authority changed'); }
+                try { if (!matchesSavedJournal(plan(prepared.decision, current), prepared.effect, same)) return fail('STALE_REVISION', 'Process Inbox Undo authority changed'); }
                 catch { return fail('STALE_REVISION', 'Process Inbox decision or its recurring follow-up changed'); }
                 const applied = await state.commitPreparedChecklistEffect(prepared.effect, { requireBefore: true });
                 return applied.success ? { ok: true, value: prepared.result } : fail('STALE_REVISION', applied.error ?? 'Process Inbox Undo conflicts with current data');
-            });
+            }));
         },
     };
 }

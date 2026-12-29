@@ -56,7 +56,7 @@ private struct AITextConfigurationCard: View {
                     }
                     modelEditor("settings.aiCopilotModel", draft: $copilotDraft,
                                 choices: model.settingsAITextModelChoices?.copilotModelOptions ?? options.copilotModelOptions,
-                                field: .copilot, id: "copilot-model") {
+                                field: .copilot, id: "copilot-model", hint: "settings.aiCopilotHint") {
                         model.saveAITextConfiguration(.copilotModel(copilotDraft))
                     }
                     if options.provider == .anthropic { anthropicThinkingEditor }
@@ -326,7 +326,7 @@ private struct AITextConfigurationCard: View {
     }
 
     private func modelEditor(_ label: String, draft: Binding<String>, choices: [String], field: Field,
-                             id: String, save: @escaping () -> Void) -> some View {
+                             id: String, hint: String? = nil, save: @escaping () -> Void) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             heading(label)
             let available = draft.wrappedValue.isEmpty || choices.contains(draft.wrappedValue) ? choices : [draft.wrappedValue] + choices
@@ -344,6 +344,10 @@ private struct AITextConfigurationCard: View {
                     Image(systemName: "chevron.down").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                 }.accessibilityLabel(model.label(label)).accessibilityIdentifier("ai-text-" + id + "-choices")
             }.disabled(!model.settingsAITextCanEdit)
+            if let hint {
+                Text(model.label(hint)).rnFont(13).foregroundStyle(palette.secondary).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("ai-text-" + id + "-hint")
+            }
             action("common.save", id: id + "-save") { dismissKeyboard(); save() }
         }
     }
@@ -377,6 +381,8 @@ private struct SpeechSettingsCard: View {
     @State private var credentialDraft = ""
     @State private var endpointDraft = ""
     @State private var endpointEditing = false
+    @State private var consent: VoiceConsent?
+    private struct VoiceConsent: Equatable { let change: NativeVoiceSettingsChange; let provider: NativeVoiceProvider }
     private enum Field: Hashable { case model, language, credential, endpoint }
     @FocusState private var focused: Field?
 
@@ -387,11 +393,11 @@ private struct SpeechSettingsCard: View {
                     heading("settings.speechProvider")
                     Menu {
                         Button(model.label("settings.aiProviderGemini")) {
-                            clearSensitiveDrafts(); dismissKeyboard(); model.saveVoiceSetting(.useGemini)
+                            clearSensitiveDrafts(); dismissKeyboard(); saveAsking(.useGemini, options)
                         }.accessibilityAddTraits(options.provider == .gemini ? .isSelected : [])
                             .accessibilityIdentifier("voice-settings-use-gemini")
                         Button(model.label("settings.aiProviderOpenAI")) {
-                            clearSensitiveDrafts(); dismissKeyboard(); model.saveVoiceSetting(.useOpenAI)
+                            clearSensitiveDrafts(); dismissKeyboard(); saveAsking(.useOpenAI, options)
                         }.accessibilityAddTraits(options.provider == .openai ? .isSelected : [])
                             .accessibilityIdentifier("voice-settings-use-openai")
                         Button(model.label("settings.speechProviderOffline")) {
@@ -409,7 +415,7 @@ private struct SpeechSettingsCard: View {
                         .accessibilityIdentifier("voice-settings-provider")
                     Toggle(model.label("settings.speechEnable"), isOn: Binding(get: { options.enabled }, set: { value in
                         guard options.supported || !value else { return }
-                        dismissKeyboard(); model.saveVoiceSetting(.enabled(value))
+                        dismissKeyboard(); saveAsking(.enabled(value), options)
                     })).tint(palette.tint)
                         .disabled(!model.settingsVoiceCanEdit || (!options.supported && !options.enabled))
                         .accessibilityIdentifier("voice-settings-enabled")
@@ -500,6 +506,27 @@ private struct SpeechSettingsCard: View {
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
                 modelDraft = ""; languageDraft = ""; clearSensitiveDrafts(); model.closeVoiceSettings()
             }
+            .alert(model.label("settings.speechEnable"), isPresented: Binding(
+                get: { consent != nil },
+                set: { presented in if !presented { DispatchQueue.main.async { consent = nil } } }
+            )) {
+                Button(model.label("common.cancel"), role: .cancel) { consent = nil }
+                    .accessibilityIdentifier("voice-settings-consent-cancel")
+                Button(model.label("settings.aiConsentAgree")) {
+                    let agreed = consent; consent = nil
+                    if let agreed { model.saveVoiceSetting(agreed.change) }
+                }
+                    .accessibilityIdentifier("voice-settings-consent-agree")
+            } message: {
+                Text(model.label(consent?.provider == .gemini ? "settings.speechGeminiDisclosure" : "settings.speechOpenAIDisclosure"))
+            }
+    }
+    private func saveAsking(_ change: NativeVoiceSettingsChange, _ options: NativeVoiceSettingsOptions) {
+        if let provider = change.cloudConsentProvider(enabled: options.enabled, provider: options.provider) {
+            consent = VoiceConsent(change: change, provider: provider)
+        } else {
+            model.saveVoiceSetting(change)
+        }
     }
     private func modelEditor(_ options: NativeVoiceSettingsOptions) -> some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -729,38 +756,27 @@ struct SettingsScreen: View {
     @FocusState private var calendarSubscriptionField: CalendarSubscriptionField?
 
 
+    private func settingsGoBack() async {
+        renameFocused = false
+        if model.settingsSyncPresented { syncField = nil }
+        if model.settingsCalendarPresented { calendarSubscriptionField = nil }
+        await model.closeOpenSettingsPage()
+        gtdTimeFocused = false
+        pomodoroDurationFocused = nil
+    }
+
     private var settingsBody: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Button {
-                    renameFocused = false
-                    if model.settingsRemindersPresented { model.closeAppleRemindersSettings() }
-                    else if model.settingsSyncPresented { syncField = nil; Task { await model.closeSyncSettings() } }
-                    else if model.settingsDataPresented { model.closeDiagnostics(owner: model.settingsDiagnosticsOwner) }
-                    else if model.settingsGtdPresented { Task { await model.closeGtdSettings(); gtdTimeFocused = false; pomodoroDurationFocused = nil } }
-                    else if model.settingsFeedbackPresented { model.closeFeedbackSettings() }
-                    else if model.settingsAboutPresented { model.closeAboutSettings() }
-                    else if model.settingsNotificationsPresented { model.closeNotificationSettings() }
-                    else if model.settingsVoicePresented { model.closeVoiceSettings() }
-                    else if model.settingsAITextPresented { model.closeAITextConfiguration() }
-                    else if model.settingsAIPresented { model.retireAISettingsPage() }
-                    else if model.settingsCalendarPresented { calendarSubscriptionField = nil; model.closeCalendarSettings() }
-                    else if model.settingsGeneralPresented { model.closeGeneralSettings() }
-                    else if model.settingsManagePresented { model.closeManageSettings() }
-                    else if model.settingsAdvancedPresented { model.closeAdvancedSettings() }
-                    else { Task { await model.closeSettings() } }
+                    Task { await settingsGoBack() }
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 18, weight: .semibold))
                         .frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(model.settingsSyncChecking || model.settingsSyncRestartRequired || (!model.settingsDataPresented && ((model.busy && !model.settingsAboutCanCancel && !model.settingsCalendarCanCancel && !model.settingsAICanCancel && !model.settingsSyncCanLeaveRunning && !model.settingsCanLeaveWhileSyncRuns) || model.retryNeeded || model.somedaySectionRenamePending
-                          || model.somedaySectionRenameAwaitingRefresh
-                          || model.somedaySectionDeletePending || model.somedaySectionDeleteAwaitingRefresh
-                          || model.somedaySectionOrderActive || model.unassignedAreaColorActive
-                          || model.notificationSettingActive || (model.calendarSettingActive && !model.settingsCalendarCanCancel) || (model.settingsGtdPresented ? model.gtdWorkflowPending : model.generalPreferenceActive) || model.settingsTaxonomyActive || model.settingsPersonDeleteActive || model.settingsAreaDeleteActive || model.settingsAreaEditActive
-                          || model.settingsPersonCreatePresented || model.settingsPersonEditPresented)))
+                .disabled(model.settingsBackDisabled)
                 .accessibilityLabel(model.label("common.back"))
                 .accessibilityIdentifier(model.settingsRemindersPresented ? "apple-reminders-back" : model.settingsSyncPresented ? "sync-back" : model.settingsDataPresented ? "diagnostics-back" : model.settingsGtdPomodoroPresented ? "gtd-pomodoro-back" : model.settingsGtdArchivePresented ? "gtd-archive-back" : model.settingsGtdTaskEditorPresented ? "gtd-taskEditor-back" : model.settingsGtdCapturePresented ? "gtd-capture-back" : model.settingsGtdInboxPresented ? "gtd-inbox-back" : model.settingsGtdReviewPresented ? "gtd-review-back" : model.settingsGtdPresented ? "gtd-back" : model.settingsFeedbackPresented ? "feedback-back" : model.settingsAboutPresented ? "about-back" : model.settingsNotificationsPresented ? "notifications-back" : model.settingsVoicePresented ? "voice-settings-back" : model.settingsAITextPresented ? "ai-text-back" : model.settingsAIPresented ? "ai-summary-back" : model.settingsCalendarPresented ? "calendar-settings-back" : model.settingsGeneralPresented ? "general-back" : model.settingsManagePresented ? "manage-back" : model.settingsAdvancedPresented ? "advanced-back" : "settings-back")
                 if model.settingsRemindersPresented {
@@ -799,7 +815,7 @@ struct SettingsScreen: View {
                         .frame(maxWidth: .infinity, alignment: .leading).accessibilityAddTraits(.isHeader)
                         .accessibilityIdentifier("advanced-title")
                 } else {
-                Text(model.settingsDataPresented ? model.dataSettings.text("title") : model.settingsGtdPomodoroPresented ? model.gtdPomodoro.text("title") : model.settingsGtdArchivePresented ? (model.gtdArchive.text("title").isEmpty ? model.label("settings.autoArchive") : model.gtdArchive.text("title")) : model.settingsGtdTaskEditorPresented ? model.gtdTaskEditor.text("title") : model.settingsGtdCapturePresented ? (model.gtdCapture.text("title").isEmpty ? model.label("settings.captureSettings") : model.gtdCapture.text("title")) : model.settingsGtdInboxPresented ? (model.gtdInbox.text("title").isEmpty ? model.label("settings.inboxProcessing") : model.gtdInbox.text("title")) : model.settingsGtdReviewPresented ? (model.gtdReview.text("title").isEmpty ? model.label("settings.reviewSettings") : model.gtdReview.text("title")) : model.settingsGtdPresented ? (model.gtdWorkflow.text("title").isEmpty ? model.label("settings.gtd") : model.gtdWorkflow.text("title")) : model.settingsGeneralPresented ? (model.generalSettings.text("title").isEmpty ? model.label("settings.general") : model.generalSettings.text("title")) : model.settingsManagePresented ? model.manageSettings.text("title") : model.settingsMenu.text("title"))
+                Text(model.settingsDataPresented ? model.dataSettings.text("title") : model.settingsGtdPomodoroPresented ? model.gtdPomodoro.text("title") : model.settingsGtdArchivePresented ? (model.gtdArchive.text("title").isEmpty ? model.label("settings.autoArchive") : model.gtdArchive.text("title")) : model.settingsGtdTaskEditorPresented ? model.gtdTaskEditor.text("title") : model.settingsGtdCapturePresented ? (model.gtdCapture.text("title").isEmpty ? model.label("settings.captureSettings") : model.gtdCapture.text("title")) : model.settingsGtdInboxPresented ? (model.gtdInbox.text("title").isEmpty ? model.label("settings.inboxProcessing") : model.gtdInbox.text("title")) : model.settingsGtdReviewPresented ? (model.gtdReview.text("title").isEmpty ? model.label("settings.reviewSettings") : model.gtdReview.text("title")) : model.settingsGtdPresented ? (model.gtdWorkflow.text("title").isEmpty ? model.label("settings.gtd") : model.gtdWorkflow.text("title")) : model.settingsGeneralPresented ? (model.generalSettings.text("title").isEmpty ? model.label("settings.general") : model.generalSettings.text("title")) : model.settingsManagePresented ? model.manageSettings.text("title") : (model.settingsMenu.text("title").isEmpty ? model.label("settings.title") : model.settingsMenu.text("title")))
                     .rnFont(20, .bold).foregroundStyle(palette.text)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityAddTraits(.isHeader)
@@ -832,6 +848,7 @@ struct SettingsScreen: View {
             else { menuContent }
         }
         .background(palette.bg)
+        .edgeSwipeBack(allowed: { !model.settingsBackDisabled }, back: settingsGoBack)
     }
 
     private var syncMissingFilesPresented: Binding<Bool> {
@@ -857,8 +874,8 @@ struct SettingsScreen: View {
         .onChange(of: model.settingsCalendarPresented) { presented in
             if !presented { calendarPushDeletePresented = false; model.cancelCalendarPushDelete() }
         }
-        .alert("Reload saved settings?", isPresented: $syncReloadConfirmPresented) {
-            Button("Continue", role: .destructive) {
+        .alert(model.label("settings.syncReloadTitle"), isPresented: $syncReloadConfirmPresented) {
+            Button(model.label("common.continue"), role: .destructive) {
                 syncField = nil
                 let option = syncBackendPending
                 syncBackendPending = nil
@@ -869,7 +886,7 @@ struct SettingsScreen: View {
             }.accessibilityIdentifier("sync-reload-confirm")
             Button(model.label("common.cancel"), role: .cancel) { syncBackendPending = nil }
                 .accessibilityIdentifier("sync-reload-cancel")
-        } message: { Text("Your typed Sync fields will be discarded.") }
+        } message: { Text(model.label("settings.syncReloadMessage")) }
         .alert(model.settingsSyncMissingFiles?.text("title") ?? "", isPresented: syncMissingFilesPresented,
             presenting: model.settingsSyncMissingFiles) { prompt in
             Button(prompt.text("cancelLabel"), role: .cancel) { model.answerSettingsSyncMissingFiles(proceed: false) }
@@ -1128,7 +1145,7 @@ struct SettingsScreen: View {
                     Text(off.text("title")).rnFont(16, .semibold)
                     Text(off.text("description")).rnFont(14).foregroundStyle(palette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                }.padding(14).background(palette.card, in: RoundedRectangle(cornerRadius: 12))
+                }.padding(14).frame(maxWidth: .infinity, alignment: .leading).background(palette.card, in: RoundedRectangle(cornerRadius: 12))
             }
             #if DEBUG && targetEnvironment(simulator)
             if !model.dropboxAuthorizationFixtureState.isEmpty {
@@ -1163,20 +1180,22 @@ struct SettingsScreen: View {
                 Text(status).rnFont(14).foregroundStyle(palette.secondary)
                     .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("sync-status")
             }
-            if model.settingsSyncNeedsReload {
-                Text("Reload saved settings to review them before trying again.").rnFont(14)
+            if model.settingsSyncNeedsReload && !model.settingsSyncReopenOwed {
+                Text(model.label("settings.syncReloadHint")).rnFont(14)
                     .foregroundStyle(palette.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            Button {
-                syncField = nil
-                if model.settingsSyncDraftDirty { syncBackendPending = nil; syncReloadConfirmPresented = true }
-                else { Task { await model.reloadSyncSettings() } }
-            } label: {
-                Text("Reload settings").rnFont(15, .semibold)
-                    .frame(minHeight: 44).contentShape(Rectangle())
-            }.disabled(!model.settingsSyncCanClose)
-                .accessibilityIdentifier("sync-reload")
-            if model.busy || model.settingsSyncChecking {
+            if model.settingsSyncDraftDirty || (model.settingsSyncNeedsReload && !model.settingsSyncReopenOwed) {
+                Button {
+                    syncField = nil
+                    if model.settingsSyncDraftDirty { syncBackendPending = nil; syncReloadConfirmPresented = true }
+                    else { Task { await model.reloadSyncSettings() } }
+                } label: {
+                    Text(model.label("settings.syncReload")).rnFont(15, .semibold)
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                }.disabled(!model.settingsSyncCanClose)
+                    .accessibilityIdentifier("sync-reload")
+            }
+            if model.busy || model.settingsSyncChecking || model.settingsSyncReopenOwed {
                 ProgressView().frame(maxWidth: .infinity).padding(8)
                     .accessibilityIdentifier(model.settingsSyncEncryptionTypedHeld ? "sync-encryption-typed-held" : "sync-progress")
             }
@@ -1245,7 +1264,7 @@ struct SettingsScreen: View {
                         .accessibilityIdentifier("apple-reminders-error")
                 }
                 if model.appleRemindersNeedsRetry || model.appleRemindersSettings.isEmpty {
-                    Button("Retry") { model.retryAppleReminders() }.buttonStyle(.bordered).frame(minHeight: 44)
+                    Button(model.label("common.retry")) { model.retryAppleReminders() }.buttonStyle(.bordered).frame(minHeight: 44)
                         .disabled(model.busy).accessibilityIdentifier("apple-reminders-retry")
                 }
                 if model.busy { ProgressView().frame(maxWidth: .infinity).accessibilityIdentifier("apple-reminders-progress") }
@@ -1276,7 +1295,7 @@ struct SettingsScreen: View {
                     }
                     if model.appleRemindersNeedsRetry {
                         if let failure = model.appleRemindersError { Text(failure).rnFont(14).foregroundStyle(palette.danger) }
-                        Button("Retry") { model.retryAppleReminders() }.disabled(model.busy)
+                        Button(model.label("common.retry")) { model.retryAppleReminders() }.disabled(model.busy)
                             .accessibilityIdentifier("apple-reminders-picker-retry")
                     }
                 }.padding(16)
@@ -1572,6 +1591,10 @@ struct SettingsScreen: View {
                 palette.border.frame(height: 0.5)
                 gtdToggle(model.gtdWorkflow.object("pomodoro"))
                 if model.gtdWorkflow["pomodoroSettings"] is CoreObject { gtdNavigationRow("pomodoroSettings") }
+                if model.gtdWorkflow["matrix"] is CoreObject {
+                    palette.border.frame(height: 0.5)
+                    gtdToggle(model.gtdWorkflow.object("matrix"), identifier: "settings-gtd-feature-matrix")
+                }
             }.padding(14).background(palette.card, in: RoundedRectangle(cornerRadius: 12))
         })
     }
@@ -1621,7 +1644,7 @@ struct SettingsScreen: View {
                         .accessibilityIdentifier("gtd-defaultScheduleTime")
                         .onSubmit { gtdTimeFocused = false; Task { await model.commitGtdScheduleDraft() } }
                 }.padding(14)
-                ForEach(["focusTaskLimit", "defaultProjectFlowMode"], id: \.self) { field in
+                ForEach(["focusTaskLimit", "defaultProjectFlowMode", "defaultProjectTaskStatus"], id: \.self) { field in
                     palette.border.frame(height: 0.5)
                     gtdWorkflowChoices(field)
                     if field == "focusTaskLimit" {
@@ -1790,33 +1813,43 @@ struct SettingsScreen: View {
         }.accessibilityIdentifier("gtd-inbox-scroll")
     }
 
+    private func gtdEditorFieldRow(_ field: CoreObject, inHeader: Bool) -> some View {
+        let visibility = field.object("visibility")
+        let status = field.text("status")
+        let text = VStack(alignment: .leading, spacing: 4) {
+            Text(field.text("label")).rnFont(16).foregroundStyle(palette.text)
+            Text(status).rnFont(13).foregroundStyle(palette.secondary)
+        }.fixedSize(horizontal: false, vertical: true)
+        return HStack(spacing: 12) {
+            Button { Task { await model.chooseGtdWorkflow(visibility.object("edit")) } } label: {
+                Image(systemName: field.flag("visible") ? "eye" : "eye.slash")
+                    .foregroundStyle(palette.secondary).frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(!model.gtdWorkflowEnabled)
+                .accessibilityLabel(visibility.text("accessibilityLabel"))
+                .accessibilityValue(status)
+                .accessibilityAddTraits(field.flag("visible") ? .isSelected : [])
+                .accessibilityIdentifier("gtd-taskEditorFieldVisible-" + field.text("id"))
+            if inHeader {
+                text.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("gtd-taskEditorField-" + field.text("id"))
+            } else {
+                Button { model.openGtdTaskEditorField(field.text("id")) } label: {
+                    HStack(spacing: 8) {
+                        text
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right").foregroundStyle(palette.secondary).accessibilityHidden(true)
+                    }.frame(minHeight: 44).contentShape(Rectangle())
+                }.buttonStyle(.plain).disabled(!model.gtdWorkflowEnabled)
+                    .accessibilityIdentifier("gtd-taskEditorField-" + field.text("id"))
+            }
+        }
+    }
+
     private var gtdTaskEditorContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                let openMode = model.gtdTaskEditor.object("openMode")
-                if !openMode.isEmpty {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text(openMode.text("label")).rnFont(16, .semibold).foregroundStyle(palette.text)
-                            .accessibilityAddTraits(.isHeader)
-                        Text(openMode.text("description")).rnFont(13).foregroundStyle(palette.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        let options = openMode.objects("options")
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: dynamicTypeSize.isAccessibilitySize ? 1 : 3), spacing: 4) {
-                            ForEach(options.indices, id: \.self) { index in
-                                let option = options[index]
-                                Button { Task { await model.chooseTaskOpenMode(option.object("edit")) } } label: {
-                                    Text(option.text("label")).rnFont(14, .semibold)
-                                        .foregroundStyle(option.flag("selected") ? palette.tint : palette.secondary)
-                                        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-                                        .frame(maxWidth: .infinity, minHeight: 44).padding(.horizontal, 6)
-                                        .background(option.flag("selected") ? palette.filter : Color.clear, in: RoundedRectangle(cornerRadius: 8))
-                                }.buttonStyle(.plain).disabled(!model.gtdWorkflowEnabled)
-                                    .accessibilityAddTraits(option.flag("selected") ? .isSelected : [])
-                                    .accessibilityIdentifier("gtd-taskOpenMode-" + option.text("value"))
-                            }
-                        }.padding(4).background(palette.bg, in: RoundedRectangle(cornerRadius: 10))
-                    }.padding(14).background(palette.card, in: RoundedRectangle(cornerRadius: 12))
-                }
                 let presets = model.gtdTaskEditor.object("presets")
                 if !presets.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
@@ -1849,6 +1882,14 @@ struct SettingsScreen: View {
                     Button(model.label("common.retry")) { Task { await model.retryGtdWorkflow() } }
                         .disabled(!model.gtdWorkflowEnabled).accessibilityIdentifier("gtd-taskEditorPreset-retry")
                 }
+                let pinned = model.gtdTaskEditor.objects("headerFields")
+                if !pinned.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(pinned.indices, id: \.self) { index in gtdEditorFieldRow(pinned[index], inHeader: true) }
+                    }.padding(14).background(palette.card, in: RoundedRectangle(cornerRadius: 12))
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("gtd-editor-header-fields")
+                }
                 let editorGroups = model.gtdTaskEditor.objects("groups")
                 ForEach(editorGroups.indices, id: \.self) { index in
                     let group = editorGroups[index]
@@ -1877,31 +1918,9 @@ struct SettingsScreen: View {
                             .accessibilityIdentifier("gtd-editor-group-" + group.text("id"))
                         if expanded {
                             if !group.object("defaultOpen").isEmpty { gtdToggle(group.object("defaultOpen")) }
-                            ForEach(group.objects("fields").indices, id: \.self) { fieldIndex in
-                                let field = group.objects("fields")[fieldIndex]
-                                let visibility = field.object("visibility")
-                                HStack(spacing: 12) {
-                                    Button { Task { await model.chooseGtdWorkflow(visibility.object("edit")) } } label: {
-                                        Image(systemName: field.flag("visible") ? "eye" : "eye.slash")
-                                            .foregroundStyle(palette.secondary).frame(minWidth: 44, minHeight: 44)
-                                            .contentShape(Rectangle())
-                                    }.buttonStyle(.plain).disabled(!model.gtdWorkflowEnabled)
-                                        .accessibilityLabel(visibility.text("accessibilityLabel"))
-                                        .accessibilityValue(field.text("status"))
-                                        .accessibilityAddTraits(field.flag("visible") ? .isSelected : [])
-                                        .accessibilityIdentifier("gtd-taskEditorFieldVisible-" + field.text("id"))
-                                    Button { model.openGtdTaskEditorField(field.text("id")) } label: {
-                                        HStack(spacing: 8) {
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                Text(field.text("label")).rnFont(16).foregroundStyle(palette.text)
-                                                Text(field.text("status")).rnFont(13).foregroundStyle(palette.secondary)
-                                            }.fixedSize(horizontal: false, vertical: true)
-                                            Spacer(minLength: 4)
-                                            Image(systemName: "chevron.right").foregroundStyle(palette.secondary).accessibilityHidden(true)
-                                        }.frame(minHeight: 44).contentShape(Rectangle())
-                                    }.buttonStyle(.plain).disabled(!model.gtdWorkflowEnabled)
-                                        .accessibilityIdentifier("gtd-taskEditorField-" + field.text("id"))
-                                }
+                            let fields = group.objects("fields")
+                            ForEach(fields.indices, id: \.self) { fieldIndex in
+                                gtdEditorFieldRow(fields[fieldIndex], inHeader: false)
                             }
                         }
                     }.padding(14).background(palette.card, in: RoundedRectangle(cornerRadius: 12))
@@ -2023,6 +2042,8 @@ struct SettingsScreen: View {
                 if !model.gtdCaptureAreaPicker { gtdFeedback }
             }.padding(16).padding(.bottom, 24)
         }.accessibilityIdentifier("gtd-capture-scroll")
+            .task { await model.openGmailSettings() }
+            .onDisappear { model.gmailCapture.leave() }
     }
 
     private var gtdCaptureAreaSheet: some View {
@@ -2062,14 +2083,14 @@ struct SettingsScreen: View {
             .interactiveDismissDisabled(model.busy || model.retryNeeded || model.gtdWorkflowPending)
     }
 
-    private func gtdToggle(_ row: CoreObject) -> some View {
+    private func gtdToggle(_ row: CoreObject, identifier: String? = nil) -> some View {
         Toggle(isOn: Binding(get: { row.flag("value") }, set: { _ in
             Task { await model.chooseGtdWorkflow(row.object("edit")) }
         })) { generalSettingLabel(row, description: "description") }
             .disabled(!model.gtdWorkflowEditEnabled(row.object("edit"))).frame(minHeight: 44)
             .tint(palette.tint)
-            .accessibilityIdentifier("gtd-" + row.object("edit").text("type")
-                + (row.object("edit").text("type") == "taskEditorSectionOpen" ? "-" + row.object("edit").text("section") : ""))
+            .accessibilityIdentifier(identifier ?? ("gtd-" + row.object("edit").text("type")
+                + (row.object("edit").text("type") == "taskEditorSectionOpen" ? "-" + row.object("edit").text("section") : "")))
     }
 
     @ViewBuilder private var gtdFeedback: some View {
@@ -5242,6 +5263,10 @@ private struct GmailCaptureCard: View {
     let palette: AppPalette
 
     var body: some View {
+        if gmail.showsSection { card }
+    }
+
+    private var card: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button { gmail.toggle() } label: {
                 HStack(alignment: .top, spacing: 12) {
@@ -5259,8 +5284,6 @@ private struct GmailCaptureCard: View {
         }
         .background(palette.card, in: RoundedRectangle(cornerRadius: 12))
         .accessibilityIdentifier("gmail-capture-section")
-        .task { await model.openGmailSettings() }
-        .onDisappear { gmail.leave() }
         .sheet(isPresented: $gmail.pickerOpen) { labelSheet }
     }
 

@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 
 const REVISION_FIELDS: [&str; 4] = ["id", "rev", "revBy", "updatedAt"];
 const MAX_CORE_REVISION: i64 = 2_147_483_647;
+const STATUS_FIELDS: [&str; 3] = ["status", "waitingSince", "completedAt"];
 const ATTACHMENT_CONTENT_FIELDS: [&str; 11] = [
     "uri",
     "cloudKey",
@@ -23,15 +24,96 @@ struct StaleTaskMerge {
     same_field_conflicts: usize,
 }
 
+fn moved_since(baseline: &Value, task: &Value) -> bool {
+    revision(task) != revision(baseline)
+        || task.get("updatedAt").and_then(Value::as_str)
+            != baseline.get("updatedAt").and_then(Value::as_str)
+}
+
+fn is_live(task: &Value) -> bool {
+    is_absent(task.get("deletedAt")) && is_absent(task.get("purgedAt"))
+}
+
 pub(crate) fn is_edit_of_an_outdated_row(
     baseline: &Value,
     current: &Value,
     incoming: &Value,
 ) -> bool {
-    let stored_moved = revision(current) != revision(baseline)
-        || current.get("updatedAt").and_then(Value::as_str)
-            != baseline.get("updatedAt").and_then(Value::as_str);
-    stored_moved && revision(incoming) > revision(baseline)
+    moved_since(baseline, current) && revision(incoming) > revision(baseline)
+}
+
+pub(crate) fn is_sync_edit_racing_an_outside_edit(
+    baseline: &Value,
+    current: &Value,
+    incoming: &Value,
+) -> bool {
+    let status_changed = |task: &Value| {
+        STATUS_FIELDS
+            .iter()
+            .any(|field| !values_equal(task.get(*field), baseline.get(*field)))
+    };
+    moved_since(baseline, current)
+        && moved_since(baseline, incoming)
+        && [baseline, current, incoming].into_iter().all(is_live)
+        && !(status_changed(current) && status_changed(incoming))
+}
+
+#[derive(Default)]
+pub(crate) struct SyncFieldMergeTally {
+    tasks: usize,
+    merged_fields: usize,
+    same_field_conflicts: usize,
+    sync_wins: usize,
+}
+
+impl SyncFieldMergeTally {
+    pub(crate) fn log(&self) {
+        if self.tasks == 0 {
+            return;
+        }
+        log::info!(
+            "Sync save merged tasks changed outside the sync extra.releaseCheck=v1.4.1/sync-task-field-merge mergedTasks={} mergedFields={} sameFieldConflicts={} syncWins={} storedWins={}",
+            self.tasks,
+            self.merged_fields,
+            self.same_field_conflicts,
+            self.sync_wins,
+            self.tasks - self.sync_wins
+        );
+    }
+}
+
+pub(crate) fn merge_sync_edit_with_outside_edit(
+    baseline: &Value,
+    current: &Value,
+    incoming: &Value,
+    incoming_wins: bool,
+    tally: &mut SyncFieldMergeTally,
+) -> Value {
+    let (winner, other) = if incoming_wins {
+        (incoming, current)
+    } else {
+        (current, incoming)
+    };
+    let merge = merge_task_onto_newer_row(baseline, other, winner);
+    if values_equal(
+        Some(&without_revision_stamp(&merge.task)),
+        Some(&without_revision_stamp(winner)),
+    ) {
+        return winner.clone();
+    }
+    tally.tasks += 1;
+    tally.merged_fields += merge.merged_fields;
+    tally.same_field_conflicts += merge.same_field_conflicts;
+    tally.sync_wins += usize::from(incoming_wins);
+    merge.task
+}
+
+fn without_revision_stamp(task: &Value) -> Value {
+    let mut task = task.as_object().cloned().unwrap_or_default();
+    for field in ["rev", "revBy", "updatedAt"] {
+        task.remove(field);
+    }
+    Value::Object(task)
 }
 
 pub(crate) fn merge_outdated_task_edit(
@@ -303,14 +385,6 @@ fn merge_attachments(stored: &[Value], base: &[Value], value: &[Value]) -> Vec<V
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn without_revision_stamp(task: &Value) -> Value {
-        let mut task = task.as_object().cloned().unwrap_or_default();
-        for field in ["rev", "revBy", "updatedAt"] {
-            task.remove(field);
-        }
-        Value::Object(task)
-    }
 
     #[test]
     fn stale_task_merge_matches_the_shared_core_draft_merge_fixture() {

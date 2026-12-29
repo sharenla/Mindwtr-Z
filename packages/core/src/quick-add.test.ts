@@ -3,7 +3,7 @@ import { getTaskDateCoherenceIssues } from './task-date-coherence';
 import { mergeParsedProcessInboxFields } from './process-inbox-workflow';
 import { configureDateFormatting } from './date';
 import type { Area, Person, Project, Task } from './types';
-import { buildQuickAddParseOptions, getQuickAddProjectInitialProps, parseProcessInboxTitleInput, parseProjectNextActionInput, parseQuickAdd, parseQuickAddDateCommands, splitQuickAddBulkLines } from './quick-add';
+import { buildQuickAddParseOptions, getQuickAddProjectInitialProps, parseProcessInboxTitleInput, parseProjectNextActionInput, parseQuickAdd, parseQuickAddDateCommands, planQuickAddOneTask, splitQuickAddBulkLines } from './quick-add';
 
 describe('quick-add', () => {
     it('splits bulk quick-add text into trimmed nonblank lines', () => {
@@ -17,6 +17,65 @@ describe('quick-add', () => {
         ]);
         expect(splitQuickAddBulkLines('One task only')).toEqual(['One task only']);
         expect(splitQuickAddBulkLines(' \n\t\r\n ')).toEqual([]);
+    });
+
+    describe('planQuickAddOneTask (#1686)', () => {
+        it('keeps the first line as the Quick Add text and the other lines as the note', () => {
+            expect(planQuickAddOneTask('Plan trip\nBook flights\n  Pack bags')).toEqual({
+                text: 'Plan trip',
+                note: 'Book flights\n  Pack bags',
+            });
+        });
+
+        it('leaves Quick Add tokens on the first line for the normal parse', () => {
+            const now = new Date('2025-01-01T10:00:00Z');
+            const plan = planQuickAddOneTask('Call Bob @phone #work /due:tomorrow\n@not-a-context #not-a-tag /due:never');
+            expect(plan).toEqual({ text: 'Call Bob @phone #work /due:tomorrow', note: '@not-a-context #not-a-tag /due:never' });
+            const parsed = parseQuickAdd(plan.text, undefined, now);
+            expect(parsed.title).toBe('Call Bob');
+            expect(parsed.props.contexts).toEqual(['@phone']);
+            expect(parsed.props.tags).toEqual(['#work']);
+            expect(parsed.props.dueDate).toBeTruthy();
+        });
+
+        it('gives the note everything after /note: across all lines', () => {
+            expect(planQuickAddOneTask('Meeting @office /NOTE: first point\nsecond /due:friday\n  third')).toEqual({
+                text: 'Meeting @office',
+                note: 'first point\nsecond /due:friday\n  third',
+            });
+            expect(planQuickAddOneTask('Draft\nreport /note:\nline one\nline two')).toEqual({
+                text: 'Draft report',
+                note: 'line one\nline two',
+            });
+            expect(planQuickAddOneTask('Literal \\/note: stays\nsecond')).toEqual({
+                text: 'Literal \\/note: stays',
+                note: 'second',
+            });
+        });
+
+        it('skips leading blank lines and normalizes Windows line endings', () => {
+            expect(planQuickAddOneTask('\r\n  \r\nTitle line\r\nbody one\r\n\r\nbody two\r\n')).toEqual({
+                text: 'Title line',
+                note: 'body one\n\nbody two',
+            });
+            expect(planQuickAddOneTask('Title\rbody')).toEqual({ text: 'Title', note: 'body' });
+        });
+
+        it('adds the split note after a note the user already typed', () => {
+            expect(planQuickAddOneTask('Title\nline two', '  typed note  ')).toEqual({ text: 'Title', note: 'typed note\nline two' });
+            expect(planQuickAddOneTask('Title only', 'typed note')).toEqual({ text: 'Title only', note: 'typed note' });
+            expect(planQuickAddOneTask(' \n ')).toEqual({ text: '', note: '' });
+        });
+
+        it('keeps a very long paste whole', () => {
+            const body = Array.from({ length: 5000 }, (_, index) => `line ${index} /due:never @x`);
+            const plan = planQuickAddOneTask(['Long paste', ...body].join('\n'));
+            expect(plan.text).toBe('Long paste');
+            expect(plan.note.split('\n')).toEqual(body);
+            const noted = planQuickAddOneTask(`Long /note: ${'word '.repeat(50_000)}\n${body.join('\n')}`);
+            expect(noted.text).toBe('Long');
+            expect(noted.note.split('\n')).toHaveLength(5001);
+        });
     });
 
     it('trims a trailing hyphen or dash before a detected date, and nothing between } and the dashes', () => {
@@ -253,6 +312,27 @@ describe('quick-add', () => {
         expect(result.title).toBe('Draft proposal /priority:high');
         expect(result.props.priority).toBeUndefined();
         expect(result.props.status).toBe('next');
+    });
+
+    it('reads /q1 to /q4 as quadrant priorities only while the Eisenhower matrix is on (#1179)', () => {
+        const on = buildQuickAddParseOptions({ features: { matrix: true } });
+        expect(on.parseMatrixPriority).toBe(true);
+        expect(['/q1', '/Q2', '/q3', '/q4'].map((token) => parseQuickAdd(`Call Sam ${token} /next`, undefined, undefined, undefined, on).props.priority))
+            .toEqual(['urgent', 'high', 'medium', 'low']);
+        expect(parseQuickAdd('Call Sam /q1', undefined, undefined, undefined, on).title).toBe('Call Sam');
+        expect(parseQuickAdd('Call Sam /q5 /q12', undefined, undefined, undefined, on)).toMatchObject({ title: 'Call Sam /q5 /q12', props: {} });
+        expect(parseQuickAdd('Call Sam /priority:low /q1', undefined, undefined, undefined, on).props.priority).toBe('low');
+        const noted = parseQuickAdd('Call Sam /note:ask about the lease /q2', undefined, undefined, undefined, on);
+        expect(noted.title).toBe('Call Sam');
+        expect(noted.props.priority).toBe('high');
+        expect(noted.props.description).toBe('ask about the lease');
+
+        for (const off of [buildQuickAddParseOptions({}), buildQuickAddParseOptions({ features: { priorities: false, matrix: true } })]) {
+            expect(off.parseMatrixPriority).toBe(false);
+            const result = parseQuickAdd('Call Sam /q1', undefined, undefined, undefined, off);
+            expect(result.title).toBe('Call Sam /q1');
+            expect(result.props.priority).toBeUndefined();
+        }
     });
 
     it('still parses /priority: when the feature is on or unset (#1107)', () => {

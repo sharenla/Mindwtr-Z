@@ -23,7 +23,6 @@ import tech.dongdongbh.mindwtr.pilot.core.DeviceWrites
 import tech.dongdongbh.mindwtr.pilot.core.RnKeyValue
 import tech.dongdongbh.mindwtr.pilot.core.routedDeviceStore
 import java.io.File
-import java.util.Locale
 import java.util.UUID
 
 
@@ -36,7 +35,6 @@ val SETTINGS_KINDS = setOf("generalSetting", "gtdSetting", "manageEditor", "mana
 const val LANGUAGE_KEY = "mindwtr-language"
 const val THEME_KEY = "@mindwtr_theme"
 const val MANAGE_SECTIONS_KEY = "mindwtr:settings:manage:openSections"
-const val TASK_OPEN_MODE_KEY = "mindwtr:view:taskOpenMode:v1"
 
 const val UPDATE_AVAILABLE_KEY = "mindwtr-update-available"
 
@@ -65,7 +63,7 @@ private val MANAGE_LISTS = listOf("areas", "people", "contexts", "tags")
 
 fun applyDeviceChoices(runtime: CoreHost, prefs: SharedPreferences) {
     prefs.getString(LANGUAGE_KEY, null)?.let { stored ->
-        runtime.language(stored, Locale.getDefault().toLanguageTag())
+        runtime.language(stored, PhoneLocale.tag())
         loadLabels(runtime)
     }
     prefs.getString(THEME_KEY, null)?.let { stored -> runCatching { ThemeChoice.load(runtime.theme(stored)) } }
@@ -75,12 +73,13 @@ fun applyDeviceChoices(runtime: CoreHost, prefs: SharedPreferences) {
 fun applySyncedChoices(runtime: CoreHost, prefs: SharedPreferences) {
     runCatching {
         val before = prefs.getString(LANGUAGE_KEY, null)
-        val reply = runtime.languageSaved(before.orEmpty(), Locale.getDefault().toLanguageTag())
+        val reply = runtime.languageSaved(before.orEmpty(), PhoneLocale.tag())
         reply.optJSONArray("deviceWrites")?.takeIf { it.length() > 0 }?.let { deviceStore(prefs).store(it, null, replay = false) }
         if (reply.optString("language") != Labels.language) loadLabels(runtime)
     }.onFailure { Log.w(CoreHost.TAG, "Native Android synced language not applied ${failureForLog(it)}") }
     runCatching { ThemeChoice.load(runtime.theme(prefs.getString(THEME_KEY, null).orEmpty())) }
         .onFailure { Log.w(CoreHost.TAG, "Native Android synced theme not applied ${failureForLog(it)}") }
+    AppClock.load(runtime)
 }
 
 
@@ -218,7 +217,7 @@ class SettingsModel(private val menu: MenuModel, private val saved: SavedStateHa
         screen == "manage" -> "manageSettings" to JSONObject().put("openSections", prefs.getString(MANAGE_SECTIONS_KEY, null) ?: JSONObject.NULL)
         screen == "data" -> "dataSettings" to JSONObject().put("archiveRetentionGuide", true)
         screen == "notifications" -> "notificationsSettings" to JSONObject()
-        else -> "gtdSettings" to JSONObject().put("taskOpenMode", prefs.getString(TASK_OPEN_MODE_KEY, null) ?: JSONObject.NULL)
+        else -> "gtdSettings" to JSONObject().put("pinHeaderFields", true)
     }
 
 
@@ -484,13 +483,14 @@ class SettingsModel(private val menu: MenuModel, private val saved: SavedStateHa
 
 
     internal fun applied(runtime: CoreHost, reply: JSONObject) {
+        AppClock.load(runtime)
 
 
         reply.optJSONObject("persistentCapture")?.let { PersistentCapture.switched(shell.getApplication<Application>(), it, runtime::logLine) }
         val writes = reply.optJSONArray("deviceWrites") ?: return
         val keys = List(writes.length()) { writes.getJSONObject(it).getString("key") }
         if (LANGUAGE_KEY in keys) {
-            runtime.language(prefs.getString(LANGUAGE_KEY, null).orEmpty(), Locale.getDefault().toLanguageTag())
+            runtime.language(prefs.getString(LANGUAGE_KEY, null).orEmpty(), PhoneLocale.tag())
             loadLabels(runtime)
         }
         if (THEME_KEY in keys) runCatching { ThemeChoice.load(runtime.theme(prefs.getString(THEME_KEY, null).orEmpty())) }
@@ -544,7 +544,7 @@ class SettingsModel(private val menu: MenuModel, private val saved: SavedStateHa
             "gtdSetting" -> {
                 val edit = JSONObject(action.title).getJSONObject("edit")
                 val invalid = page?.view?.optJSONObject("hub")?.optJSONObject("defaultScheduleTime")?.optString("invalidMessage")
-                shell.showToast(null, if (edit.getString("type") == "defaultScheduleTime" && invalid != null) invalid else message.substringAfter(": "), "warning")
+                shell.showToast(null, if (edit.getString("type") == "defaultScheduleTime" && invalid != null) invalid else shell.userMessage(message), "warning")
             }
             "calendarSetting" -> calendar.refused(failure)
             "manageEditor" -> menu.dialog?.takeIf { it.optString("kind") == "manageEditor" && it.optString("requestId") == action.id }

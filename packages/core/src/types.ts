@@ -12,11 +12,11 @@ export type TimeEstimate = TimeEstimatePreset | CustomTimeEstimate;
 export type TimeEstimateFilterValue = TimeEstimate | 'none';
 
 
-export type TaskSortBy = 'default' | 'due' | 'start' | 'review' | 'title' | 'timeEstimate' | 'priority' | 'created' | 'created-desc' | 'completed';
+export type TaskSortBy = 'default' | 'due' | 'start' | 'review' | 'title' | 'timeEstimate' | 'priority' | 'energy' | 'created' | 'created-desc' | 'completed';
 
 export type TaskMode = 'task' | 'list';
 
-export type FocusGroupBy = 'none' | 'context' | 'project' | 'area' | 'energy' | 'priority' | 'person' | 'tag';
+export type FocusGroupBy = 'none' | 'context' | 'project' | 'area' | 'energy' | 'priority' | 'person' | 'tag' | 'matrix';
 
 export type RecurrenceRule = 'daily' | 'weekly' | 'monthly' | 'yearly';
 
@@ -81,6 +81,7 @@ export type TaskEditorPresentation = 'inline' | 'modal';
 export type InboxProcessingMode = 'guided' | 'quick';
 
 export type DefaultProjectFlowMode = 'parallel' | 'sequential';
+export type DefaultProjectTaskStatus = 'next' | 'someday';
 
 export type ProjectSequentialScope = 'project' | 'section';
 
@@ -274,6 +275,7 @@ export interface Task {
     completedAt?: string;
     cancelledAt?: string;
     archivedAt?: string;
+    waitingSince?: string;
     statusBeforeProjectArchive?: TaskStatus;
     completedAtBeforeProjectArchive?: string | null;
     isFocusedTodayBeforeProjectArchive?: boolean | null;
@@ -316,6 +318,18 @@ export type DateRange =
     | { preset: 'today' | 'this_week' | 'this_month' | 'overdue' | 'no_date' | 'next_7_days' | 'overdue_next_7_days' | 'next_14_days' | 'next_30_days' | 'upcoming' }
     | { from?: string; to?: string };
 
+export type CompletedDatePreset =
+    | 'today'
+    | 'yesterday'
+    | 'last_7_days'
+    | 'last_30_days'
+    | 'this_month'
+    | 'last_month';
+
+export type CompletedDateRange =
+    | { preset: CompletedDatePreset }
+    | { from?: string; to?: string };
+
 export interface FilterCriteria {
     contexts?: string[];
     contextMatchMode?: MultiValueFilterMatchMode;
@@ -335,6 +349,7 @@ export interface FilterCriteria {
     startDateRange?: DateRange;
 
     anyDateRange?: DateRange;
+    completedDateRange?: CompletedDateRange;
     statuses?: TaskStatus[];
     assignedTo?: string[];
     locations?: string[];
@@ -386,8 +401,10 @@ export interface GtdSettings {
     focusTaskLimit?: number;
     focusIncludeStartDates?: boolean;
     focusGroupBy?: FocusGroupBy;
+    focusSortBy?: SortField;
     focusGroupByDefaultsVersion?: number;
     defaultProjectFlowMode?: DefaultProjectFlowMode;
+    defaultProjectTaskStatus?: DefaultProjectTaskStatus;
     viewSections?: Partial<Record<ViewSectionScope, ViewSectionDefinition[]>>;
     defaultScheduleTime?: string;
     saveAudioAttachments?: boolean;
@@ -442,6 +459,7 @@ export interface FeatureSettings {
     timeEstimates?: boolean;
     pomodoro?: boolean;
     timeline?: boolean;
+    matrix?: boolean;
 }
 
 export interface AppearanceSettings {

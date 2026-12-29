@@ -158,6 +158,15 @@ describe('native host contract: task View tab', () => {
         expect(JSON.stringify(description)).toContain('"type":"deletedReference","text":"Gone","entityType":"task"');
     });
 
+    it('offers + Add Item on a task with no checklist unless the checklist field is hidden (#1692)', async () => {
+        const host = await openHost();
+        const checklistRow = () => value(host.getTaskView({ id: 't-empty' })).rows.find((row) => row.type === 'checklist');
+        expect(checklistRow()).toMatchObject({ type: 'checklist', items: [], total: 0, add: { label: 'Add Item' } });
+        useTaskStore.setState({ settings: { gtd: { taskEditor: { hidden: ['checklist'] } } } } as never);
+        expect(checklistRow()).toBeUndefined();
+        expect(value(host.getTaskView({ id: 't-done' })).rows.find((row) => row.type === 'checklist')).toMatchObject({ add: expect.anything() });
+    });
+
     it('shows the host\'s unsaved draft and checklist, as React Native\'s editor does', async () => {
         freezeClock();
         const host = await openHost();
@@ -192,6 +201,19 @@ describe('native host contract: task View tab', () => {
         expect(value(host.getTaskView({ id: 't-archived', attachments: draftAttachments })).rows.some((entry) => entry.type === 'attachments')).toBe(false);
         expect(host.getTaskView({ id: 't-list', attachments: [{ id: 'x' }] as never })).toMatchObject(invalid);
         expect(writes).toEqual([]);
+    });
+
+    it('shows a pasted image reference in the notes as an image block of the draft attachment', async () => {
+        freezeClock();
+        const host = await openHost();
+        const pasted = { id: 'img-1', kind: 'file' as const, title: 'clipboard.png', uri: '/attachments/img-1.png', mimeType: 'image/png', createdAt: NOW, updatedAt: NOW };
+        const draft = setTaskDraftField(draftOf('t-list'), 'description', 'See\n\n![Image](mindwtr://attachment/img-1)');
+        const view = value(host.getTaskView({ id: 't-list', draft, checklist: TASKS[0].checklist!, attachments: [...TASKS[0].attachments!, pasted] }));
+        const row = view.rows.find((entry) => entry.type === 'description');
+        expect(row?.type === 'description' && row.blocks.at(-1)).toEqual({ type: 'image', start: 2, end: 3, alt: 'Image', attachmentId: 'img-1' });
+        const removed = value(host.getTaskView({ id: 't-list', draft, checklist: TASKS[0].checklist!, attachments: [...TASKS[0].attachments!, { ...pasted, deletedAt: NOW }] }));
+        const fallback = removed.rows.find((entry) => entry.type === 'description');
+        expect(fallback?.type === 'description' && fallback.blocks.at(-1)?.type).toBe('paragraph');
     });
 
     it('opens a task whose saved attachment has a legacy empty updatedAt, and saves it without rewriting the record', async () => {

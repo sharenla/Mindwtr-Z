@@ -2,7 +2,12 @@
 
 
 import { safeParseDate } from './date';
-import { MINDWTR_CSV_FLUID_RECURRENCE_TOKEN, MINDWTR_CSV_KNOWN_COLUMNS } from './mindwtr-csv-columns';
+import {
+    MINDWTR_CSV_FLUID_RECURRENCE_TOKEN,
+    MINDWTR_CSV_KNOWN_COLUMNS,
+    MINDWTR_CSV_TEXT_COLUMNS,
+    unguardSpreadsheetFormula,
+} from './mindwtr-csv-columns';
 import { applyImport, type ImportExecutionResult, type ImportParseResult } from './import-apply';
 import {
     appendWarning,
@@ -15,7 +20,6 @@ import {
     detectDelimiter,
     formatLocalDate,
     formatLocalDateTime,
-    getCell,
     ImportSourceLimitError,
     normalizeContextName,
     normalizeHeaderCell,
@@ -25,7 +29,7 @@ import {
     toImportBytes,
     type ImportArchiveBudget,
 } from './import-source-reader';
-import { normalizeRecurrenceForLoad } from './recurrence';
+import { normalizeRecurrenceForLoad, parseRRuleString } from './recurrence';
 import { createProjectOrderReserver, normalizeTagId } from './store-helpers';
 import { nextRevision } from './sync-revision';
 import { buildTaskContainerMovePatch } from './task-container-rules';
@@ -110,6 +114,7 @@ export type ParsedMindwtrCsvTask = {
     status: TaskStatus;
     tags: string[];
     title: string;
+    waitingSince?: string;
 };
 
 export type ParsedMindwtrCsvImportData = {
@@ -392,8 +397,12 @@ const normalizeEntityTimestamp = (value: string): string | undefined => {
 };
 
 
+const TEXT_HEADERS: ReadonlySet<string> = new Set([...MINDWTR_CSV_TEXT_COLUMNS].map((column) => column.toUpperCase()));
+
 const readCell = (row: string[], headerIndex: Map<string, number>, key: string): string => {
-    const value = getCell(row, headerIndex, key);
+    const index = headerIndex.get(key);
+    const raw = index === undefined ? '' : String(row[index] ?? '');
+    const value = (TEXT_HEADERS.has(key) ? unguardSpreadsheetFormula(raw) : raw).trim();
     return /^null$/iu.test(value) ? '' : value;
 };
 
@@ -422,8 +431,26 @@ type MindwtrCsvRowSource = {
 };
 
 
-const SUPPORTED_RRULE_KEYS = new Set(['FREQ', 'INTERVAL', 'BYDAY', 'BYMONTHDAY', 'COUNT', 'UNTIL', 'WKST']);
+const SUPPORTED_RRULE_KEYS = new Set(['FREQ', 'INTERVAL', 'BYDAY', 'BYMONTHDAY', 'BYMONTH', 'BYSETPOS', 'COUNT', 'UNTIL', 'WKST']);
 const UNSUPPORTED_RECURRENCE_SAMPLE_LIMIT = 3;
+
+const MAX_OCCURRENCES_OF_ONE_WEEKDAY_IN_A_MONTH = 5;
+
+const hasReachableMonthlyPosition = (rrule: string): boolean => {
+    const { rule, byDay = [], byMonthDay = [], bySetPos } = parseRRuleString(rrule);
+    if (rule !== 'monthly' || !bySetPos || (byDay.length > 0) === (byMonthDay.length > 0)) return false;
+    const mostDatesInOneMonth = byMonthDay.length + byDay.reduce(
+        (total, day) => total + (day.length > 2 ? 1 : MAX_OCCURRENCES_OF_ONE_WEEKDAY_IN_A_MONTH),
+        0,
+    );
+    return Math.abs(bySetPos) <= mostDatesInOneMonth;
+};
+
+const isSupportedRecurrenceRule = (ruleParts: string[]): boolean => {
+    const ruleKeys = ruleParts.map((part) => part.split('=')[0].toUpperCase());
+    return ruleKeys.every((ruleKey) => SUPPORTED_RRULE_KEYS.has(ruleKey))
+        && (!ruleKeys.includes('BYSETPOS') || hasReachableMonthlyPosition(ruleParts.join(';')));
+};
 
 const parseRecurrenceCell = (
     raw: string,
@@ -437,7 +464,7 @@ const parseRecurrenceCell = (
     const parts = value.split(';').map((part) => part.trim()).filter(Boolean);
     const isFluid = parts.some((part) => part.toUpperCase() === MINDWTR_CSV_FLUID_RECURRENCE_TOKEN);
     const ruleParts = parts.filter((part) => part.toUpperCase() !== MINDWTR_CSV_FLUID_RECURRENCE_TOKEN);
-    const recurrence = ruleParts.every((part) => SUPPORTED_RRULE_KEYS.has(part.split('=')[0].toUpperCase()))
+    const recurrence = isSupportedRecurrenceRule(ruleParts)
         ? normalizeRecurrenceForLoad(ruleParts.join(';'))
         : undefined;
 
@@ -536,6 +563,7 @@ const parseMindwtrCsvRows = (
         const dateLocation = (column: string): string => `${source.csvEntryIndex ?? 0}:${recordNumber}:${(headerIndex.get(column) ?? 0) + 1}`;
         const completedAt = parseTimestampCell(readCell(row, headerIndex, 'COMPLETED AT'), counters, dateLocation('COMPLETED AT'));
         const cancelledAt = parseTimestampCell(readCell(row, headerIndex, 'CANCELLED AT'), counters, dateLocation('CANCELLED AT'));
+        const waitingSince = parseTimestampCell(readCell(row, headerIndex, 'WAITING SINCE'), counters, dateLocation('WAITING SINCE'));
         const status = resolveStatus(
             readCell(row, headerIndex, 'STATUS'),
             Boolean(projectSourceKey),
@@ -586,6 +614,7 @@ const parseMindwtrCsvRows = (
             status,
             tags: parseTags(readCell(row, headerIndex, 'TAGS')),
             title,
+            ...(waitingSince ? { waitingSince } : {}),
         });
     }
 

@@ -11,7 +11,7 @@ import { NATIVE_HOST_CONTRACT_VERSION, type NativeHostResult } from './native-ho
 import { fail, isObjectRecord, isText } from './native-host-contract-menu-views';
 import { createNativeRequestReceipts, runStoreWrite, settleWrite } from './native-request-receipts';
 import { NativeAttachmentCleanupUnconfirmedError } from './native-attachment-cleanup';
-import { formatRecoverySnapshotLabel } from './recovery-snapshot-names';
+import { formatRecoverySnapshotLabel } from './recovery-snapshot-label';
 import { useTaskStore } from './store';
 import { isSyncEncryptionCleanupDeferredError } from './sync-encryption-service';
 import type { SyncEncryptionState, SyncEncryptionStatus, SyncEncryptionTransitionKind, SyncEncryptionTransitionProgress } from './sync-encryption';
@@ -973,7 +973,7 @@ export function createSyncSettingsMethods(deps: SyncSettingsDeps) {
     };
     const canUpgrade = (current: Screen) => {
         const card = current.card?.getState();
-        return card !== undefined && isSyncEncryptionUpgradeAvailable(card);
+        return card !== undefined && isSyncEncryptionUpgradeAvailable({ ...card, lastSyncError: useTaskStore.getState().settings.lastSyncError });
     };
     const canDisable = (current: Screen) => {
         const card = current.card?.getState();

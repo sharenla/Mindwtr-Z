@@ -132,7 +132,12 @@ class DataTransferModel(private val menu: MenuModel, private val saved: SavedSta
 
 
     fun folderPicked(tree: Uri?) {
-        val made = exportFile ?: run { action = null; return }
+        val made = exportFile ?: run {
+            Log.w(CoreHost.TAG, "Export folder picked with no export file")
+            action = null
+            words()?.let { shell.showToast(it.getString("errorTitle"), it.getString("failed"), "error", durationMs = 4_200) }
+            return
+        }
         exportFile = null
         val words = words()
         shell.anyTime({ runtime ->
@@ -183,7 +188,7 @@ class DataTransferModel(private val menu: MenuModel, private val saved: SavedSta
             val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.diagnostics", file)
             val send = Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             send.clipData = ClipData.newRawUri(null, uri)
-            activity.startActivity(Intent.createChooser(send, "Export Mindwtr Backup"))
+            activity.startActivity(Intent.createChooser(send, activity.getString(R.string.export_backup_chooser_title)))
             shell.coreHost()?.let { runtime -> Thread { runtime.logLine("Native Android backup file written releaseCheck=v1.3.5/android-backup-export", JSONObject()
                 .put("releaseCheck", "v1.3.5/android-backup-export").put("format", formatOf(file.name)).put("route", "share")) }.start() }
         } catch (failure: Exception) {
@@ -494,7 +499,7 @@ class DataTransferModel(private val menu: MenuModel, private val saved: SavedSta
     private fun failureModel(runtime: CoreHost, operation: String, error: String): Pair<String, String> = runCatching {
         val model = runtime.backupFailureModel(operation, error, DataTransferLimits.MAX_DATA_TRANSFER_BYTES / (1024 * 1024))
         model.getString("title") to model.getString("message")
-    }.getOrElse { (words()?.optString("restoreFailed") ?: "") to error.substringAfter(": ") }
+    }.getOrElse { (words()?.optString("restoreFailed") ?: "") to shell.userMessage(error) }
 
     private fun stop(at: String) {
         if (debugProperty("backup_stop") != at) return
@@ -509,7 +514,7 @@ class DataTransferModel(private val menu: MenuModel, private val saved: SavedSta
         val runtime = shell.coreHost() ?: run { shell.ui { whenHosted(work) }; return }
         Thread({ runCatching { work(runtime) }.onFailure { failure ->
             Log.w(CoreHost.TAG, "Data transfer failed ${failureForLog(failure)}")
-            shell.ui { finish(); shell.showToast(words()?.optString("restoreFailed"), (failure.message ?: "").substringAfter(": "), "error", durationMs = 5_200) }
+            shell.ui { finish(); shell.showToast(words()?.optString("restoreFailed"), shell.userMessage(failure), "error", durationMs = 5_200) }
         } }, "mindwtr-data-transfer").start()
     }
 

@@ -1,5 +1,5 @@
 import { getProjectAccentColor } from '@mindwtr/core';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
@@ -8,6 +8,8 @@ import {
     KeyboardSensor,
     PointerSensor,
     closestCenter,
+    pointerWithin,
+    useDroppable,
     useSensor,
     useSensors,
     type DragEndEvent,
@@ -16,7 +18,7 @@ import {
 import { SortableContext, arrayMove, sortableKeyboardCoordinates, verticalListSortingStrategy } from '@dnd-kit/sortable';
 import { ErrorBoundary } from '../ErrorBoundary';
 import { shallow, useTaskStore, TaskPriority, TimeEstimateFilterValue, TIME_ESTIMATE_FILTER_OPTIONS, buildFocusPools, compareProjectsByOrder, planFocusFilterCriterionRemoval, formatFocusTaskLimitText,
-    getFocusHiddenByAreaLabel, logInfo, getFocusStarBlockedText, formatTimeEstimateFilterLabel, generateUUID, getUsedTaskTokens, deriveFocusTaskLists, getProjectDeadlineBoostLabel, getTaskMetadataFilterVisibility, isTaskFutureFocusCandidate, markSavedFilterDeleted, planFocusFilterMove, normalizeFocusTaskLimit, collectBulkTaskTokens, resolveFeatureFlags, resolveTaskPerspectiveForFeatures, safeFormatDate, safeParseDate, selectFocusSavedFilters, isDueForReview, shouldShowTaskForStart, splitTodayTasksByStartTime, holdsOverdueOrDueTodayWork, translateWithFallback, tFallback, updateSettingsFromLatest } from '@mindwtr/core';
+    getFocusHiddenByAreaLabel, logInfo, getFocusStarBlockedText, formatTimeEstimateFilterLabel, generateUUID, getUsedTaskTokens, deriveFocusTaskLists, mergeFocusMatrixLists, buildFocusMatrixGroups, FOCUS_MATRIX_QUADRANTS, FOCUS_MATRIX_PRIORITY_BY_QUADRANT, getFocusMatrixQuadrant, type FocusMatrixQuadrant, getProjectDeadlineBoostLabel, getTaskMetadataFilterVisibility, isTaskFutureFocusCandidate, markSavedFilterDeleted, planFocusFilterMove, normalizeFocusTaskLimit, collectBulkTaskTokens, resolveFeatureFlags, resolveTaskPerspectiveForFeatures, safeFormatDate, safeParseDate, selectFocusSavedFilters, isDueForReview, normalizeFocusSortBy, shouldShowTaskForStart, splitTodayTasksByStartTime, holdsOverdueOrDueTodayWork, translateWithFallback, tFallback, updateSettingsFromLatest } from '@mindwtr/core';
 import { applyFilter, DEFAULT_FOCUS_SORT_BY, getFocusUpcomingSectionTitle } from '@mindwtr/core';
 import type { BulkOrganizeTaskUpdateInput, FocusFilterMoveDirection, MultiValueFilterMatchMode, RangeSelectionOptions, SavedFilter, SortField, Task, TaskEnergyLevel, TaskStatus } from '@mindwtr/core';
 import { useTaskFilterSelections } from '@mindwtr/core/task-filter-selections';
@@ -31,6 +33,7 @@ import { checkBudget } from '../../config/performanceBudgets';
 import { isTaskVisibleInArea, taskMatchesAreaFilterSelection, projectMatchesAreaFilterSelection } from '@mindwtr/core';
 import { useAreaVisibility } from '../../hooks/useVisibleTaskContext';
 import { usePersistedViewState } from '../../hooks/usePersistedViewState';
+import { reportError } from '../../lib/report-error';
 import { PomodoroPanel } from './PomodoroPanel';
 import { AgendaFiltersPanel, type AgendaActiveFilterChip, type AgendaProjectFilterOption } from './agenda/AgendaFiltersPanel';
 import { AgendaForecast } from './agenda/AgendaForecast';
@@ -38,8 +41,11 @@ import { AgendaHeader } from './agenda/AgendaHeader';
 import { AgendaCollapsibleSection, AgendaDaySection, AgendaProjectSection, SectionCount } from './agenda/AgendaSections';
 import { dropTaskOnDay } from './agenda/day-drop';
 import { buildForecast } from './agenda/forecast';
-import { SortableFocusRow } from './agenda/SortableFocusRow';
-import { StoreTaskItem } from './list/StoreTaskItem';
+import { SortableStoreTaskRow } from './list/SortableStoreTaskRow';
+import { StoreTaskItem, type StoreTaskItemProps } from './list/StoreTaskItem';
+import { TaskGroupShowsContext } from '../Task/task-group-shows-context';
+import { DraggableStoreTaskRow } from './list/DraggableStoreTaskRow';
+import { useRecentlyCompletedRows } from './list/useRecentlyCompletedRows';
 import { useTaskSelection } from './list/useTaskSelection';
 import { BulkSelectionToolbar } from './list/BulkSelectionToolbar';
 import { TaskBulkOrganizeModal } from './list/TaskBulkOrganizeModal';
@@ -49,15 +55,17 @@ import { GroupedTaskSectionHeader } from './list/GroupedTaskSections';
 import { useTaskGroupCollapse } from './list/useTaskGroupCollapse';
 import { LIST_END_GAP } from './list/list-toolbar';
 import { focusTaskRowWhenMounted, useTaskListScope } from './list/task-list-scope';
+import { planKeyboardMove } from '../../lib/keyboard-reorder';
 import { useIsFocusMode, ViewChrome } from './list/ViewChrome';
 import {
     emptyCollapsedGroups,
-    FOCUS_AXES,
+    AGENDA_AXES,
     groupTasks,
     sanitizeAxis,
     sanitizeCollapsedGroups,
     type CollapsedGroups,
-    type NextGroupBy,
+    type AgendaGroupBy,
+    type TaskGroup,
 } from './list/next-grouping';
 import { PromptModal } from '../PromptModal';
 import { dispatchNavigateEvent } from '../../lib/navigation-events';
@@ -66,12 +74,13 @@ import { useMenuKeyboard } from '../../hooks/use-menu-keyboard';
 import { formatDateInputValue } from './calendar/calendar-primitives';
 
 const AGENDA_VIRTUALIZATION_THRESHOLD = 25;
+const NO_TASKS: Task[] = [];
 const AGENDA_ACTIVE_STATUSES: Task['status'][] = ['inbox', 'next', 'waiting', 'someday'];
 const FOCUS_VIEW_STATE_STORAGE_KEY = 'mindwtr:view:focus:v1';
 
 type FocusSectionKey = 'focus' | 'schedule' | 'nextActions' | 'upcoming' | 'reviewDue' | 'reviewProjects';
 type SetFocusCollapsedGroups = (
-    updater: (current: CollapsedGroups<NextGroupBy>) => CollapsedGroups<NextGroupBy>,
+    updater: (current: CollapsedGroups<AgendaGroupBy>) => CollapsedGroups<AgendaGroupBy>,
 ) => void;
 
 type FocusHighlightReveal = {
@@ -81,7 +90,7 @@ type FocusHighlightReveal = {
 
 type FocusPersistedViewState = {
     expandedSections: Record<FocusSectionKey, boolean>;
-    collapsedGroups: CollapsedGroups<NextGroupBy>;
+    collapsedGroups: CollapsedGroups<AgendaGroupBy>;
     focusOnly: boolean;
 };
 
@@ -94,7 +103,7 @@ const DEFAULT_FOCUS_VIEW_STATE: FocusPersistedViewState = {
         reviewDue: true,
         reviewProjects: true,
     },
-    collapsedGroups: emptyCollapsedGroups(FOCUS_AXES),
+    collapsedGroups: emptyCollapsedGroups(AGENDA_AXES),
     focusOnly: false,
 };
 
@@ -114,13 +123,13 @@ function sanitizeFocusViewState(value: unknown, fallback: FocusPersistedViewStat
             reviewDue: typeof expandedSections.reviewDue === 'boolean' ? expandedSections.reviewDue : fallback.expandedSections.reviewDue,
             reviewProjects: typeof expandedSections.reviewProjects === 'boolean' ? expandedSections.reviewProjects : fallback.expandedSections.reviewProjects,
         },
-        collapsedGroups: sanitizeCollapsedGroups(FOCUS_AXES, parsed.collapsedGroups, fallback.collapsedGroups),
+        collapsedGroups: sanitizeCollapsedGroups(AGENDA_AXES, parsed.collapsedGroups, fallback.collapsedGroups),
         focusOnly: typeof parsed.focusOnly === 'boolean' ? parsed.focusOnly : fallback.focusOnly,
     };
 }
 
-function normalizeAgendaGroupBy(value: unknown): NextGroupBy {
-    return sanitizeAxis(FOCUS_AXES, value, 'none');
+function normalizeAgendaGroupBy(value: unknown): AgendaGroupBy {
+    return sanitizeAxis(AGENDA_AXES, value, 'none');
 }
 
 function getAgendaScrollElement(containerElement: HTMLDivElement | null): HTMLElement | null {
@@ -303,6 +312,19 @@ function SavedFocusFilterChip({
     );
 }
 
+function MatrixQuadrantDropZone({ quadrant, className, children }: { quadrant: FocusMatrixQuadrant; className: string; children: ReactNode }) {
+    const { setNodeRef, isOver } = useDroppable({ id: `matrix:${quadrant}` });
+    return (
+        <div ref={setNodeRef} data-testid={`focus-matrix-quadrant-${quadrant}`} className={cn(className, isOver && 'ring-2 ring-primary/50')}>
+            {children}
+        </div>
+    );
+}
+
+function AgendaTaskRow({ dragAriaLabel, ...props }: StoreTaskItemProps & { dragAriaLabel?: string }) {
+    return dragAriaLabel ? <DraggableStoreTaskRow dragAriaLabel={dragAriaLabel} {...props} /> : <StoreTaskItem {...props} />;
+}
+
 function AgendaTaskList({
     tasks,
     buildFocusToggle,
@@ -313,8 +335,12 @@ function AgendaTaskList({
     selectionMode,
     multiSelectedIds,
     onToggleSelect,
+    recentlyCompleted,
+    dragAriaLabel,
 }: {
     tasks: Task[];
+    dragAriaLabel?: string;
+    recentlyCompleted: ReadonlyMap<string, Task>;
     buildFocusToggle: (task: Task) => {
         isFocused: boolean;
         canToggle: boolean;
@@ -374,7 +400,8 @@ function AgendaTaskList({
             <div className="z-dashboard__rows">
                 {tasks.map((task) => (
                     <div key={task.id} data-focus-row={task.isFocusedToday || undefined}>
-                        <StoreTaskItem
+                        <AgendaTaskRow
+                            dragAriaLabel={selectionMode ? undefined : dragAriaLabel}
                             taskId={task.id}
                             selectionMode={selectionMode}
                             isMultiSelected={multiSelectedIds.has(task.id)}
@@ -386,6 +413,7 @@ function AgendaTaskList({
                             enableDoubleClickEdit
                             appearsAtLabel={getAppearsAtLabel?.(task.id)}
                             projectDeadlineLabel={getProjectDeadlineLabel?.(task.id)}
+                            recentlyCompletedFrom={recentlyCompleted.get(task.id)}
                         />
                     </div>
                 ))}
@@ -417,7 +445,8 @@ function AgendaTaskList({
                             transform: `translateY(${virtualRow.start - scrollMargin}px)`,
                         }}
                     >
-                        <StoreTaskItem
+                        <AgendaTaskRow
+                            dragAriaLabel={selectionMode ? undefined : dragAriaLabel}
                             taskId={task.id}
                             selectionMode={selectionMode}
                             isMultiSelected={multiSelectedIds.has(task.id)}
@@ -429,6 +458,7 @@ function AgendaTaskList({
                             enableDoubleClickEdit
                             appearsAtLabel={getAppearsAtLabel?.(task.id)}
                             projectDeadlineLabel={getProjectDeadlineLabel?.(task.id)}
+                            recentlyCompletedFrom={recentlyCompleted.get(task.id)}
                         />
                     </div>
                 );
@@ -470,17 +500,17 @@ export function AgendaView() {
     const { t } = useLanguage();
     const { requestConfirmation, confirmModal } = useConfirmDialog();
     const localDayKey = useLocalDayKey();
-    const { showListDetails, focusGroupBy, setListOptions, collapseAllTaskDetails, setProjectView, showToast } = useUiStore((state) => ({
+    const { showListDetails, legacyFocusGroupBy, setListOptions, collapseAllTaskDetails, setProjectView, showToast } = useUiStore((state) => ({
         showListDetails: state.listOptions.showDetails,
-        focusGroupBy: state.listOptions.focusGroupBy,
+        legacyFocusGroupBy: state.listOptions.focusGroupBy,
         setListOptions: state.setListOptions,
         collapseAllTaskDetails: state.collapseAllTaskDetails,
         setProjectView: state.setProjectView,
         showToast: state.showToast,
     }));
     const [filtersOpen, setFiltersOpen] = useState(false);
-    const [focusSortBy, setFocusSortBy] = useState<SortField>(DEFAULT_FOCUS_SORT_BY);
-    const resetFocusSort = useCallback(() => setFocusSortBy(DEFAULT_FOCUS_SORT_BY), []);
+    const focusSortBy = normalizeFocusSortBy(settings?.gtd?.focusSortBy);
+    const focusGroupBy = normalizeAgendaGroupBy(settings?.gtd?.focusGroupBy ?? legacyFocusGroupBy);
     const [saveFilterPromptOpen, setSaveFilterPromptOpen] = useState(false);
     const [bulkOrganizeOpen, setBulkOrganizeOpen] = useState(false);
     const [tagPromptOpen, setTagPromptOpen] = useState(false);
@@ -571,7 +601,6 @@ export function AgendaView() {
         visibility: metadataFilterVisibility,
         savedFilters: savedFocusFilters,
         rawSavedFilters: settings?.savedFilters,
-        onClear: resetFocusSort,
     });
     const {
         anyDateRange,
@@ -616,6 +645,7 @@ export function AgendaView() {
         hasActiveFilters: hasTaskFilters,
         hasCurrentCriteria: hasCurrentFilterCriteria,
         activeSavedFilterId,
+        energyInUse: metadataFilterVisibility.energyLevel,
     });
     const effectiveContextMatchMode = effectiveFilterCriteria.contextMatchMode ?? 'all';
     const effectiveTagMatchMode = effectiveFilterCriteria.tagMatchMode ?? 'all';
@@ -811,19 +841,20 @@ export function AgendaView() {
     }, [setMatchMode]);
     const updateFocusSortBy = useCallback((value: SortField) => {
         unbindSavedFilter();
-        setFocusSortBy(value);
+        void updateSettingsFromLatest((latest) => ({ gtd: { ...latest.gtd, focusSortBy: value } }))
+            .catch((error) => reportError('Failed to save Focus sort', error));
     }, [unbindSavedFilter]);
-    const updateFocusGroupBy = useCallback((value: NextGroupBy) => {
+    const updateFocusGroupBy = useCallback((value: AgendaGroupBy) => {
         unbindSavedFilter();
-        setListOptions({ focusGroupBy: value });
-    }, [setListOptions, unbindSavedFilter]);
+        void updateSettingsFromLatest((latest) => ({ gtd: { ...latest.gtd, focusGroupBy: value } }))
+            .catch((error) => reportError('Failed to save Focus grouping', error));
+    }, [unbindSavedFilter]);
     const applySavedFocusFilter = useCallback((filter: SavedFilter) => {
         if (activeSavedFilterId === filter.id) {
             clearAllFilters();
             return;
         }
         applySavedSelections(filter);
-        setFocusSortBy(filter.sortBy ?? DEFAULT_FOCUS_SORT_BY);
         setFiltersOpen(false);
     }, [activeSavedFilterId, applySavedSelections, clearAllFilters]);
     const handleSaveFilterConfirm = useCallback((name: string) => {
@@ -870,7 +901,7 @@ export function AgendaView() {
     const focusDragEnabled = effectiveFocusSortBy === DEFAULT_FOCUS_SORT_BY && !hasTaskFilters;
 
 
-    const sections = useMemo(() => {
+    const focusLists = useMemo(() => {
         void localDayKey;
         return deriveFocusTaskLists(focusPools, {
             now: new Date(),
@@ -891,25 +922,13 @@ export function AgendaView() {
         projectSections,
         settings?.gtd?.focusIncludeStartDates,
     ]);
-    const focusedTasks = sections.focusedTasks;
-    const nextActionGroups = useMemo(() => (
-        groupTasks(effectiveNextGroupBy, { tasks: sections.nextActions, areas, projectMap, t, theme: settings?.theme })
-    ), [areas, effectiveNextGroupBy, projectMap, sections.nextActions, settings?.theme, t]);
-    const todayTaskGroups = useMemo(() => {
-        void futureStartTick;
-        void localDayKey;
-        return splitTodayTasksByStartTime(sections.schedule, new Date());
-    }, [futureStartTick, localDayKey, sections.schedule]);
-    const orderedTodayTasks = useMemo(() => (
-        [...todayTaskGroups.ready, ...todayTaskGroups.laterToday]
-    ), [todayTaskGroups]);
     const forecast = useMemo(() => {
         void localDayKey;
         return buildForecast({
             now: new Date(),
             pool: forecastPool,
-            todayTasks: [...sections.focusedTasks, ...sections.schedule, ...sections.reviewDue],
-            blockedIds: sections.sequentialBlockedIds,
+            todayTasks: [...focusLists.focusedTasks, ...focusLists.schedule, ...focusLists.reviewDue],
+            blockedIds: focusLists.sequentialBlockedIds,
             includeStartDates: settings?.gtd?.focusIncludeStartDates !== false,
             prioritiesEnabled,
             projects,
@@ -919,11 +938,11 @@ export function AgendaView() {
     }, [
         activeSavedFilter?.sortOrder,
         effectiveFocusSortBy,
+        focusLists,
         forecastPool,
         localDayKey,
         prioritiesEnabled,
         projects,
-        sections,
         settings?.gtd?.focusIncludeStartDates,
     ]);
     const [selectedDayKey, setSelectedDayKey] = useState<string | null>(null);
@@ -931,6 +950,67 @@ export function AgendaView() {
     const isFocusMode = useIsFocusMode();
     const selectedDay = isFocusMode ? undefined : forecast.find((day) => day.key === selectedDayKey);
     const laterDay = selectedDay && selectedDay !== forecast[0] ? selectedDay : undefined;
+    // The matrix folds today's tasks into its quadrants. A chosen day lists them in their own sections.
+    const matrixMode = effectiveNextGroupBy === 'matrix' && !selectedDay;
+    const liveSections = useMemo(() => (
+        matrixMode
+            ? mergeFocusMatrixLists(focusLists, { projects, sortBy: effectiveFocusSortBy, prioritiesEnabled, sortOrder: activeSavedFilter?.sortOrder })
+            : focusLists
+    ), [activeSavedFilter?.sortOrder, effectiveFocusSortBy, focusLists, matrixMode, prioritiesEnabled, projects]);
+    const recentlyCompletedScope = useMemo(() => JSON.stringify([
+        effectiveFilterCriteria,
+        searchQuery,
+        effectiveFocusSortBy,
+        effectiveNextGroupBy,
+        resolvedAreaFilter,
+        activeSavedFilter?.id,
+        selectedDay?.key,
+    ]), [activeSavedFilter?.id, effectiveFilterCriteria, effectiveFocusSortBy, effectiveNextGroupBy, resolvedAreaFilter, searchQuery, selectedDay?.key]);
+    const keptFocused = useRecentlyCompletedRows(`focus|${recentlyCompletedScope}`, liveSections.focusedTasks);
+    const keptSchedule = useRecentlyCompletedRows(`schedule|${recentlyCompletedScope}`, liveSections.schedule);
+    const keptReviewDue = useRecentlyCompletedRows(`reviewDue|${recentlyCompletedScope}`, liveSections.reviewDue);
+    const keptNextActions = useRecentlyCompletedRows(`nextActions|${recentlyCompletedScope}`, liveSections.nextActions);
+    const keptUpcoming = useRecentlyCompletedRows(`upcoming|${recentlyCompletedScope}`, liveSections.upcoming);
+    const keptLaterDay = useRecentlyCompletedRows(`day|${recentlyCompletedScope}`, laterDay?.tasks ?? NO_TASKS);
+    const sections = useMemo(() => ({
+        ...liveSections,
+        focusedTasks: keptFocused.shown,
+        schedule: keptSchedule.shown,
+        reviewDue: keptReviewDue.shown,
+        nextActions: keptNextActions.shown,
+        upcoming: keptUpcoming.shown,
+    }), [keptFocused.shown, keptNextActions.shown, keptReviewDue.shown, keptSchedule.shown, keptUpcoming.shown, liveSections]);
+    const recentlyCompletedById = useMemo(() => new Map([
+        ...keptFocused.retained,
+        ...keptSchedule.retained,
+        ...keptReviewDue.retained,
+        ...keptNextActions.retained,
+        ...keptUpcoming.retained,
+        ...keptLaterDay.retained,
+    ]), [keptFocused.retained, keptLaterDay.retained, keptNextActions.retained, keptReviewDue.retained, keptSchedule.retained, keptUpcoming.retained]);
+    const focusedTasks = sections.focusedTasks;
+    const focusIncludeStartDates = settings?.gtd?.focusIncludeStartDates !== false;
+    const nextActionGroups = useMemo(() => {
+        void localDayKey;
+        return groupTasks(effectiveNextGroupBy, {
+            tasks: sections.nextActions, areas, projectMap, t, theme: settings?.theme,
+            ...(matrixMode ? { matrix: { now: new Date(), includeStartDates: focusIncludeStartDates } } : {}),
+        });
+    }, [areas, effectiveNextGroupBy, focusIncludeStartDates, localDayKey, matrixMode, projectMap, sections.nextActions, settings?.theme, t]);
+    const matrixEmptyGroups = useMemo<TaskGroup[]>(() => (
+        matrixMode
+            ? buildFocusMatrixGroups([], { now: new Date(), includeStartDates: true }, resolveText)
+                .map((group) => ({ id: group.key, title: group.label, tasks: [], description: group.description, ...(group.muted ? { muted: true } : {}) }))
+            : []
+    ), [matrixMode, resolveText]);
+    const todayTaskGroups = useMemo(() => {
+        void futureStartTick;
+        void localDayKey;
+        return splitTodayTasksByStartTime(sections.schedule, new Date());
+    }, [futureStartTick, localDayKey, sections.schedule]);
+    const orderedTodayTasks = useMemo(() => (
+        [...todayTaskGroups.ready, ...todayTaskGroups.laterToday]
+    ), [todayTaskGroups]);
     const setCollapsedGroups = useCallback<SetFocusCollapsedGroups>((updater) => {
         setPersistedViewState((current) => ({
             ...current,
@@ -946,7 +1026,7 @@ export function AgendaView() {
         return Object.fromEntries(Object.entries(saved).map(([axis, groupIds]) => [
             axis,
             groupIds.filter((groupId) => groupId !== revealedGroupId),
-        ])) as CollapsedGroups<NextGroupBy>;
+        ])) as CollapsedGroups<AgendaGroupBy>;
     }, [highlightReveal?.groupId, persistedViewState.collapsedGroups]);
     const {
         collapsedGroupIds: collapsedNextActionGroupIds,
@@ -981,8 +1061,8 @@ export function AgendaView() {
         void localDayKey;
         const now = new Date();
         return new Set<FocusSectionKey>((['schedule', 'reviewDue', 'nextActions', 'upcoming'] as const)
-            .filter((sectionKey) => holdsOverdueOrDueTodayWork(sections[sectionKey], now)));
-    }, [localDayKey, sections]);
+            .filter((sectionKey) => holdsOverdueOrDueTodayWork(liveSections[sectionKey], now)));
+    }, [liveSections, localDayKey]);
     const savedExpandedSections = useMemo(() => (focusOnly
         ? Object.fromEntries(Object.entries(storedExpandedSections)
             .map(([sectionKey, open]) => [sectionKey, open || sectionsKeptOpen.has(sectionKey as FocusSectionKey)])) as Record<FocusSectionKey, boolean>
@@ -995,7 +1075,7 @@ export function AgendaView() {
 
 
     const visibleTasks = useMemo(() => {
-        if (laterDay) return laterDay.tasks.filter((task) => tasksById.has(task.id));
+        if (laterDay) return keptLaterDay.shown.filter((task) => tasksById.has(task.id));
         const visible = expandedSections.focus ? [...focusedTasks] : [];
         if (expandedSections.schedule) visible.push(...orderedTodayTasks);
         if (expandedSections.reviewDue) visible.push(...sections.reviewDue);
@@ -1007,6 +1087,7 @@ export function AgendaView() {
     }, [
         expandedSections,
         focusedTasks,
+        keptLaterDay.shown,
         laterDay,
         orderedTodayTasks,
         sections,
@@ -1015,6 +1096,10 @@ export function AgendaView() {
         tasksById,
     ]);
     const visibleTaskIds = useMemo(() => visibleTasks.map((task) => task.id), [visibleTasks]);
+    const selectableTaskIds = useMemo(
+        () => (recentlyCompletedById.size === 0 ? visibleTaskIds : visibleTaskIds.filter((id) => !recentlyCompletedById.has(id))),
+        [recentlyCompletedById, visibleTaskIds],
+    );
     const highlightedTaskVisible = highlightTaskId !== null && visibleTaskIds.includes(highlightTaskId);
 
     useEffect(() => {
@@ -1078,12 +1163,13 @@ export function AgendaView() {
         moveSelectedTasks,
         organizeSelectedTasks,
         selectedIdsArray,
+        replaceSelection,
         selectionMode,
         selectAllVisibleTasks,
         toggleMultiSelect,
         toggleSelectionMode,
         updateSelectedTaskTokens,
-    } = useTaskSelection(visibleTaskIds, {
+    } = useTaskSelection(selectableTaskIds, {
         batchDeleteTasks,
         batchMoveTasks,
         batchUpdateTasks,
@@ -1105,9 +1191,29 @@ export function AgendaView() {
         getTasks: () => visibleTasks,
         getSelectedIds: () => multiSelectedIds,
         toggleSelect: (task) => toggleMultiSelect(task.id),
+        setSelectedIds: replaceSelection,
         getSelectedIndex: () => selectedTaskIndex,
         setSelectedIndex: setSelectedTaskIndex,
         t,
+        getRecentlyCompletedFrom: (taskId) => recentlyCompletedById.get(taskId),
+        moveTasks: (taskIds, direction) => {
+            const focusIds = liveSections.focusedTasks.map((task) => task.id);
+            if (!focusDragEnabled || !taskIds.every((id) => focusIds.includes(id))) return 'sorted';
+            const plan = planKeyboardMove([focusIds], taskIds, direction);
+            if (!plan) return null;
+            const nextIds = plan.groups[0];
+            const writeFocusOrder = async (orderedIds: string[]) => {
+                const result = await reorderFocusedTasks(orderedIds);
+                if (!result.success) throw new Error(result.error || 'Failed to reorder focus');
+            };
+            return {
+                mergeKey: `focus:${taskIds.join(',')}`,
+                position: nextIds.indexOf(taskIds[0]) + 1,
+                count: nextIds.length,
+                commit: () => writeFocusOrder(nextIds),
+                restore: () => writeFocusOrder(focusIds),
+            };
+        },
     });
 
     const handleToggleFocus = useCallback((taskId: string) => {
@@ -1186,8 +1292,9 @@ export function AgendaView() {
             },
         }));
     }, [setPersistedViewState]);
-    const nextActionsCount = sections.nextActions.length;
+    const nextActionsCount = liveSections.nextActions.length;
     const hasAgendaContent = focusedCount > 0
+        || focusedTasks.length > 0
         || sections.schedule.length > 0
         || sections.nextActions.length > 0
         || sections.upcoming.length > 0
@@ -1213,7 +1320,7 @@ export function AgendaView() {
         ];
         const byId = new Map<string, Task>();
         ordered.forEach((task) => {
-            if (task.deletedAt) return;
+            if (task.deletedAt || recentlyCompletedById.has(task.id)) return;
             byId.set(task.id, task);
         });
         return Array.from(byId.values());
@@ -1239,14 +1346,30 @@ export function AgendaView() {
         setActiveFocusDragId(null);
         const { active, over } = event;
         if (!over || active.id === over.id) return;
-        const ids = focusedTasks.map((task) => task.id);
+        const ids = liveSections.focusedTasks.map((task) => task.id);
         const oldIndex = ids.indexOf(String(active.id));
         const newIndex = ids.indexOf(String(over.id));
         if (oldIndex === -1 || newIndex === -1 || oldIndex === newIndex) return;
 
         void Promise.resolve(reorderFocusedTasks(arrayMove(ids, oldIndex, newIndex))).catch(() => undefined);
-    }, [focusedTasks, reorderFocusedTasks]);
+    }, [liveSections.focusedTasks, reorderFocusedTasks]);
     const focusDragAriaLabel = resolveText('projects.reorderTasks', 'Order');
+    const matrixDragAriaLabel = resolveText('focus.matrix.dragHandle', 'Move to another quadrant');
+    const [activeMatrixDragId, setActiveMatrixDragId] = useState<string | null>(null);
+    const handleMatrixDragStart = useCallback((event: DragStartEvent) => setActiveMatrixDragId(String(event.active.id)), []);
+    const handleMatrixDragCancel = useCallback(() => setActiveMatrixDragId(null), []);
+    const handleMatrixDragEnd = useCallback((event: DragEndEvent) => {
+        setActiveMatrixDragId(null);
+        const taskId = String(event.active.id);
+        const target = String(event.over?.id ?? '').replace(/^matrix:/, '') as FocusMatrixQuadrant;
+        const task = tasksById.get(taskId);
+        if (!task || !FOCUS_MATRIX_QUADRANTS.includes(target)) return;
+        if (getFocusMatrixQuadrant(task, { now: new Date(), includeStartDates: focusIncludeStartDates }) === target) return;
+        void updateTask(taskId, { priority: FOCUS_MATRIX_PRIORITY_BY_QUADRANT[target] }).then((result) => {
+            if (!result.success) showToast(result.error || t('task.updateFailed'), 'error');
+        });
+    }, [focusIncludeStartDates, showToast, t, tasksById, updateTask]);
+    const activeMatrixDragTask = activeMatrixDragId ? tasksById.get(activeMatrixDragId) ?? null : null;
     const activeFocusDragTask = activeFocusDragId
         ? focusedTasks.find((task) => task.id === activeFocusDragId) ?? null
         : null;
@@ -1259,10 +1382,23 @@ export function AgendaView() {
             onDragCancel={handleFocusDragCancel}
             onDragEnd={handleFocusDragEnd}
         >
-            <SortableContext items={focusedTasks.map((task) => task.id)} strategy={verticalListSortingStrategy}>
+            <SortableContext items={liveSections.focusedTasks.map((task) => task.id)} strategy={verticalListSortingStrategy}>
                 <div className="z-dashboard__rows">
-                    {focusedTasks.map(task => (
-                        <SortableFocusRow
+                    {focusedTasks.map(task => (recentlyCompletedById.has(task.id) ? (
+                        <div key={task.id}>
+                            <StoreTaskItem
+                                taskId={task.id}
+                                buildFocusToggle={buildFocusToggle}
+                                showProjectBadgeInActions={false}
+                                relativeScheduleDates
+                                compactMetaEnabled={showListDetails}
+                                recentlyCompletedFrom={recentlyCompletedById.get(task.id)}
+                                dragHandle={<span aria-hidden="true" className="block h-6 w-6" />}
+                            />
+                        </div>
+                    ) : (
+                        <SortableStoreTaskRow
+                            dragRowWithHandle
                             key={task.id}
                             taskId={task.id}
                             dragAriaLabel={focusDragAriaLabel}
@@ -1273,7 +1409,7 @@ export function AgendaView() {
                             compactMetaEnabled={showListDetails}
                             enableDoubleClickEdit
                         />
-                    ))}
+                    )))}
                 </div>
             </SortableContext>
             <DragOverlay dropAnimation={null}>
@@ -1287,7 +1423,7 @@ export function AgendaView() {
     ) : (
         <div className="z-dashboard__rows">
             {focusedTasks.map(task => (
-                <div key={task.id} data-focus-row>
+                <div key={task.id}>
                     <StoreTaskItem
                         taskId={task.id}
                         selectionMode={selectionMode}
@@ -1298,13 +1434,147 @@ export function AgendaView() {
                         relativeScheduleDates
                         compactMetaEnabled={showListDetails}
                         enableDoubleClickEdit
+                        recentlyCompletedFrom={recentlyCompletedById.get(task.id)}
                     />
                 </div>
             ))}
         </div>
     );
 
-    const todaysFocusSection = focusedCount > 0 && !laterDay ? (
+    const renderNextActionGroup = (group: TaskGroup, index: number, quadrant: FocusMatrixQuadrant | null) => {
+        const collapsed = collapsedNextActionGroupIds.has(group.id);
+        const controlsId = getNextActionSectionDomId(group, index);
+        const body = (
+            <>
+                <GroupedTaskSectionHeader
+                    group={group}
+                    collapsed={collapsed}
+                    controlsId={controlsId}
+                    onToggleGroup={toggleNextActionGroup}
+                />
+                {group.description && !collapsed && (
+                    <p className="px-3 pt-2 text-xs text-muted-foreground">{group.description}</p>
+                )}
+                {!collapsed && (
+                    <div
+                        id={controlsId}
+                        data-fold-member={controlsId}
+                        className={cn(quadrant && '[@container_(min-width:44rem)]:max-h-[26rem] [@container_(min-width:44rem)]:overflow-y-auto')}
+                    >
+                        <TaskGroupShowsContext.Provider value={group.shows}>
+                            <AgendaTaskList
+                                recentlyCompleted={recentlyCompletedById}
+                                tasks={group.tasks}
+                                buildFocusToggle={buildFocusToggle}
+                                getProjectDeadlineLabel={getProjectDeadlineLabel}
+                                getAppearsAtLabel={quadrant ? getScheduleAppearsAtLabel : undefined}
+                                dragAriaLabel={quadrant ? matrixDragAriaLabel : undefined}
+                                showListDetails={showListDetails}
+                                highlightTaskId={highlightTaskId}
+                                selectionMode={selectionMode}
+                                multiSelectedIds={multiSelectedIds}
+                                onToggleSelect={toggleMultiSelect}
+                            />
+                        </TaskGroupShowsContext.Provider>
+                    </div>
+                )}
+            </>
+        );
+        const className = quadrant ? 'overflow-hidden rounded-lg border border-border/50 bg-card/40' : 'z-agenda__group';
+        return quadrant
+            ? <MatrixQuadrantDropZone key={group.id} quadrant={quadrant} className={className}>{body}</MatrixQuadrantDropZone>
+            : <div key={group.id} className={className}>{body}</div>;
+    };
+
+    const nextActionsSection = (
+        <>
+        {effectiveNextGroupBy === 'none' ? (
+            sections.nextActions.length > 0 && (
+                <AgendaCollapsibleSection
+                    title={t('agenda.nextActions')}
+                    icon={ArrowRight}
+                    accent="muted-foreground"
+                    count={liveSections.nextActions.length}
+                    expanded={expandedSections.nextActions}
+                    onToggle={() => toggleSection('nextActions')}
+                    controlsId="agenda-section-nextActions"
+                >
+                    <AgendaTaskList
+                        recentlyCompleted={recentlyCompletedById}
+                        tasks={sections.nextActions}
+                        buildFocusToggle={buildFocusToggle}
+                        getProjectDeadlineLabel={getProjectDeadlineLabel}
+                        showListDetails={showListDetails}
+                        highlightTaskId={highlightTaskId}
+                        selectionMode={selectionMode}
+                        multiSelectedIds={multiSelectedIds}
+                        onToggleSelect={toggleMultiSelect}
+                    />
+                </AgendaCollapsibleSection>
+            )
+        ) : (
+            sections.nextActions.length > 0 && (
+                <AgendaCollapsibleSection
+                    title={t('agenda.nextActions')}
+                    icon={ArrowRight}
+                    accent="muted-foreground"
+                    count={liveSections.nextActions.length}
+                    expanded={expandedSections.nextActions}
+                    onToggle={() => toggleSection('nextActions')}
+                    controlsId="agenda-section-nextActions"
+                >
+                    {matrixMode ? (
+                        <DndContext
+                            sensors={focusDndSensors}
+                            collisionDetection={pointerWithin}
+                            onDragStart={handleMatrixDragStart}
+                            onDragCancel={handleMatrixDragCancel}
+                            onDragEnd={handleMatrixDragEnd}
+                        >
+                            <div className="[container-type:inline-size]">
+                                <div data-testid="focus-matrix-grid" className="grid gap-2 [@container_(min-width:44rem)]:grid-cols-2">
+                                    {FOCUS_MATRIX_QUADRANTS.map((quadrant) => {
+                                        const index = nextActionGroups.findIndex((group) => group.id === `matrix:${quadrant}`);
+                                        if (index >= 0) return renderNextActionGroup(nextActionGroups[index], index, quadrant);
+                                        const empty = matrixEmptyGroups.find((group) => group.id === `matrix:${quadrant}`);
+                                        return empty ? (
+                                            <MatrixQuadrantDropZone
+                                                key={empty.id}
+                                                quadrant={quadrant}
+                                                className="hidden overflow-hidden rounded-lg border border-dashed border-border/50 bg-card/20 [@container_(min-width:44rem)]:block"
+                                            >
+                                                <div data-testid={`focus-matrix-empty-${quadrant}`}>
+                                                    <GroupedTaskSectionHeader group={empty} collapsed={false} />
+                                                    {empty.description && <p className="px-3 pt-2 text-xs text-muted-foreground">{empty.description}</p>}
+                                                    <p className="px-3 py-4 text-sm text-muted-foreground/70">
+                                                        {resolveText('focus.matrix.empty', 'Drag a task here, or set its priority to this quadrant.')}
+                                                    </p>
+                                                </div>
+                                            </MatrixQuadrantDropZone>
+                                        ) : null;
+                                    })}
+                                </div>
+                            </div>
+                            <DragOverlay dropAnimation={null}>
+                                {activeMatrixDragTask ? (
+                                    <div className="pointer-events-none max-w-[280px] truncate rounded-lg border border-border bg-card px-3 py-2 text-sm shadow-lg">
+                                        {activeMatrixDragTask.title}
+                                    </div>
+                                ) : null}
+                            </DragOverlay>
+                        </DndContext>
+                    ) : (
+                        <div>
+                            {nextActionGroups.map((group, index) => renderNextActionGroup(group, index, null))}
+                        </div>
+                    )}
+                </AgendaCollapsibleSection>
+            )
+        )}
+        </>
+    );
+
+    const todaysFocusSection = (focusedCount > 0 || focusedTasks.length > 0) && !laterDay ? (
         <section data-testid="todays-focus-section" data-section="focus" className="z-dashboard__section">
             <h3>
                 <button
@@ -1312,6 +1582,7 @@ export function AgendaView() {
                     onClick={() => toggleSection('focus')}
                     aria-expanded={expandedSections.focus}
                     aria-controls="agenda-section-focus"
+                    data-fold-toggle="agenda-section-focus"
                     className="z-dashboard__section-toggle"
                 >
                     <span className="z-dashboard__icon"><Star aria-hidden="true" /></span>
@@ -1322,7 +1593,7 @@ export function AgendaView() {
             </h3>
 
             {focusHiddenByAreaLabel && <p className="z-dashboard__empty" data-testid="focus-hidden-by-area">{focusHiddenByAreaLabel}</p>}
-            {expandedSections.focus && <div id="agenda-section-focus">{focusListBody}</div>}
+            {expandedSections.focus && <div id="agenda-section-focus" data-fold-member="agenda-section-focus">{focusListBody}</div>}
         </section>
     ) : null;
 
@@ -1337,6 +1608,7 @@ export function AgendaView() {
                 nextActionsCount={nextActionsCount}
                 nextGroupBy={effectiveNextGroupBy}
                 focusSortBy={effectiveFocusSortBy}
+                energyInUse={metadataFilterVisibility.energyLevel}
                 canToggleOtherSections={canToggleOtherSections}
                 collapseOtherSections={collapseOtherSections}
                 onChangeGroupBy={updateFocusGroupBy}
@@ -1518,8 +1790,9 @@ export function AgendaView() {
                     addLabel={tFallback(t, 'nav.addTask', 'Add Task')}
                     onAdd={() => handleAddToDay(selectedDay.date)}
                 >
-                    {laterDay && <AgendaTaskList
-                        tasks={selectedDay.tasks}
+                    {laterDay && keptLaterDay.shown.length > 0 && <AgendaTaskList
+                        recentlyCompleted={recentlyCompletedById}
+                        tasks={keptLaterDay.shown}
                         buildFocusToggle={buildLaterDayFocusToggle}
                         getAppearsAtLabel={(taskId) => (
                             selectedDay.reviewOnlyIds.has(taskId) ? tFallback(t, 'agenda.reviewDue', 'Review Due') : undefined
@@ -1541,13 +1814,14 @@ export function AgendaView() {
                         title={tFallback(t, 'focus.schedule', t('agenda.dueToday'))}
                         icon={Clock}
                         accent="warning"
-                        count={sections.schedule.length}
+                        count={liveSections.schedule.length}
                         expanded={expandedSections.schedule}
                         onToggle={() => toggleSection('schedule')}
                         controlsId="agenda-section-schedule"
                     >
                         {todayTaskGroups.ready.length > 0 && (
                             <AgendaTaskList
+                                recentlyCompleted={recentlyCompletedById}
                                 tasks={todayTaskGroups.ready}
                                 buildFocusToggle={buildFocusToggle}
                                 getAppearsAtLabel={getScheduleAppearsAtLabel}
@@ -1564,6 +1838,7 @@ export function AgendaView() {
                                     {resolveText('agenda.laterToday', 'Later today')}
                                 </h4>
                                 <AgendaTaskList
+                                    recentlyCompleted={recentlyCompletedById}
                                     tasks={todayTaskGroups.laterToday}
                                     buildFocusToggle={buildFocusToggle}
                                     getAppearsAtLabel={getScheduleAppearsAtLabel}
@@ -1578,17 +1853,20 @@ export function AgendaView() {
                     </AgendaCollapsibleSection>
                 )}
 
+                {matrixMode && nextActionsSection}
+
                 {sections.reviewDue.length > 0 && (
                     <AgendaCollapsibleSection
                         title={tFallback(t, 'agenda.reviewDue', 'Review Due')}
                         icon={Clock}
                         accent="status-someday"
-                        count={sections.reviewDue.length}
+                        count={liveSections.reviewDue.length}
                         expanded={expandedSections.reviewDue}
                         onToggle={() => toggleSection('reviewDue')}
                         controlsId="agenda-section-reviewDue"
                     >
                         <AgendaTaskList
+                            recentlyCompleted={recentlyCompletedById}
                             tasks={sections.reviewDue}
                             buildFocusToggle={buildFocusToggle}
                             showListDetails={showListDetails}
@@ -1600,85 +1878,20 @@ export function AgendaView() {
                     </AgendaCollapsibleSection>
                 )}
 
-                {!selectedDay && (effectiveNextGroupBy === 'none' ? (
-                    sections.nextActions.length > 0 && (
-                        <AgendaCollapsibleSection
-                            title={t('agenda.nextActions')}
-                            icon={ArrowRight}
-                            accent="muted-foreground"
-                            count={sections.nextActions.length}
-                            expanded={expandedSections.nextActions}
-                            onToggle={() => toggleSection('nextActions')}
-                            controlsId="agenda-section-nextActions"
-                        >
-                            <AgendaTaskList
-                                tasks={sections.nextActions}
-                                buildFocusToggle={buildFocusToggle}
-                                getProjectDeadlineLabel={getProjectDeadlineLabel}
-                                showListDetails={showListDetails}
-                                highlightTaskId={highlightTaskId}
-                                selectionMode={selectionMode}
-                                multiSelectedIds={multiSelectedIds}
-                                onToggleSelect={toggleMultiSelect}
-                            />
-                        </AgendaCollapsibleSection>
-                    )
-                ) : (
-                    sections.nextActions.length > 0 && (
-                        <AgendaCollapsibleSection
-                            title={t('agenda.nextActions')}
-                            icon={ArrowRight}
-                            accent="muted-foreground"
-                            count={sections.nextActions.length}
-                            expanded={expandedSections.nextActions}
-                            onToggle={() => toggleSection('nextActions')}
-                            controlsId="agenda-section-nextActions"
-                        >
-                            <div>
-                                {nextActionGroups.map((group, index) => {
-                                    const collapsed = collapsedNextActionGroupIds.has(group.id);
-                                    const controlsId = getNextActionSectionDomId(group, index);
-                                    return (
-                                        <div key={group.id} className="z-agenda__group">
-                                            <GroupedTaskSectionHeader
-                                                group={group}
-                                                collapsed={collapsed}
-                                                controlsId={controlsId}
-                                                onToggleGroup={toggleNextActionGroup}
-                                            />
-                                            {!collapsed && (
-                                                <div id={controlsId}>
-                                                    <AgendaTaskList
-                                                        tasks={group.tasks}
-                                                        buildFocusToggle={buildFocusToggle}
-                                                        getProjectDeadlineLabel={getProjectDeadlineLabel}
-                                                        showListDetails={showListDetails}
-                                                        highlightTaskId={highlightTaskId}
-                                                        selectionMode={selectionMode}
-                                                        multiSelectedIds={multiSelectedIds}
-                                                        onToggleSelect={toggleMultiSelect}
-                                                    />
-                                                </div>
-                                            )}
-                                        </div>
-                                    );
-                                })}
-                            </div>
-                        </AgendaCollapsibleSection>
-                    )
-                ))}
+                {!matrixMode && !selectedDay && nextActionsSection}
 
                 {!selectedDay && sections.upcoming.length > 0 && (
                     <AgendaCollapsibleSection
                         title={getFocusUpcomingSectionTitle((key) => { const value = t(key); return value === key ? undefined : value; })}
                         icon={CalendarDays}
                         accent="muted-foreground"
-                        count={sections.upcoming.length}
+                        count={liveSections.upcoming.length}
                         expanded={expandedSections.upcoming}
                         onToggle={() => toggleSection('upcoming')}
                         controlsId="agenda-section-upcoming"
                     >
                         <AgendaTaskList
+                            recentlyCompleted={recentlyCompletedById}
                             tasks={sections.upcoming}
                             buildFocusToggle={buildUpcomingFocusToggle}
                             getAppearsAtLabel={getUpcomingAppearsAtLabel}

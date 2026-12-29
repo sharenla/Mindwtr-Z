@@ -1,7 +1,8 @@
-import { act, fireEvent, render } from '@testing-library/react';
+import { act, fireEvent, render, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
 import { SettingsAiPage } from './SettingsAiPage';
+import { getEnglishSettingsLabels } from './labels';
 import { expandSettingsSection } from './settings-search';
 
 const t = {
@@ -27,7 +28,7 @@ const t = {
     aiExtraBodyParamsInvalid: 'Enter a valid JSON object.',
     aiExtraBodyParamsSave: 'Save parameters',
     aiCopilotModel: 'Copilot model',
-    aiCopilotHint: 'Used for fast autocomplete suggestions.',
+    aiCopilotHint: 'Suggests contexts, tags and a time estimate as you type. The title, notes, contexts, tags and areas go to your AI provider.',
     aiAdvanced: 'Advanced',
     aiRequestTimeout: 'Request timeout',
     aiRequestTimeoutDesc: 'How long to wait for an AI response.',
@@ -59,6 +60,8 @@ const t = {
     speechProvider: 'Speech provider',
     speechProviderOffline: 'On-device (Whisper)',
     speechProviderParakeet: 'Parakeet v3 experimental',
+    speechGeminiDisclosure: 'Recordings are sent directly to Gemini for transcription. Mindwtr does not collect them.',
+    speechOpenAIDisclosure: 'Recordings are sent directly to OpenAI or your configured transcription server.',
     speechModel: 'Speech model',
     speechBaseUrl: 'Transcription server URL',
     speechBaseUrlHint: "Leave blank for official OpenAI. Set this for a self-hosted OpenAI-compatible transcription server. API key is optional.",
@@ -179,6 +182,14 @@ describe('SettingsAiPage', () => {
         expect(getByLabelText('Request timeout')).toHaveValue('120');
     });
 
+    it('says under the Copilot model that the typed title is sent to the AI provider', () => {
+        const { getByRole, getByText } = render(<SettingsAiPage {...baseProps} t={{ ...t, ...getEnglishSettingsLabels() }} />);
+
+        fireEvent.click(getByRole('button', { name: /Enable AI assistant/i }));
+
+        expect(getByText(/as you type\. The title, notes, contexts, tags and areas go to your AI provider\./)).toBeInTheDocument();
+    });
+
     it('offers OpenAI, Gemini, Claude and OpenAI-compatible in that order', () => {
         const { getByLabelText, getByRole } = render(<SettingsAiPage {...baseProps} />);
 
@@ -280,6 +291,59 @@ describe('SettingsAiPage', () => {
         });
     });
 
+
+    it('asks before turning on a cloud speech provider, and turns it on only after Agree', async () => {
+        const onUpdateSpeechSettings = vi.fn();
+        const { findByText, getByRole, queryByText } = render(
+            <SettingsAiPage {...baseProps} speechEnabled={false} speechProvider="gemini" onUpdateSpeechSettings={onUpdateSpeechSettings} />
+        );
+
+        fireEvent.click(getByRole('switch', { name: 'Speech to text' }));
+        expect(await findByText(t.speechGeminiDisclosure)).toBeInTheDocument();
+        expect(onUpdateSpeechSettings).not.toHaveBeenCalled();
+        fireEvent.click(getByRole('button', { name: t.aiConsentCancel }));
+        await waitFor(() => expect(queryByText(t.speechGeminiDisclosure)).not.toBeInTheDocument());
+        expect(onUpdateSpeechSettings).not.toHaveBeenCalled();
+
+        fireEvent.click(getByRole('switch', { name: 'Speech to text' }));
+        await findByText(t.speechGeminiDisclosure);
+        fireEvent.click(getByRole('button', { name: t.aiConsentAgree }));
+        await waitFor(() => expect(onUpdateSpeechSettings).toHaveBeenCalledWith({ enabled: true }));
+    });
+
+    it('turns on on-device speech and turns speech off without asking', () => {
+        const onUpdateSpeechSettings = vi.fn();
+        const offline = render(
+            <SettingsAiPage {...baseProps} speechEnabled={false} speechProvider="whisper" onUpdateSpeechSettings={onUpdateSpeechSettings} />
+        );
+        fireEvent.click(offline.getByRole('switch', { name: 'Speech to text' }));
+        expect(onUpdateSpeechSettings).toHaveBeenCalledWith({ enabled: true });
+        offline.unmount();
+
+        const cloud = render(
+            <SettingsAiPage {...baseProps} speechEnabled speechProvider="openai" onUpdateSpeechSettings={onUpdateSpeechSettings} />
+        );
+        fireEvent.click(cloud.getByRole('switch', { name: 'Speech to text' }));
+        expect(onUpdateSpeechSettings).toHaveBeenLastCalledWith({ enabled: false });
+        expect(cloud.queryByText(t.speechOpenAIDisclosure)).not.toBeInTheDocument();
+    });
+
+    it('asks before switching an enabled speech setting to a cloud provider, but not to an on-device one', async () => {
+        const onSpeechProviderChange = vi.fn();
+        const { findByText, getByRole, getByDisplayValue } = render(
+            <SettingsAiPage {...baseProps} speechEnabled speechProvider="whisper" speechModel="whisper-tiny"
+                speechModelOptions={["whisper-tiny"]} onSpeechProviderChange={onSpeechProviderChange} />
+        );
+
+        fireEvent.click(getByRole('button', { name: /Speech to text/i }));
+        fireEvent.change(getByDisplayValue('On-device (Whisper)'), { target: { value: 'parakeet' } });
+        expect(onSpeechProviderChange).toHaveBeenCalledWith('parakeet');
+        fireEvent.change(getByDisplayValue('On-device (Whisper)'), { target: { value: 'openai' } });
+        expect(await findByText(t.speechOpenAIDisclosure)).toBeInTheDocument();
+        expect(onSpeechProviderChange).not.toHaveBeenCalledWith('openai');
+        fireEvent.click(getByRole('button', { name: t.aiConsentAgree }));
+        await waitFor(() => expect(onSpeechProviderChange).toHaveBeenCalledWith('openai'));
+    });
 
     it('offers Parakeet as an experimental desktop speech provider', () => {
         const onSpeechProviderChange = vi.fn();

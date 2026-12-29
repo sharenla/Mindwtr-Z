@@ -32,6 +32,9 @@ struct InboxScreen: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var bottomSafeInset: CGFloat = 0
     @State private var keptTabAccessibilityProbe = ""
+    @State private var window = NativeWindow.phone
+    @State private var keyboardHeight: CGFloat = 0
+    @AppStorage("mindwtr:view:sidebarHidden:v1") private var sidebarHidden = false
     private var palette: AppPalette { AppPalette(theme: model.theme, system: systemScheme) }
     private var menuListPrefix: String {
         model.selectedSurface == .savedSearch ? "saved-search" : model.selectedSurface == .widgetList ? "widget-list" : model.selectedSurface == .contexts ? "contexts" : model.selectedSurface == .trash ? "trash" : model.selectedSurface == .history ? "history" : model.selectedSurface == .reference ? "reference" : model.selectedSurface == .someday ? "someday" : "waiting"
@@ -132,6 +135,7 @@ struct InboxScreen: View {
                 VStack(spacing: 0) { fullScreenSurfaceContent }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .background(palette.bg)
+                    .edgeSwipeBack(allowed: { menuListBackSwipeAllowed }) { model.endContextsInput(); await menuListGoBack() }
             }
             if KeptTabAccessibilityProbe.enabled {
                 Text(keptTabAccessibilityProbe).font(.system(size: 1)).frame(width: 1, height: 1).clipped()
@@ -158,13 +162,13 @@ struct InboxScreen: View {
     private var surfaceNotices: AnyView {
         AnyView(Group {
             if model.selectedSurface != .settings, let waiting = model.syncWaitingNotice { SyncWaitingNoticeRow(text: waiting, palette: palette) }
-            if !model.referenceProjectNextActionPresented { taskActionNoticeView }
-            if let notice = model.taskReferenceCopyNotice, !model.taskPresented {
+            if !model.referenceProjectNextActionShown { taskActionNoticeView }
+            if let notice = model.taskReferenceCopyNotice, !model.taskCoversList {
                 Text(notice).rnFont(14).padding(12).frame(maxWidth: .infinity, alignment: .leading)
                     .foregroundStyle(palette.text).background(palette.filter)
                     .accessibilityIdentifier("task-copy-notice")
             }
-            if !model.projectDeleteNotice.isEmpty && !model.taskPresented {
+            if !model.projectDeleteNotice.isEmpty && !model.taskCoversList {
                 HStack(spacing: 12) {
                     Text(model.projectDeleteNotice.text("message")).rnFont(14)
                         .accessibilityIdentifier("project-delete-notice")
@@ -183,7 +187,7 @@ struct InboxScreen: View {
                 .padding(12).frame(maxWidth: .infinity, alignment: .leading)
                 .foregroundStyle(palette.text).background(palette.filter)
             }
-            if !model.linkNotice.isEmpty && !model.taskPresented {
+            if !model.linkNotice.isEmpty && !model.taskCoversList {
                 VStack(alignment: .leading, spacing: 2) {
                     if !model.linkNotice.text("title").isEmpty {
                         Text(model.linkNotice.text("title")).rnFont(14, .semibold)
@@ -194,7 +198,7 @@ struct InboxScreen: View {
                 .foregroundStyle(palette.text).background(palette.filter)
                 .accessibilityElement(children: .combine).accessibilityIdentifier("link-notice")
             }
-            if !model.projectDuplicateNotice.isEmpty && !model.taskPresented {
+            if !model.projectDuplicateNotice.isEmpty && !model.taskCoversList {
                 Text(model.projectDuplicateNotice.text("message")).rnFont(14)
                     .padding(12).frame(maxWidth: .infinity, alignment: .leading)
                     .foregroundStyle(palette.text).background(palette.filter)
@@ -223,136 +227,92 @@ struct InboxScreen: View {
         if pull != bottomSafeInset { bottomSafeInset = pull }
     }
 
+    private var layout: NativeWindowLayout {
+        var current = window
+        current.sidebarHidden = sidebarHidden
+        return NativeWindowLayout(current)
+    }
+
+    private var keyboardShown: Bool { keyboardHeight > 0 }
+    private var windowNavigationShown: Bool { !layout.opensTaskInSheet }
+    private var bottomBarInset: CGFloat {
+        windowNavigationShown && layout.navigation == .bottomBar && !keyboardShown ? NativeWindowLayout.bottomBarHeight : 0
+    }
+    private var modalPresented: Bool {
+        model.capturePresented || model.areaPickerPresented || model.menuPanelPresented || model.rowTaskDatesPresented
+            || model.rowTaskDestinationPresented || model.taskChecklistMovePresented || model.rowTaskBackdatePresented
+            || model.referenceProjectNextActionShown || model.savedSearchWritePresented || model.focusSavedFilterPresented
+            || !model.focusPanel.isEmpty || (model.selectedSurface == .board && model.boardFiltersPresented)
+            || (model.selectedSurface == .calendar && (model.calendarItemPresented || model.calendarComposerPresented))
+            || (model.selectedSurface == .review && model.reviewPickerPresented)
+    }
+    private var primaryDisabled: Bool {
+        model.rowTaskDatesPresented || model.rowTaskDestinationPresented || model.taskChecklistMovePresented || model.rowTaskBackdatePresented || (model.inboxBulkTagPresented || model.inboxBulkRemovePresented || model.inboxBulkOrganizePresented) || model.referenceProjectNextActionShown || model.savedSearchWritePresented || model.focusSavedFilterPresented || model.boardFiltersPresented || model.calendarItemPresented || model.calendarComposerPresented || model.mindSweepPresented || model.processInboxPresented || !model.focusPanel.isEmpty || (model.selectedSurface == .review
+                && (model.reviewGuidePresented || model.reviewPickerPresented))
+    }
+    private var primaryHidden: Bool {
+        model.rowTaskDatesPresented || model.rowTaskDestinationPresented || model.taskChecklistMovePresented || model.rowTaskBackdatePresented || (model.inboxBulkTagPresented || model.inboxBulkRemovePresented || model.inboxBulkOrganizePresented) || model.referenceProjectNextActionShown || model.savedSearchWritePresented || model.focusSavedFilterPresented || model.boardFiltersPresented || model.calendarItemPresented || model.calendarComposerPresented || model.mindSweepPresented || model.processInboxPresented || model.capturePresented || model.areaPickerPresented || !model.focusPanel.isEmpty
+                || (model.selectedSurface == .review && (model.reviewGuidePresented || model.reviewPickerPresented))
+            || (model.taskPresented && model.taskHidesList)
+    }
+
+    private func recordWindow(_ measured: NativeWindow) {
+        recordBottomSafeInset(measured.bottom)
+        let next = NativeWindowLayout(measured).opensTaskInSheet ? .phone : measured
+        if next != window { window = next }
+        settleTaskPlacement()
+    }
+
+    private func shownPanes(_ layout: NativeWindowLayout) -> NativePanes {
+        let kind = model.windowScreenKind
+        return kind == .wide && !model.taskPresented ? NativePanes(primary: layout.content) : layout.panes(kind)
+    }
+
+    private func settleTaskPlacement() {
+        let layout = layout
+        if !model.taskPresented, model.taskPaneAvailable == layout.opensTaskInSheet { model.taskPaneAvailable = !layout.opensTaskInSheet }
+        let hidesList = model.taskPaneAvailable && layout.panes(model.windowScreenKind).detail == nil
+        if model.taskHidesList != hidesList { model.taskHidesList = hidesList }
+    }
+
     var body: some View {
+        let layout = layout, panes = shownPanes(layout)
         ZStack(alignment: .bottom) {
             palette.bg.ignoresSafeArea()
-            GeometryReader { proxy in
-                Color.clear
-                    .onAppear { recordBottomSafeInset(proxy.safeAreaInsets.bottom) }
-                    .onChange(of: proxy.safeAreaInsets.bottom) { recordBottomSafeInset($0) }
+            WindowReader(phone: UIDevice.current.userInterfaceIdiom == .phone, changed: recordWindow)
+            primaryPane.modifier(WindowArea(area: panes.primary, window: window, bottomBar: bottomBarInset))
+            guidedFlows.modifier(WindowArea(area: layout.panes(.guided).primary, window: window, bottomBar: bottomBarInset))
+            if model.taskPaneAvailable { detailPane(panes).modifier(WindowArea(area: panes.detail ?? layout.content, window: window, bottomBar: bottomBarInset)) }
+            if windowNavigationShown {
+                windowNavigation
+                ListKeys(model: model, enabled: !modalPresented && !model.guidedFlowPresented && !(model.taskPresented && model.taskHidesList))
             }
-            .ignoresSafeArea(.keyboard)
-            .accessibilityHidden(true)
-            VStack(spacing: 0) {
-                ZStack(alignment: .bottom) {
-                    VStack(spacing: 0) {
-                        TaskCardListValuesProvider(model: model, content: primarySurfaceContent)
-                        surfaceNotices
-                    }
-                    .allowsHitTesting(!model.morePresented && !model.inboxGroupPresented && !model.inboxFiltersPresented && !(model.inboxBulkTagPresented || model.inboxBulkRemovePresented || model.inboxBulkOrganizePresented))
-                    .accessibilityElement(children: model.menuPanelPresented ? .ignore : .contain)
-                    .accessibilityHidden(model.menuPanelPresented)
-                    if model.morePresented { MoreMenuSheet(model: model, palette: palette) }
-                    if !model.somedayPanel.isEmpty { SomedayPanel(model: model, palette: palette) }
-                    if !model.referencePanel.isEmpty { ReferencePanel(model: model, palette: palette) }
-                    if model.inboxSortPresented { TaskListSortPanel(model: model, palette: palette, caller: .inbox) }
-                    if model.contextsSortPresented { TaskListSortPanel(model: model, palette: palette, caller: .contexts) }
-                    if model.inboxGroupPresented { InboxGroupPanel(model: model, palette: palette) }
-                    if !model.historyPanel.isEmpty { HistoryPanel(model: model, palette: palette) }
-                }
-                if model.selectedSurface != .search && model.selectedSurface != .project && model.selectedSurface != .waiting
-                    && model.selectedSurface != .someday && model.selectedSurface != .reference && model.selectedSurface != .history
-                    && model.selectedSurface != .trash && model.selectedSurface != .savedSearch && model.selectedSurface != .widgetList
-                    && (model.selectedSurface != .contexts || model.quickAccessView == "contexts")
-                    && model.selectedSurface != .settings {
-                    InboxTabBar(model: model, palette: palette, bottomSafeInset: bottomSafeInset).disabled(model.inboxSortPresented || model.contextsSortPresented || model.inboxGroupPresented || model.inboxFiltersPresented)
-                        .accessibilityHidden(model.inboxSortPresented || model.contextsSortPresented || model.inboxGroupPresented || model.inboxFiltersPresented)
-                }
+            if modalPresented, let uncovered = layout.outsideDialogArea {
+                Color.black.opacity(0.35).ignoresSafeArea().contentShape(Rectangle()).accessibilityHidden(true)
+                    .modifier(WindowArea(area: uncovered, window: window))
             }
-            .accessibilityElement(children: .contain)
-            .accessibilityAddTraits(model.morePresented || model.inboxSortPresented || model.contextsSortPresented || model.inboxGroupPresented ? .isModal : [])
-            .overlay(alignment: .bottom) {
-                if !model.settingsSyncPresented { SyncErrorToastOverlay(model: model, palette: palette).padding(.bottom, 64) }
-            }
-            .disabled(model.rowTaskDatesPresented || model.rowTaskDestinationPresented || model.taskChecklistMovePresented || model.rowTaskBackdatePresented || (model.inboxBulkTagPresented || model.inboxBulkRemovePresented || model.inboxBulkOrganizePresented) || model.referenceProjectNextActionPresented || model.savedSearchWritePresented || model.focusSavedFilterPresented || model.boardFiltersPresented || model.calendarItemPresented || model.calendarComposerPresented || model.mindSweepPresented || model.processInboxPresented || !model.focusPanel.isEmpty || (model.selectedSurface == .review
-                && (model.reviewGuidePresented || model.reviewPickerPresented)))
-            .accessibilityHidden(model.rowTaskDatesPresented || model.rowTaskDestinationPresented || model.taskChecklistMovePresented || model.rowTaskBackdatePresented || (model.inboxBulkTagPresented || model.inboxBulkRemovePresented || model.inboxBulkOrganizePresented) || model.referenceProjectNextActionPresented || model.savedSearchWritePresented || model.focusSavedFilterPresented || model.boardFiltersPresented || model.calendarItemPresented || model.calendarComposerPresented || model.mindSweepPresented || model.processInboxPresented || model.capturePresented || model.areaPickerPresented || !model.focusPanel.isEmpty
-                || (model.selectedSurface == .review && (model.reviewGuidePresented || model.reviewPickerPresented)))
-            if model.inboxBulkTagPresented && model.selectedSurface == .inbox && !model.appLockConcealed {
-                InboxBulkTagDialog(model: model, palette: palette)
-            }
-            if model.inboxBulkRemovePresented && model.selectedSurface == .inbox && !model.appLockConcealed {
-                InboxBulkRemoveTagDialog(model: model, palette: palette)
-            }
-            if model.bulkOrganizeVisible {
-                AnyView(InboxBulkOrganizeDialog(model: model, palette: palette))
-            }
-            if model.selectedSurface == .board && model.boardFiltersPresented {
-                BoardFiltersSheet(model: model, palette: palette)
-            }
-            if !model.focusPanel.isEmpty {
-                FocusControlsPanel(model: model, palette: palette)
-                    .disabled(model.focusSavedFilterPresented).accessibilityHidden(model.focusSavedFilterPresented)
-            }
-            if model.focusSavedFilterPresented { FocusSavedFilterDialog(model: model, palette: palette) }
-            if model.savedSearchWritePresented { SavedSearchWriteDialog(model: model, palette: palette) }
-            if model.selectedSurface == .review && model.reviewGuidePresented {
-                ReviewGuideScreen(model: model, palette: palette)
-                    .safeAreaInset(edge: .top) {
-                        VStack(spacing: 0) {
-                            TaskRowMutationRetryBanners(model: model, palette: palette)
-                            if model.taskActionNotice.text("source") == "rowDelete" { taskActionNoticeView }
-                        }
-                    }
-                    .disabled(model.rowTaskDatesPresented || model.rowTaskDestinationPresented || model.taskChecklistMovePresented || model.rowTaskBackdatePresented || model.mindSweepPresented || model.processInboxPresented)
-                    .accessibilityHidden(model.rowTaskDatesPresented || model.rowTaskDestinationPresented || model.taskChecklistMovePresented || model.rowTaskBackdatePresented || model.areaPickerPresented || model.taskPresented || model.mindSweepPresented || model.processInboxPresented)
-            }
-            if model.selectedSurface == .review && model.reviewPicker == .start {
-                ReviewStartPicker(model: model, palette: palette)
-            }
-            if model.selectedSurface == .review && model.reviewPicker == .scope {
-                ReviewScopePicker(model: model, palette: palette)
-            }
-            if model.selectedSurface == .calendar && model.calendarItemPresented {
-                CalendarItemSheet(model: model, palette: palette)
-            }
-            if model.selectedSurface == .calendar && model.calendarComposerPresented {
-                CalendarComposerSheet(model: model, palette: palette)
-            }
-            if model.mindSweepPresented {
-                MindSweepSheet(model: model, palette: palette)
-            }
-            if model.processInboxPresented {
-                ProcessInboxSheet(model: model, palette: palette)
-                    .disabled(model.taskPresented).accessibilityHidden(model.taskPresented)
-            }
-            RefreshControlSettlerHost(model: model)
-            if model.capturePresented {
-                Color.black.opacity(0.35).ignoresSafeArea()
-                    .onTapGesture { model.requestCaptureClose() }
-                CaptureSheet(model: model, palette: palette)
-                    .frame(maxWidth: 860)
-            }
-            if model.areaPickerPresented {
-                GeometryReader { geometry in
-                    ZStack(alignment: .bottom) {
-                        Button { model.closeAreaPicker() } label: {
-                            Color.black.opacity(0.35).contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain).ignoresSafeArea().modifier(ModelDisabled { model.busy || model.retryNeeded })
-                        .accessibilityLabel(model.label("common.close")).accessibilityIdentifier("area-dismiss")
-                        areaSheet(maxHeight: geometry.size.height * 0.7, bottomInset: geometry.safeAreaInsets.bottom)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                }
-            }
-            if model.rowTaskDatesPresented { AnyView(TaskRowDatesDialog(model: model, palette: palette).id(model.rowTaskDatesPresentationID)) }
-            if model.rowTaskDestinationPresented { AnyView(rowTaskDestinationContent) }
-            if model.taskChecklistMovePresented { AnyView(TaskChecklistMoveDialog(model: model, palette: palette)) }
-            if model.rowTaskBackdatePresented { AnyView(rowTaskBackdateContent) }
-            if model.referenceProjectNextActionPresented {
-                VStack(spacing: 0) {
-                    ReferenceProjectNextActionPrompt(model: model, palette: palette)
-                    taskActionNoticeView
-                }
-                .accessibilityElement(children: .contain)
-                .accessibilityAddTraits(.isModal)
-            }
+            dialogs.modifier(WindowArea(area: layout.dialogArea, window: window))
+        }
+        .environment(\.windowLayout, layout)
+        .onChange(of: model.taskPresented) { _, presented in
+            settleTaskPlacement()
+            if !presented, model.taskPaneAvailable { model.navigationReplayTaskSheetDismissed() }
+        }
+        .onChange(of: layout) { _, _ in settleTaskPlacement() }
+        .onChange(of: model.windowScreenKind) { _, _ in settleTaskPlacement() }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)
+            .merge(with: NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification))) { note in
+            guard !layout.opensTaskInSheet, let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            let height = frame.height > 100 ? max(0, window.size.height - frame.minY) : 0
+            if height != keyboardHeight { keyboardHeight = height }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            if keyboardShown { keyboardHeight = 0 }
         }
         .foregroundStyle(palette.text)
         .tint(palette.tint)
         .preferredColorScheme(model.theme.text("scheme").isEmpty ? nil : palette.dark ? .dark : .light)
-        .sheet(isPresented: Binding(get: { model.taskPresented }, set: { if !$0 && !model.appLock.concealed { model.closeTask() } }),
+        .sheet(isPresented: Binding(get: { model.taskPresented && !model.taskPaneAvailable }, set: { if !$0 && !model.appLock.concealed { model.closeTask() } }),
                onDismiss: { model.navigationReplayTaskSheetDismissed() }) {
             TaskViewSheet(model: model, palette: palette)
                 .presentationDetents([.large])
@@ -385,10 +345,175 @@ struct InboxScreen: View {
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { return }
                 guard model.selectedSurface == .focus || model.selectedSurface == .review || model.selectedSurface == .calendar || model.selectedSurface == .board, scenePhase == .active else { return }
-                guard !model.bulkDialogOpen else { continue }
                 await model.refresh()
             }
         }
+    }
+
+    private func detailPane(_ panes: NativePanes) -> AnyView {
+        AnyView(PanelStack {
+            if model.taskPresented {
+                TaskViewSheet(model: model, palette: palette)
+                    .id(model.taskPresentationID)
+                    .background(palette.bg.ignoresSafeArea())
+            } else if panes.detail != nil && model.ready {
+                TaskPanePlaceholder(model: model, palette: palette).background(palette.bg.ignoresSafeArea())
+            }
+        }
+        .overlay(alignment: .leading) { if panes.detail != nil { palette.border.frame(width: 0.5).ignoresSafeArea() } }
+        .accessibilityElement(children: .contain)
+        .accessibilityHidden(modalPresented)
+        .allowsHitTesting(model.taskPresented || panes.detail != nil))
+    }
+
+    private var windowNavigation: AnyView {
+        AnyView(WindowNavigationFrame(layout: layout, window: window, palette: palette, keyboardHeight: keyboardHeight) {
+            if layout.navigation == .sidebar {
+                WindowSidebar(model: model, palette: palette) { sidebarHidden = true }
+            } else {
+                InboxTabBar(model: model, palette: palette, bottomSafeInset: bottomSafeInset, vertical: layout.navigation != .bottomBar,
+                            showSidebar: layout.sidebarFits ? { sidebarHidden = false } : nil)
+            }
+        }
+        .accessibilityHidden(modalPresented))
+    }
+
+    private var primaryPane: AnyView {
+        AnyView(Group {
+            VStack(spacing: 0) {
+                ZStack(alignment: .bottom) {
+                    VStack(spacing: 0) {
+                        TaskCardListValuesProvider(model: model, content: primarySurfaceContent)
+                        surfaceNotices
+                    }
+                    .allowsHitTesting(!model.morePresented && !model.inboxGroupPresented && !model.inboxFiltersPresented && !(model.inboxBulkTagPresented || model.inboxBulkRemovePresented || model.inboxBulkOrganizePresented))
+                    .accessibilityElement(children: model.menuPanelPresented ? .ignore : .contain)
+                    .accessibilityHidden(model.menuPanelPresented)
+                    .environment(\.edgeSwipeBackBlocked, model.morePresented || !model.somedayPanel.isEmpty || !model.referencePanel.isEmpty || model.inboxSortPresented || model.contextsSortPresented || model.inboxGroupPresented || !model.historyPanel.isEmpty || model.capturePresented || model.areaPickerPresented || model.taskCoversList || model.taskHidesList || model.inboxFiltersPresented)
+                    if layout.opensTaskInSheet { listPanels }
+                }
+                if layout.opensTaskInSheet && model.selectedSurface != .search && model.selectedSurface != .project && model.selectedSurface != .waiting
+                    && model.selectedSurface != .someday && model.selectedSurface != .reference && model.selectedSurface != .history
+                    && model.selectedSurface != .trash && model.selectedSurface != .savedSearch && model.selectedSurface != .widgetList
+                    && (model.selectedSurface != .contexts || model.quickAccessView == "contexts")
+                    && model.selectedSurface != .settings {
+                    InboxTabBar(model: model, palette: palette, bottomSafeInset: bottomSafeInset).disabled(model.inboxSortPresented || model.contextsSortPresented || model.inboxGroupPresented || model.inboxFiltersPresented)
+                        .accessibilityHidden(model.inboxSortPresented || model.contextsSortPresented || model.inboxGroupPresented || model.inboxFiltersPresented)
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityAddTraits(model.morePresented || model.inboxSortPresented || model.contextsSortPresented || model.inboxGroupPresented ? .isModal : [])
+            .overlay(alignment: .bottom) {
+                if !model.settingsSyncPresented { SyncErrorToastOverlay(model: model, palette: palette).padding(.bottom, 64) }
+            }
+            .disabled(primaryDisabled)
+            .accessibilityHidden(primaryHidden)
+        })
+    }
+
+    private var guidedFlows: AnyView {
+        AnyView(PanelStack {
+            if model.selectedSurface == .review && model.reviewGuidePresented {
+                ReviewGuideScreen(model: model, palette: palette)
+                    .safeAreaInset(edge: .top) {
+                        VStack(spacing: 0) {
+                            TaskRowMutationRetryBanners(model: model, palette: palette)
+                            if model.taskActionNotice.text("source") == "rowDelete" { taskActionNoticeView }
+                        }
+                    }
+                    .disabled(model.rowTaskDatesPresented || model.rowTaskDestinationPresented || model.taskChecklistMovePresented || model.rowTaskBackdatePresented || model.mindSweepPresented || model.processInboxPresented)
+                    .accessibilityHidden(model.rowTaskDatesPresented || model.rowTaskDestinationPresented || model.taskChecklistMovePresented || model.rowTaskBackdatePresented || model.areaPickerPresented || model.taskPresented || model.mindSweepPresented || model.processInboxPresented)
+                    .environment(\.edgeSwipeBackBlocked, model.reviewPickerPresented || model.capturePresented || model.areaPickerPresented || model.taskPresented || model.inboxFiltersPresented)
+            }
+            if model.mindSweepPresented {
+                MindSweepSheet(model: model, palette: palette)
+            }
+            if model.processInboxPresented {
+                ProcessInboxSheet(model: model, palette: palette)
+                    .disabled(model.taskPresented).accessibilityHidden(model.taskPresented)
+            }
+        })
+    }
+
+    private var listPanels: AnyView {
+        AnyView(PanelStack(alignment: .bottom) {
+            if model.morePresented { MoreMenuSheet(model: model, palette: palette) }
+            if !model.somedayPanel.isEmpty { SomedayPanel(model: model, palette: palette) }
+            if !model.referencePanel.isEmpty { ReferencePanel(model: model, palette: palette) }
+            if model.inboxSortPresented { TaskListSortPanel(model: model, palette: palette, caller: .inbox) }
+            if model.contextsSortPresented { TaskListSortPanel(model: model, palette: palette, caller: .contexts) }
+            if model.inboxGroupPresented { InboxGroupPanel(model: model, palette: palette) }
+            if !model.historyPanel.isEmpty { HistoryPanel(model: model, palette: palette) }
+        })
+    }
+
+    private var dialogs: AnyView {
+        AnyView(PanelStack(alignment: .bottom) {
+            if !layout.opensTaskInSheet { listPanels }
+            if model.inboxBulkTagPresented && model.selectedSurface == .inbox && !model.appLockConcealed {
+                InboxBulkTagDialog(model: model, palette: palette)
+            }
+            if model.inboxBulkRemovePresented && model.selectedSurface == .inbox && !model.appLockConcealed {
+                InboxBulkRemoveTagDialog(model: model, palette: palette)
+            }
+            if model.bulkOrganizeVisible {
+                AnyView(InboxBulkOrganizeDialog(model: model, palette: palette))
+            }
+            if model.selectedSurface == .board && model.boardFiltersPresented {
+                BoardFiltersSheet(model: model, palette: palette)
+            }
+            if !model.focusPanel.isEmpty {
+                FocusControlsPanel(model: model, palette: palette)
+                    .disabled(model.focusSavedFilterPresented).accessibilityHidden(model.focusSavedFilterPresented)
+            }
+            if model.focusSavedFilterPresented { FocusSavedFilterDialog(model: model, palette: palette) }
+            if model.savedSearchWritePresented { SavedSearchWriteDialog(model: model, palette: palette) }
+            if model.selectedSurface == .review && model.reviewPicker == .start {
+                ReviewStartPicker(model: model, palette: palette)
+            }
+            if model.selectedSurface == .review && model.reviewPicker == .scope {
+                ReviewScopePicker(model: model, palette: palette)
+            }
+            if model.selectedSurface == .calendar && model.calendarItemPresented {
+                CalendarItemSheet(model: model, palette: palette)
+            }
+            if model.selectedSurface == .calendar && model.calendarComposerPresented {
+                CalendarComposerSheet(model: model, palette: palette)
+            }
+            RefreshControlSettlerHost(model: model)
+            if model.capturePresented {
+                Color.black.opacity(0.35).ignoresSafeArea()
+                    .onTapGesture { model.requestCaptureClose() }
+                CaptureSheet(model: model, palette: palette)
+                    .frame(maxWidth: layout.panelWidth)
+                    .frame(maxHeight: layout.compact ? nil : .infinity)
+            }
+            if model.areaPickerPresented {
+                GeometryReader { geometry in
+                    ZStack(alignment: layout.panelAlignment) {
+                        Button { model.closeAreaPicker() } label: {
+                            Color.black.opacity(0.35).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).ignoresSafeArea().modifier(ModelDisabled { model.busy || model.retryNeeded })
+                        .accessibilityLabel(model.label("common.close")).accessibilityIdentifier("area-dismiss")
+                        areaSheet(maxHeight: geometry.size.height * 0.7, bottomInset: layout.compact ? geometry.safeAreaInsets.bottom : 0)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: layout.panelAlignment)
+                }
+            }
+            if model.rowTaskDatesPresented { AnyView(TaskRowDatesDialog(model: model, palette: palette).id(model.rowTaskDatesPresentationID)) }
+            if model.rowTaskDestinationPresented { AnyView(rowTaskDestinationContent) }
+            if model.taskChecklistMovePresented { AnyView(TaskChecklistMoveDialog(model: model, palette: palette)) }
+            if model.rowTaskBackdatePresented { AnyView(rowTaskBackdateContent) }
+            if model.referenceProjectNextActionShown {
+                VStack(spacing: 0) {
+                    ReferenceProjectNextActionPrompt(model: model, palette: palette)
+                    taskActionNoticeView
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityAddTraits(.isModal)
+            }
+        })
     }
 
     private var rowTaskDestinationContent: some View {
@@ -436,7 +561,7 @@ struct InboxScreen: View {
     }
 
     @ViewBuilder private var taskActionNoticeView: some View {
-        if !model.taskActionNotice.isEmpty && !model.taskPresented {
+        if !model.taskActionNotice.isEmpty && !model.taskCoversList {
                             VStack(alignment: .leading, spacing: 8) {
                                 if model.taskActionNotice.text("operation").hasSuffix("BulkDelete") {
                                     Text(model.label("common.done")).rnFont(14, .semibold)
@@ -481,10 +606,10 @@ struct InboxScreen: View {
         .padding(.horizontal, 16).padding(.top, 16).padding(.bottom, max(20, bottomInset + 12))
         .frame(maxHeight: maxHeight, alignment: .bottom)
         .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: 860, alignment: .leading)
+        .frame(maxWidth: layout.panelWidth, alignment: .leading)
         .background(palette.card, in: RoundedRectangle(cornerRadius: 24))
         .overlay(RoundedRectangle(cornerRadius: 24).stroke(palette.border, lineWidth: 1))
-        .background(alignment: .bottom) { palette.card.frame(height: 24).ignoresSafeArea(edges: .bottom) }
+        .background(alignment: .bottom) { if layout.compact { palette.card.frame(height: 24).ignoresSafeArea(edges: .bottom) } }
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape) { model.closeAreaPicker() }
@@ -532,9 +657,11 @@ struct InboxScreen: View {
                 ForEach(model.focusOrderView.objects("rows").map { FocusOrderItem(row: $0) }) { item in
                     let row = item.row
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(row.text("title")).rnFont(15, .semibold).foregroundStyle(palette.text).lineLimit(1)
+                        Text(row.text("title")).rnFont(15, .semibold).foregroundStyle(palette.text)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                         if !row.text("secondaryLabel").isEmpty {
-                            Text(row.text("secondaryLabel")).rnFont(12).foregroundStyle(palette.secondary).lineLimit(1)
+                            Text(row.text("secondaryLabel")).rnFont(12).foregroundStyle(palette.secondary)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                         }
                     }
                     .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
@@ -587,20 +714,31 @@ struct InboxScreen: View {
         .overlay(alignment: .bottom) { palette.border.frame(height: 0.5) }
     }
 
+    private var menuListBackShown: Bool {
+        model.selectedSurface != .contexts || model.quickAccessView != "contexts"
+    }
+
+    private var menuListBackSwipeAllowed: Bool {
+        let menuList: [CoreModel.Surface] = [.contexts, .waiting, .someday, .savedSearch, .widgetList, .trash, .history, .reference]
+        return menuList.contains(model.selectedSurface) && menuListBackShown && !model.busy && !model.retryNeeded
+    }
+
+    private func menuListGoBack() async {
+        if model.selectedSurface == .contexts { await model.closeContexts() }
+        else if model.selectedSurface == .savedSearch { await model.closeSavedSearch() }
+        else if model.selectedSurface == .widgetList { await model.closeWidgetList() }
+        else if model.selectedSurface == .trash { await model.closeTrash() }
+        else if model.selectedSurface == .history { await model.closeHistory() }
+        else if model.selectedSurface == .reference { await model.closeReference() }
+        else if model.selectedSurface == .someday { await model.closeSomeday() }
+        else { await model.closeWaiting() }
+    }
+
     @ViewBuilder private var menuListBack: some View {
-        if model.selectedSurface != .contexts || model.quickAccessView != "contexts" {
+        if menuListBackShown {
             Button {
                 model.endContextsInput()
-                Task {
-                    if model.selectedSurface == .contexts { await model.closeContexts() }
-                    else if model.selectedSurface == .savedSearch { await model.closeSavedSearch() }
-                    else if model.selectedSurface == .widgetList { await model.closeWidgetList() }
-                    else if model.selectedSurface == .trash { await model.closeTrash() }
-                    else if model.selectedSurface == .history { await model.closeHistory() }
-                    else if model.selectedSurface == .reference { await model.closeReference() }
-                    else if model.selectedSurface == .someday { await model.closeSomeday() }
-                    else { await model.closeWaiting() }
-                }
+                Task { await menuListGoBack() }
             } label: {
                 AppIcon(name: "chevron", size: 24).rotationEffect(.degrees(90)).frame(width: 44, height: 44)
             }
@@ -693,12 +831,13 @@ private struct KeptTabSurfaces: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(palette.bg)
-        .background(KeptTabListAccessibility(listID: "\(surface)-scroll", covered: surface != selected || model.morePresented))
+        .background(KeptTabListAccessibility(listID: "\(surface)-scroll", covered: surface != selected || model.morePresented || (model.taskPresented && model.taskHidesList)))
         .opacity(surface == selected ? 1 : 0)
         .zIndex(surface == selected ? 1 : 0)
         .accessibilityElement(children: surface != selected ? .ignore : .contain)
         .accessibilityHidden(surface != selected)
         .allowsHitTesting(surface == selected)
+        .environment(\.listRowsShown, surface == selected)
     }
 }
 
@@ -1024,6 +1163,7 @@ private struct InboxSurface: View {
         }
         .buttonStyle(.plain).modifier(ModelDisabled { label.isEmpty || !model.ready || model.busyShown || model.retryNeeded })
         .accessibilityIdentifier(isMindSweep ? "inbox-mind-sweep-primary" : "inbox-process-primary")
+        .modifier(ButtonWidthLimit())
         .padding(.horizontal, 16).padding(.top, 6)
     }
 
@@ -1059,6 +1199,7 @@ private struct InboxSurface: View {
 private struct FocusSurface: View {
     let model: CoreModel
     let palette: AppPalette
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var focusSavedActions: (id: String, label: String, canEarlier: Bool, canLater: Bool)? = nil
     @State private var focusReviewMenuTaskID: String? = nil
 
@@ -1095,9 +1236,10 @@ private struct FocusSurface: View {
                         }
                         .multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(.vertical, 40)
                     }
-                    ForEach(sections.indices, id: \.self) { index in
+                    ForEach(Array(zip(sections.indices, sections.map { $0.text("key") })), id: \.1) { sectionEntry in
+                        let index = sectionEntry.0
                         let section = sections[index]
-                        let key = section.text("key")
+                        let key = sectionEntry.1
                         focusSectionHeader(key: key, title: section.text("title"), count: section.number("total"), first: index == 0, countLabel: section.text("countLabel"))
                         if !section.text("hiddenByAreaLabel").isEmpty {
                             Text(section.text("hiddenByAreaLabel")).rnFont(12).foregroundStyle(palette.secondary)
@@ -1124,7 +1266,7 @@ private struct FocusSurface: View {
                                     let groupID = laterToday ? "focus:schedule:later-today" : rowGroup?.text("id")
                                     let collapsed = groupID.map { (model.collapsedFocusGroups[key] ?? []).contains($0) } ?? false
                                     if !collapsed {
-                                        FocusTaskRow(model: model, row: row, palette: palette, showDetails: model.focusShowDetails, focusHighlight: NativeFocusRowEmphasis.highlights(row: row),
+                                        FocusTaskRow(model: model, row: row, palette: palette, showDetails: model.focusShowDetails, focusHighlight: NativeFocusRowEmphasis.highlights(row: row, sectionKey: key),
                                                      reviewMenuLabel: key == "reviewDue" ? model.focusReviewMenus[row.text("id")]?.objects("options").first?.text("label") ?? "" : "",
                                                      openReviewMenu: { focusReviewMenuTaskID = row.text("id") }).equatable()
                                             .padding(.leading, section.objects("groups").isEmpty ? 0 : 25)
@@ -1309,17 +1451,26 @@ private struct FocusSurface: View {
 
     private func focusGroupHeader(_ group: CoreObject, section: String) -> some View {
         let collapsed = (model.collapsedFocusGroups[section] ?? []).contains(group.text("id"))
+        let description = group.text("description")
         return Button { model.toggleFocusGroup(section: section, id: group.text("id")) } label: {
-            HStack(spacing: 8) {
-                AppIcon(name: "chevron", size: 15).rotationEffect(.degrees(collapsed ? -90 : 0))
-                    .foregroundStyle(palette.secondary).accessibilityHidden(true)
-                Circle().fill(group.flag("muted") ? palette.secondary : palette.einkSafe(group.text("dotColor").isEmpty ? palette.tint : Color(hex: group.text("dotColor"))))
-                    .frame(width: 8, height: 8).accessibilityHidden(true)
-                Text(group.text("title").uppercased()).rnFont(13, .bold).tracking(0.6).foregroundStyle(group.flag("muted") ? palette.secondary : palette.text)
-                    .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
-                Text(String(group.number("count"))).rnFont(12, .semibold).foregroundStyle(palette.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    AppIcon(name: "chevron", size: 15).rotationEffect(.degrees(collapsed ? -90 : 0))
+                        .foregroundStyle(palette.secondary).accessibilityHidden(true)
+                    Circle().fill(group.flag("muted") ? palette.secondary : palette.einkSafe(group.text("dotColor").isEmpty ? palette.tint : Color(hex: group.text("dotColor"))))
+                        .frame(width: 8, height: 8).accessibilityHidden(true)
+                    Text(group.text("title").uppercased()).rnFont(13, .bold).tracking(0.6).foregroundStyle(group.flag("muted") ? palette.secondary : palette.text)
+                        .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                    Text(String(group.number("count"))).rnFont(12, .semibold).foregroundStyle(palette.secondary)
+                }
+                .frame(minHeight: 44)
+                if !description.isEmpty && !collapsed {
+                    Text(description).rnFont(12, .regular).foregroundStyle(palette.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 39)
+                }
             }
-            .frame(minHeight: 44).contentShape(Rectangle())
+            .contentShape(Rectangle())
             .padding(.horizontal, 4).padding(.top, 10).padding(.bottom, 8)
         }
         .buttonStyle(.plain).modifier(ModelDisabled { !model.focusControlsShown })
@@ -1336,15 +1487,7 @@ private struct FocusSurface: View {
                 .accessibilityIdentifier("focus-date")
             HStack(spacing: 8) {
                 Button { model.openFocusPanel("view") } label: {
-                    // Lucide Settings2 paths from RN; license: App/Lucide-LICENSE.
-                    Path { path in
-                        path.move(to: CGPoint(x: 14, y: 17)); path.addLine(to: CGPoint(x: 5, y: 17))
-                        path.move(to: CGPoint(x: 19, y: 7)); path.addLine(to: CGPoint(x: 10, y: 7))
-                        path.addEllipse(in: CGRect(x: 14, y: 14, width: 6, height: 6))
-                        path.addEllipse(in: CGRect(x: 4, y: 4, width: 6, height: 6))
-                    }
-                        .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-                        .frame(width: 24, height: 24).scaleEffect(20.0 / 24).frame(width: 20, height: 20)
+                    Settings2Glyph()
                         .foregroundStyle(controls.object("viewOptions").flag("active") || model.focusShowDetails ? palette.tint : palette.secondary)
                         .frame(width: 44, height: 44)
                         .accessibilityHidden(true)
@@ -1441,7 +1584,7 @@ private struct FocusSurface: View {
                         .overlay(RoundedRectangle(cornerRadius: 10).stroke(
                             project.text("color").isEmpty ? palette.border : palette.einkSafe(Color(hex: project.text("color"))), lineWidth: 1))
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(project.text("title")).rnFont(16, .bold).lineLimit(1)
+                        Text(project.text("title")).rnFont(16, .bold).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                         Text(project.text("statusLabel")).rnFont(12, .semibold).foregroundStyle(palette.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1466,6 +1609,7 @@ private struct AreaOptionRow: View {
     let model: CoreModel
     let palette: AppPalette
     let option: CoreObject
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         let included = option.text("state") == "included"
@@ -1477,7 +1621,7 @@ private struct AreaOptionRow: View {
                     Circle().fill(palette.einkSafe(Color(hex: option.text("color")))).frame(width: 8, height: 8)
                         .accessibilityHidden(true)
                 }
-                Text(option.text("label")).rnFont(15, .semibold).lineLimit(1).strikethrough(excluded)
+                Text(option.text("label")).rnFont(15, .semibold).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1).strikethrough(excluded)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if excluded { AppIcon(name: "x", size: 16) }
                 else if included {
@@ -1689,9 +1833,13 @@ private struct InboxTabBar: View {
     let model: CoreModel
     let palette: AppPalette
     let bottomSafeInset: CGFloat
+    var vertical = false
+    var showSidebar: (() -> Void)?
 
     var body: some View {
-        HStack(spacing: 0) {
+        let axis = vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+        axis {
+            if let showSidebar { SidebarToggle(model: model, palette: palette, action: showSidebar) }
             tab("target", label: model.label("tab.next"), surface: .focus)
             tab("inbox", label: model.label("tab.inbox"), surface: .inbox)
             Button { Task { await model.openCapture() } } label: {
@@ -1702,12 +1850,11 @@ private struct InboxTabBar: View {
                     .offset(y: -4)
                     .frame(maxWidth: .infinity, minHeight: 56).contentShape(Rectangle())
             }
-            .buttonStyle(.plain).modifier(ModelDisabled { !model.ready || model.busyShown || model.retryNeeded || (model.selectedSurface == .inbox && model.inboxSelectionMode)
-                || (model.selectedSurface == .project && model.projectSelectionMode) })
+            .buttonStyle(.plain).modifier(ModelDisabled { !model.captureOffered })
             .accessibilityLabel(model.label("nav.addTask"))
             .accessibilityIdentifier("capture-open")
             quickAccessTab
-            Button { model.endContextsInput(); Task { await model.toggleMore() } } label: {
+            Button { model.endContextsInput(); model.navigate { await $0.toggleMore() } } label: {
                 VStack(spacing: 2) {
                     AppIcon(name: "menu", size: model.morePresented ? 26 : 24).opacity(model.morePresented ? 1 : 0.65)
                         .overlay(alignment: .topTrailing) { menuSyncBadge }
@@ -1722,12 +1869,11 @@ private struct InboxTabBar: View {
             .accessibilityIdentifier("tab-menu")
             .accessibilityAddTraits(model.morePresented ? .isSelected : [])
         }
-        .frame(minHeight: 66)
+        .frame(minHeight: vertical ? nil : 66)
         .disabled(model.unassignedAreaColorActive || model.settingsAreaCreatePresented)
-
-        .padding(.bottom, -min(12, bottomSafeInset))
-        .background(palette.card.ignoresSafeArea(edges: .bottom))
-        .overlay(alignment: .top) { palette.border.frame(height: 0.5) }
+        .padding(.bottom, vertical ? 0 : -min(12, bottomSafeInset))
+        .background { if !vertical { palette.card.ignoresSafeArea(edges: .bottom) } }
+        .overlay(alignment: .top) { if !vertical { palette.border.frame(height: 0.5) } }
     }
 
     @ViewBuilder private var menuSyncBadge: some View {
@@ -1750,7 +1896,7 @@ private struct InboxTabBar: View {
 
     private func tab(_ icon: String, label: String, surface: CoreModel.Surface? = nil) -> some View {
         let selected = surface == model.selectedSurface
-        return Button { if let surface { Task { await model.selectSurface(surface) } } } label: {
+        return Button { if let surface { model.navigate { await $0.selectSurface(surface) } } } label: {
             VStack(spacing: 2) {
                 AppIcon(name: icon, size: selected ? 26 : 24).opacity(selected ? 1 : 0.65)
                 Text(label).rnFont(10, selected ? .bold : .semibold, maxScale: 1.15).lineLimit(1)
@@ -1770,12 +1916,12 @@ private struct InboxTabBar: View {
             || (model.quickAccessView == "calendar" && model.selectedSurface == .calendar)
             || (model.quickAccessView == "board" && model.selectedSurface == .board)
             || (model.quickAccessView == "contexts" && model.selectedSurface == .contexts)
-        return Button { Task {
-            if model.quickAccessView == "review" { await model.openReview() }
-            else if model.quickAccessView == "calendar" { await model.openCalendar() }
-            else if model.quickAccessView == "board" { await model.openBoard() }
-            else if model.quickAccessView == "contexts" { await model.openContexts() }
-            else { await model.openProjects() }
+        return Button { model.navigate {
+            if $0.quickAccessView == "review" { await $0.openReview() }
+            else if $0.quickAccessView == "calendar" { await $0.openCalendar() }
+            else if $0.quickAccessView == "board" { await $0.openBoard() }
+            else if $0.quickAccessView == "contexts" { await $0.openContexts() }
+            else { await $0.openProjects() }
         } } label: {
             VStack(spacing: 2) {
                 quickAccessIcon(selected: selected).opacity(selected ? 1 : 0.65)
@@ -1928,7 +2074,7 @@ private struct FocusTaskRow: View, Equatable {
 
     var body: some View {
         TaskCard(row: row, model: model, palette: palette,
-                 footer: row.text("revealLabel").isEmpty ? row.text("laterTodayLabel") : row.text("revealLabel"),
+                 footer: NativeFocusRowFooter.text(row: row),
                  showDetails: showDetails, showFocusToggle: true, focusHighlight: focusHighlight,
                  onProject: { project in Task { await model.openProject(project) } },
                  onSelectionStart: reviewMenuLabel.isEmpty ? nil : { _ in openReviewMenu() })
@@ -2598,6 +2744,277 @@ private final class TaskRowSwipePanRecognizer: UIPanGestureRecognizer {
     }
 }
 
+private struct EdgeSwipeBackBlockedKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var edgeSwipeBackBlocked: Bool {
+        get { self[EdgeSwipeBackBlockedKey.self] }
+        set { self[EdgeSwipeBackBlockedKey.self] = newValue }
+    }
+}
+
+extension View {
+    func edgeSwipeBack(allowed: @escaping () -> Bool, back: @escaping () async -> Void) -> some View {
+        modifier(EdgeSwipeBack(allowed: allowed, back: back))
+    }
+}
+
+private enum EdgeSwipeBackMath {
+    static func clampedOffset(translationX: CGFloat, isRightToLeft: Bool) -> CGFloat {
+        let away: CGFloat = isRightToLeft ? -1 : 1
+        return away * max(0, away * translationX)
+    }
+
+    static func shouldCommit(translationX: CGFloat, velocityX: CGFloat, width: CGFloat, isRightToLeft: Bool) -> Bool {
+        guard width > 0 else { return false }
+        let away: CGFloat = isRightToLeft ? -1 : 1
+        let distance = away * translationX
+        let speed = away * velocityX
+        return distance > width / 3 || (speed > 500 && distance > 0)
+    }
+}
+
+private struct EdgeSwipeBack: ViewModifier {
+    let allowed: () -> Bool
+    let back: () async -> Void
+    @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.edgeSwipeBackBlocked) private var blocked
+    @State private var offset: CGFloat = 0
+
+    private var isRightToLeft: Bool { layoutDirection == .rightToLeft }
+    private var edge: UIRectEdge { isRightToLeft ? .right : .left }
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.offset(x: offset)
+                .gesture(EdgeSwipeBackPan(edge: edge, allowed: canGoBack,
+                                          changed: { offset = EdgeSwipeBackMath.clampedOffset(translationX: $0, isRightToLeft: isRightToLeft) },
+                                          ended: finish))
+        } else {
+            content
+                .background(EdgeSwipeBackHost(edge: edge, allowed: canGoBack,
+                                              changed: { offset = EdgeSwipeBackMath.clampedOffset(translationX: $0, isRightToLeft: isRightToLeft) },
+                                              ended: finish)
+                    .allowsHitTesting(false))
+                .offset(x: offset)
+        }
+    }
+
+    private func canGoBack() -> Bool { isEnabled && !blocked && allowed() }
+
+    private func finish(_ commit: Bool, width: CGFloat) {
+        let motion: Animation? = reduceMotion ? nil : .easeOut(duration: 0.2)
+        guard commit else {
+            if offset != 0 { withAnimation(motion) { offset = 0 } }
+            return
+        }
+        let away: CGFloat = isRightToLeft ? -1 : 1
+        withAnimation(motion) { offset = away * width }
+        Task { @MainActor in
+            await back()
+            var settle = Transaction()
+            settle.disablesAnimations = true
+            withTransaction(settle) { offset = 0 }
+        }
+    }
+}
+
+@available(iOS 18.0, *)
+private struct EdgeSwipeBackPan: UIGestureRecognizerRepresentable {
+    let edge: UIRectEdge
+    let allowed: () -> Bool
+    let changed: (CGFloat) -> Void
+    let ended: (Bool, CGFloat) -> Void
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator(allowed: allowed) }
+    func makeUIGestureRecognizer(context: Context) -> UIScreenEdgePanGestureRecognizer {
+        let pan = UIScreenEdgePanGestureRecognizer()
+        pan.edges = edge
+        pan.delegate = context.coordinator
+        return pan
+    }
+    func updateUIGestureRecognizer(_ recognizer: UIScreenEdgePanGestureRecognizer, context: Context) {
+        if recognizer.edges != edge { recognizer.edges = edge }
+        context.coordinator.allowed = allowed
+    }
+    func handleUIGestureRecognizerAction(_ recognizer: UIScreenEdgePanGestureRecognizer, context: Context) {
+        let isRightToLeft = edge == .right
+        switch recognizer.state {
+        case .began, .changed:
+            if let translation = context.converter.localTranslation { changed(translation.x) }
+        case .ended:
+            let width = recognizer.view?.bounds.width ?? 0
+            let translationX = recognizer.translation(in: recognizer.view).x
+            let velocityX = recognizer.velocity(in: recognizer.view).x
+            ended(EdgeSwipeBackMath.shouldCommit(translationX: translationX, velocityX: velocityX,
+                                                 width: width, isRightToLeft: isRightToLeft), width)
+        case .cancelled, .failed:
+            ended(false, 0)
+        default:
+            break
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var allowed: () -> Bool
+        init(allowed: @escaping () -> Bool) { self.allowed = allowed }
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool { allowed() }
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            other is UIPanGestureRecognizer && !(other is UIScreenEdgePanGestureRecognizer)
+        }
+    }
+}
+
+private struct EdgeSwipeBackHost: UIViewRepresentable {
+    let edge: UIRectEdge
+    let allowed: () -> Bool
+    let changed: (CGFloat) -> Void
+    let ended: (Bool, CGFloat) -> Void
+
+    func makeUIView(context: Context) -> AnchorView { AnchorView(frame: .zero) }
+    func updateUIView(_ view: AnchorView, context: Context) {
+        view.configure(edge: edge, allowed: allowed, changed: changed, ended: ended)
+    }
+    static func dismantleUIView(_ view: AnchorView, coordinator: ()) { view.detach() }
+
+    final class AnchorView: UIView, UIGestureRecognizerDelegate {
+        private weak var hostView: UIView?
+        private var recognizer: UIScreenEdgePanGestureRecognizer?
+        private var edge: UIRectEdge = .left
+        private var allowed: () -> Bool = { false }
+        private var changed: (CGFloat) -> Void = { _ in }
+        private var ended: (Bool, CGFloat) -> Void = { _, _ in }
+        private var detached = false
+        private var tracking = false
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            isAccessibilityElement = false
+            backgroundColor = .clear
+        }
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        func configure(edge: UIRectEdge, allowed: @escaping () -> Bool,
+                       changed: @escaping (CGFloat) -> Void, ended: @escaping (Bool, CGFloat) -> Void) {
+            detached = false
+            self.edge = edge
+            self.allowed = allowed
+            self.changed = changed
+            self.ended = ended
+            if let existing = recognizer, existing.edges != edge { existing.edges = edge }
+            attachIfNeeded()
+        }
+
+        override func didMoveToSuperview() { super.didMoveToSuperview(); attachIfNeeded() }
+        override func didMoveToWindow() { super.didMoveToWindow(); attachIfNeeded() }
+
+        func detach() {
+            detached = true
+            tracking = false
+            removeRecognizer()
+        }
+
+        private func owningViewController() -> UIViewController? {
+            var responder: UIResponder? = next
+            while let current = responder {
+                if let controller = current as? UIViewController { return controller }
+                responder = current.next
+            }
+            return nil
+        }
+
+        private func resolveHostView() -> UIView? {
+            if let view = owningViewController()?.view { return view }
+            var ancestor = superview
+            var top: UIView?
+            while let candidate = ancestor {
+                if candidate is UIWindow { break }
+                top = candidate
+                ancestor = candidate.superview
+            }
+            return top
+        }
+
+        private func attachIfNeeded() {
+            guard !detached, window != nil, let target = resolveHostView() else {
+                removeRecognizer()
+                return
+            }
+            if hostView === target, let existing = recognizer {
+                if existing.edges != edge { existing.edges = edge }
+                return
+            }
+            removeRecognizer()
+            let pan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            pan.edges = edge
+            pan.delegate = self
+            target.addGestureRecognizer(pan)
+            hostView = target
+            recognizer = pan
+        }
+
+        private func removeRecognizer() {
+            if let pan = recognizer {
+                pan.delegate = nil
+                pan.removeTarget(self, action: nil)
+                pan.view?.removeGestureRecognizer(pan)
+            }
+            recognizer = nil
+            hostView = nil
+        }
+
+        private func canRecognize() -> Bool {
+            !detached && window != nil && owningViewController()?.presentedViewController == nil && allowed()
+        }
+
+        @objc private func handlePan(_ recognizer: UIScreenEdgePanGestureRecognizer) {
+            let view = recognizer.view
+            let rawX = recognizer.translation(in: view).x
+            switch recognizer.state {
+            case .began, .changed:
+                tracking = true
+                changed(rawX)
+            case .ended:
+                guard tracking else { return }
+                tracking = false
+                let width = view?.bounds.width ?? 0
+                let velocityX = recognizer.velocity(in: view).x
+                let commit = EdgeSwipeBackMath.shouldCommit(
+                    translationX: rawX, velocityX: velocityX, width: width, isRightToLeft: edge == .right
+                )
+                ended(commit, width)
+            case .cancelled, .failed:
+                guard tracking else { return }
+                tracking = false
+                ended(false, 0)
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            canRecognize()
+        }
+
+        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === recognizer { return canRecognize() }
+            return super.gestureRecognizerShouldBegin(gestureRecognizer)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            guard canRecognize() else { return false }
+            return other is UIPanGestureRecognizer && !(other is UIScreenEdgePanGestureRecognizer)
+        }
+    }
+}
+
 struct TaskCard: View {
     let row: CoreObject
     let model: CoreModel
@@ -2649,6 +3066,7 @@ struct TaskCard: View {
     @State private var checklistReadTask: Task<Void, Never>?
     @State private var checklistReadID = UUID()
     @FocusState private var checklistInputFocused: Bool
+    @State private var checklistRefocus = false
     private var checklistIdentity: String { model.taskCardPresentationContext + ":" + row.text("id") }
     private var displayedContext: String { listPresentationContext ?? model.taskCardPresentationContext }
     private var hasInlineChecklist: Bool {
@@ -2662,19 +3080,25 @@ struct TaskCard: View {
             && checklistView.text("taskRevision").utf8.elementsEqual(row.text("taskRevision").utf8)
             && model.inlineChecklistEnabled(row, writing: true, surface: listSurface)
     }
+    private var checklistTicksSaving: Bool { model.inlineChecklistTicks[row.text("id")]?.isEmpty == false }
+    private var checklistAcceptsNextTick: Bool {
+        !readOnly && onSelection == nil && !checklistView.isEmpty && !checklistView.flag("readOnly")
+            && model.inlineChecklistNextTickAccepted(row, surface: listSurface)
+    }
     private var meta: CoreObject { row.object("meta") }
     private var swipeCandidate: Bool {
         !readOnly && onSelection == nil && !swipeInteractionDisabled && model.taskRowSwipeRowEligible(row, surface: listSurface)
     }
     private var swipeEnabled: Bool { model.taskRowSwipeActionsAdmitted && swipeCandidate }
-    private var swipeActions: CoreObject { swipeCandidate ? model.taskRowSwipeActions(row) : [:] }
+    private var swipeActions: CoreObject { swipeCandidate ? model.taskRowSwipeActions(row, rowShowsFocusStar: focusStarShown) : [:] }
+    private var focusStarShown: Bool { showFocusToggle && meta.flag("canFocus") && !readOnly && !row.flag("readOnly") }
     private var swipeReadIdentity: String { swipeIdentity(context: listSurface.map { model.taskCardListContext($0) } ?? model.taskCardPresentationContext) }
     private var displayedSwipeIdentity: String { swipeIdentity(context: displayedContext) }
     private func swipeIdentity(context: String) -> String {
         NativeTaskRowSwipeRead.identity(context: context, taskID: row.text("id"),
             taskRevision: row.text("taskRevision"), status: row.text("status"), focusedToday: row.flag("isFocusedToday"),
             selectionMode: onSelection != nil, readOnly: readOnly || row.flag("readOnly"), interactionDisabled: swipeInteractionDisabled,
-            languageGeneration: model.taskRowSwipeLanguageGeneration, ready: model.ready)
+            rowShowsFocusStar: focusStarShown, languageGeneration: model.taskRowSwipeLanguageGeneration, ready: model.ready)
     }
     private var statusColor: Color {
         Color(hex: model.theme.object("status").object(palette.dark ? "dark" : "light").object(row.text("status")).text("text"))
@@ -2717,6 +3141,7 @@ struct TaskCard: View {
                                         else { cancelInlineChecklistRead() }
                                     } label: {
                                         HStack(spacing: 4) {
+                                            Image(systemName: "checklist").font(.system(size: 13)).accessibilityHidden(true)
                                             Text(metadata([part])).rnFont(12, .medium)
                                             Image(systemName: checklistExpanded ? "chevron.up" : "chevron.down").font(.system(size: 10))
                                         }
@@ -2803,9 +3228,9 @@ struct TaskCard: View {
             .frame(minHeight: 44).contentShape(Rectangle())
             if !hideStatusBadge && !meta.text("statusLabel").isEmpty {
                 Button {
-                    openRowStatusMenu(row)
+                    model.withSettledRow(row) { openRowStatusMenu($0) }
                 } label: {
-                    AppIcon(name: "status", size: 20).foregroundStyle(statusColor).frame(width: 44, height: 44).contentShape(Rectangle())
+                    AppIcon(name: statusIconName(row.text("status")), size: 20).foregroundStyle(statusColor).frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).modifier(ModelDisabled { [statusBlocked = row.flag("readOnly") || readOnly || onSelection != nil || statusOptionsTask != nil] in
                     model.busyShown || model.retryNeeded || model.taskStatusMenuPresented || statusBlocked
@@ -2817,11 +3242,13 @@ struct TaskCard: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 10).padding(.horizontal, 16)
+        .modifier(OpenTaskFill(model: model, palette: palette, id: row.text("id"), radius: 14))
         .background(focusHighlight ? palette.focusRowFill(increasedContrast: colorSchemeContrast == .increased) : .clear,
                     in: RoundedRectangle(cornerRadius: 14))
         .background(sequenceAvailable && !focusHighlight ? palette.sequenceCueFill : palette.row, in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(focusHighlight ? palette.tint : sequenceAvailable ? palette.sequenceCueBorder : palette.border,
                                                            lineWidth: focusHighlight ? palette.focusRowBorderWidth(increasedContrast: colorSchemeContrast == .increased) : 1))
+        .modifier(OpenTaskMark(model: model, palette: palette, id: row.text("id"), radius: 14, open: openTask))
         .modifier(TaskRowSwipeTray(host: swipeHost, actions: swipeActions, identity: displayedSwipeIdentity,
             rowID: row.text("id"), palette: palette, enabled: swipeCandidate,
             closeGeneration: swipeCloseGeneration, layoutDirection: hostLayoutDirection, activate: activateSwipe,
@@ -2928,7 +3355,7 @@ struct TaskCard: View {
         .onChange(of: displayedContext + ":" + row.text("id")) { _ in resetInlineChecklist(); retireDefaultStatusMenu() }
         .onChange(of: InlineChecklistRevision(row: row)) { current in
             retireDefaultStatusMenu()
-            checklistView = [:]
+            if checklistInputFocused { checklistRefocus = true }
             if checklistExpanded { loadInlineChecklist(displayed: current.row) }
         }
         .onChange(of: onSelection != nil) { selecting in
@@ -2948,11 +3375,16 @@ struct TaskCard: View {
 
     private func activateSwipe(_ action: CoreObject, identity: String) {
         if model.heldWhileBusy({ activateSwipe(action, identity: identity) }) { return }
-        let displayed = row, actions = swipeActions
+        if model.heldForOpenTask(reopeningFirst: true, { model in performSwipe(action, displayed: model.settledRow(row)) }) { return }
+        let actions = swipeActions
         guard identity == swipeReadIdentity, swipeEnabled, action.flag("enabled"),
               (actions.objects("swipeRight") + actions.objects("swipeLeft")).contains(where: {
                   NSDictionary(dictionary: $0).isEqual(to: action)
               }) else { return }
+        performSwipe(action, displayed: row)
+    }
+
+    private func performSwipe(_ action: CoreObject, displayed: CoreObject) {
         guard let activation = model.captureTaskRowSwipeActivation(displayed) else { return }
         swipeCloseGeneration += 1
         if action.text("id") == "organize" {
@@ -3007,11 +3439,11 @@ struct TaskCard: View {
                     model.taskStatusMenuPresented = false
                 }
             }
-        } else { readDefaultStatusOptions() }
+        } else { readDefaultStatusOptions(displayed) }
     }
 
-    private func readDefaultStatusOptions() {
-        let displayed = row, identity = checklistIdentity, readID = UUID()
+    private func readDefaultStatusOptions(_ displayed: CoreObject) {
+        let identity = checklistIdentity, readID = UUID()
         defaultStatusReadID = readID; defaultStatusMenu = true
         statusRow = displayed; statusOptions = [:]; checklistMoveEntry = [:]
         statusOptionsTask = Task {
@@ -3077,15 +3509,15 @@ struct TaskCard: View {
 
     private var inlineChecklistContent: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(checklistSection.objects("items").map { InlineChecklistEntry(value: $0) }) { item in
+            ForEach(NativeChecklistHideDone.visible(checklistSection.objects("items"), hideDone: model.checklistHideDone).map { InlineChecklistEntry(value: $0) }) { item in
                 let entry = item.value
+                let completed = model.inlineChecklistTicks[row.text("id")]?.completed(entry.text("id")) ?? entry.flag("completed")
                 Button {
                     beforeAction?(); checklistInputFocused = false
-                    let displayed = row, view = checklistView
-                    Task { await model.submitInlineChecklist(displayed, view: view, itemID: entry.text("id"), completed: !entry.flag("completed")) }
+                    model.queueInlineChecklistTick(entry.text("id"), completed: !completed, taskID: row.text("id"))
                 } label: {
                     HStack(alignment: .top, spacing: 8) {
-                        NativeMarkdownChecklistMarker(bullet: false, completed: entry.flag("completed"), palette: palette)
+                        NativeMarkdownChecklistMarker(bullet: false, completed: completed, palette: palette)
                             .frame(width: 44, height: 44)
                         Text(NativeMarkdownInline.attributedText(entry.objects("inline"), labels: checklistView.object("markdownLabels"), palette: palette))
                             .rnFont(14).fixedSize(horizontal: false, vertical: true)
@@ -3093,13 +3525,21 @@ struct TaskCard: View {
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).disabled(!checklistWritable)
+                .buttonStyle(.plain)
+                .transformEnvironment(\.isEnabled) { enabled in
+                    enabled = checklistTicksSaving ? checklistAcceptsNextTick : enabled && checklistWritable
+                }
                 .accessibilityLabel(entry.text("title"))
-                .accessibilityValue(model.label(entry.flag("completed") ? "common.done" : "status.active"))
-                .accessibilityAddTraits(entry.flag("completed") ? .isSelected : [])
+                .accessibilityValue(model.label(completed ? "status.done" : "status.active"))
+                .accessibilityAddTraits(completed ? .isSelected : [])
                 .accessibilityIdentifier("task-inline-checklist-toggle-" + row.text("id") + "-" + entry.text("id"))
             }
-            if checklistReadTask != nil {
+            if !checklistSection.objects("items").isEmpty {
+                ChecklistDoneToggle(model: model, palette: palette,
+                                    done: meta.objects("parts").first { $0.text("kind") == "checklist" }?.number("completed") ?? 0,
+                                    size: 11, identifier: "task-inline-checklist-hide-done-" + row.text("id"))
+            }
+            if checklistReadTask != nil && checklistView.isEmpty {
                 Text(model.label("common.loading")).rnFont(14).foregroundStyle(palette.secondary)
             }
             if let checklistError {
@@ -3116,21 +3556,19 @@ struct TaskCard: View {
             }
             if !readOnly && !row.flag("readOnly") && !checklistView.flag("readOnly"), !checklistSection.object("add").isEmpty {
                 let add = checklistSection.object("add")
-                HStack(spacing: 8) {
-                    TextField(add.text("placeholder"), text: $checklistInput)
-                        .rnFont(16).padding(12).frame(minHeight: 44)
-                        .background(palette.input, in: RoundedRectangle(cornerRadius: 10))
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border, lineWidth: 1))
-                        .focused($checklistInputFocused).submitLabel(.done)
-                        .onSubmit { submitInlineChecklistInput() }
-                        .accessibilityLabel(add.text("label"))
-                        .accessibilityIdentifier("task-inline-checklist-input-" + row.text("id"))
-                    Button(add.text("label")) { submitInlineChecklistInput() }
-                        .buttonStyle(.plain).frame(minWidth: 44, minHeight: 44)
-                        .disabled(checklistInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .accessibilityIdentifier("task-inline-checklist-add-" + row.text("id"))
-                }
-                .disabled(!checklistWritable)
+                TextField("+ " + add.text("label"), text: ReturnKeySubmit.binding(
+                    get: { checklistInput }, set: { checklistInput = $0 }, submit: submitInlineChecklistInput), axis: .vertical)
+                    .rnFont(14).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .focused($checklistInputFocused).submitLabel(.done)
+                    .accessibilityLabel(add.text("label"))
+                    .onChange(of: checklistInputFocused) { focused in if focused { checklistRefocus = false } }
+                    .onAppear {
+                        showRefusedChecklistItem()
+                        if checklistRefocus { Task { checklistInputFocused = true } }
+                    }
+                    .onChange(of: model.inlineChecklistQueues[row.text("id")]?.refused) { showRefusedChecklistItem() }
+                    .accessibilityIdentifier("task-inline-checklist-input-" + row.text("id"))
+                    .disabled(!checklistWritable && !checklistInputFocused && !checklistRefocus)
             }
         }
         .padding(.top, 4)
@@ -3143,13 +3581,18 @@ struct TaskCard: View {
     }
 
     private func submitInlineChecklistInput() {
-        guard checklistWritable, !checklistInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        beforeAction?(); checklistInputFocused = false
-        let displayed = row, view = checklistView, input = checklistInput, identity = checklistIdentity
-        Task {
-            let accepted = await model.submitInlineChecklist(displayed, view: view, title: input)
-            if accepted && identity == checklistIdentity && checklistInput == input { checklistInput = "" }
-        }
+        let typed = checklistInput
+        guard !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        checklistRefocus = true
+        beforeAction?()
+        checklistInput = ""
+        model.queueInlineChecklistItem(typed, taskID: row.text("id"))
+        showRefusedChecklistItem()
+        Task { checklistInputFocused = true }
+    }
+
+    private func showRefusedChecklistItem() {
+        checklistInput = model.inlineChecklistField(checklistInput, taskID: row.text("id"))
     }
 
     private func loadInlineChecklist(more: Bool = false, displayed current: CoreObject? = nil) {
@@ -3163,9 +3606,10 @@ struct TaskCard: View {
                 let view = try await model.readInlineChecklist(displayed, context: context, previous: previous)
                 guard !Task.isCancelled, checklistReadID == readID, checklistExpanded, identity == checklistIdentity else { return }
                 checklistView = view
+                model.inlineChecklistShown(taskID: row.text("id"))
             } catch is CancellationError {} catch {
                 guard !Task.isCancelled, checklistReadID == readID, checklistExpanded, identity == checklistIdentity else { return }
-                checklistError = error.localizedDescription
+                checklistError = model.userMessage(error)
             }
         }
     }
@@ -3176,7 +3620,7 @@ struct TaskCard: View {
 
     private func resetInlineChecklist() {
         cancelInlineChecklistRead(); checklistExpanded = false; checklistView = [:]
-        checklistInput = ""; checklistError = nil; checklistInputFocused = false
+        checklistInput = ""; checklistError = nil; checklistInputFocused = false; checklistRefocus = false
     }
 
     private var selectionPressJustStarted: Bool { Date().timeIntervalSince(selectionPressStartedAt) < 1.5 }
@@ -3211,7 +3655,7 @@ struct TaskCard: View {
             } else { return .discarded }
             return .handled
         }
-        if let scheme = url.scheme?.lowercased(), ["upnote", "obsidian"].contains(scheme),
+        if let scheme = url.scheme?.lowercased(), NativeMarkdownLinkURL.appSchemes.contains(scheme),
            let original = NativeMarkdownLinkURL.originalHref(url, runs: meta.object("description").objects("inline")) {
             Task {
                 await NativeNoteAppLink.open(original, surface: "markdown", admission: { model.workspaceAdmissionsOpen }) { opened in
@@ -3221,7 +3665,7 @@ struct TaskCard: View {
             }
             return .handled
         }
-        return ["http", "https", "mailto", "tel"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
+        return NativeMarkdownLinkURL.systemSchemes.contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
     }
 
     private var focusBlockedReason: String {
@@ -3235,6 +3679,7 @@ struct TaskCard: View {
                 .frame(maxWidth: .infinity, alignment: .leading).layoutPriority(1)
                 .frame(minHeight: 44).contentShape(Rectangle()).onTapGesture { openTask() }
                 .accessibilityIdentifier("task-title-" + row.text("id"))
+                .modifier(OpenTaskTrait(model: model, id: row.text("id")))
                 .accessibilityAction { openTask() }
             if !showDetails && !meta.text("descriptionPreview").isEmpty {
                 Image(systemName: "text.alignleft").font(.system(size: 12)).foregroundStyle(palette.secondary)
@@ -3246,10 +3691,10 @@ struct TaskCard: View {
                     .accessibilityLabel(model.label("taskEdit.recurrenceLabel")).accessibilityValue(recurrence.text("text"))
                     .accessibilityIdentifier("task-recurrence-cue-" + row.text("id"))
             }
-            if showFocusToggle, meta.flag("canFocus"), !readOnly, !row.flag("readOnly") {
+            if focusStarShown {
                 Button {
                     beforeAction?()
-                    Task { await model.setTaskFocus(row) }
+                    model.withSettledRow(row) { settled in Task { await model.setTaskFocus(settled) } }
                 } label: {
                     AppFocusStar(focused: row.flag("isFocusedToday"), palette: palette, size: 20)
                         .frame(width: 44, height: 44).contentShape(Rectangle())
@@ -3397,12 +3842,13 @@ private struct FocusOrderItem: Identifiable {
 private struct ReferenceProjectNextActionPrompt: View {
     let model: CoreModel
     let palette: AppPalette
+    @Environment(\.windowLayout) private var windowLayout
     private let prefix = "reference-project-next-action"
     private var options: CoreObject { model.referenceProjectNextActionOptions }
 
     var body: some View {
         GeometryReader { geometry in
-            ZStack(alignment: .bottom) {
+            ZStack(alignment: windowLayout.panelAlignment) {
                 Color.black.opacity(0.35).ignoresSafeArea()
                     .onTapGesture { model.dismissReferenceProjectNextAction() }
                     .accessibilityHidden(true)
@@ -3483,7 +3929,7 @@ private struct ReferenceProjectNextActionPrompt: View {
                     .disabled(model.busy || model.referenceProjectNextActionPending).accessibilityIdentifier(prefix + "-skip")
                 }
                 .rnFont(14).padding(16)
-                .frame(maxWidth: 860, maxHeight: geometry.size.height * 0.94, alignment: .topLeading)
+                .frame(maxWidth: windowLayout.panelWidth, maxHeight: geometry.size.height * 0.94, alignment: .topLeading)
                 .background(palette.card, in: RoundedRectangle(cornerRadius: 20))
                 .overlay(RoundedRectangle(cornerRadius: 20).stroke(palette.border)
                     .allowsHitTesting(false).accessibilityHidden(true))
@@ -4105,6 +4551,7 @@ private struct InboxBulkOrganizeDialog: View {
                 }), displayedComponents: .date)
                     .datePickerStyle(.graphical).labelsHidden().disabled(locked)
                     .accessibilityIdentifier(prefix + "-" + field + "-picker")
+                    .persianCalendar(firstWeekday: model.persianCalendarFirstWeekday)
                 Button { dateField = nil } label: { Text(part.text("doneText")).frame(minHeight: 44).contentShape(Rectangle()) }
                     .buttonStyle(.plain).disabled(locked).accessibilityLabel(part.text("doneLabel"))
                     .accessibilityIdentifier(prefix + "-" + field + "-done")
@@ -4245,5 +4692,18 @@ private struct TaskChecklistMoveDialog: View {
     private func cancel() {
         guard !frozen else { return }
         searchFocused = false; model.cancelTaskChecklistMove()
+    }
+}
+struct Settings2Glyph: View {
+    var body: some View {
+        // Lucide Settings2 paths from RN; license: App/Lucide-LICENSE.
+        Path { path in
+            path.move(to: CGPoint(x: 14, y: 17)); path.addLine(to: CGPoint(x: 5, y: 17))
+            path.move(to: CGPoint(x: 19, y: 7)); path.addLine(to: CGPoint(x: 10, y: 7))
+            path.addEllipse(in: CGRect(x: 14, y: 14, width: 6, height: 6))
+            path.addEllipse(in: CGRect(x: 4, y: 4, width: 6, height: 6))
+        }
+            .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+            .frame(width: 24, height: 24).scaleEffect(20.0 / 24).frame(width: 20, height: 20)
     }
 }

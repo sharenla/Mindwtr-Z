@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkForUpdates,
+  compareVersions,
   findPortableZipAsset,
   getFlatpakInstallChannel,
   MS_STORE_UPDATES_URL,
@@ -495,5 +496,168 @@ describe("update-service channel selection", () => {
         String(call[0]).includes("releases.atom"),
       ),
     ).toBe(false);
+  });
+});
+
+describe("release candidate update checks", () => {
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const serveLatest = (githubTag: string, homebrewVersion?: string) => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (homebrewVersion && url.includes("formulae.brew.sh/api/cask/mindwtr.json")) {
+        return jsonResponse({ version: homebrewVersion });
+      }
+      if (url.includes("api.github.com/repos/dongdongbh/Mindwtr/releases/latest")) {
+        return jsonResponse({
+          tag_name: githubTag,
+          html_url: `https://github.com/dongdongbh/Mindwtr/releases/tag/${githubTag}`,
+          body: "notes",
+          assets: [],
+        });
+      }
+      return jsonResponse({}, 404);
+    }) as unknown as typeof fetch;
+  };
+
+  it("ranks a stable release above its own release candidates", () => {
+    expect(compareVersions("1.4.1", "1.4.1-rc.1")).toBe(1);
+    expect(compareVersions("v1.4.1-rc.1", "1.4.1")).toBe(-1);
+    expect(compareVersions("1.4.1-rc.10", "1.4.1-rc.2")).toBe(1);
+    expect(compareVersions("1.4.0", "1.4.1-rc.1")).toBe(-1);
+    expect(compareVersions("1.4.1", "1.4.1")).toBe(0);
+  });
+
+  it("offers the stable release to a release candidate build of the same version", async () => {
+    serveLatest("v1.4.1");
+
+    const result = await checkForUpdates("v1.4.1-rc.1", { installSource: "github-release" });
+
+    expect(result.hasUpdate).toBe(true);
+    expect(result.currentVersion).toBe("1.4.1-rc.1");
+    expect(result.latestVersion).toBe("1.4.1");
+  });
+
+  it("keeps a build without a release tag on the plain version comparison", async () => {
+    serveLatest("v1.4.1");
+
+    const result = await checkForUpdates("1.4.1", { installSource: "github-release" });
+
+    expect(result.hasUpdate).toBe(false);
+    expect(result.currentVersion).toBe("1.4.1");
+  });
+
+  it("ignores release candidate tags in the rate-limited releases feed", async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("api.github.com/repos/dongdongbh/Mindwtr/releases/latest")) {
+        return jsonResponse({ message: "rate limited" }, 403);
+      }
+      if (url.includes("releases.atom")) return atomResponse(["v1.4.1-rc.1", "v1.4.0"]);
+      return jsonResponse({}, 404);
+    }) as unknown as typeof fetch;
+
+    const candidate = await checkForUpdates("v1.4.1-rc.1", { installSource: "github-release" });
+    expect(candidate.hasUpdate).toBe(false);
+    expect(candidate.latestVersion).toBe("1.4.0");
+
+    const stable = await checkForUpdates("1.4.0", { installSource: "github-release" });
+    expect(stable.hasUpdate).toBe(false);
+  });
+
+  it.each(["flatpak", "snap"] as const)("leaves %s store installs on their own version rule", async (installSource) => {
+    serveLatest("v1.4.1");
+
+    const result = await checkForUpdates("1.4.1-rc.1", { installSource });
+
+    expect(result.hasUpdate).toBe(false);
+    expect(result.currentVersion).toBe("1.4.1");
+  });
+
+  it("leaves package manager channels on their own version rule", async () => {
+    serveLatest("v1.4.1", "1.4.1");
+
+    const result = await checkForUpdates("1.4.1-rc.1", { installSource: "homebrew" });
+
+    expect(result.hasUpdate).toBe(false);
+    expect(result.currentVersion).toBe("1.4.1");
+  });
+});
+
+describe("update download checksum", () => {
+  const base = "https://github.com/dongdongbh/Mindwtr/releases/download/v1.4.1";
+  const installer = "mindwtr_1.4.1_x64-setup.exe";
+  const digest = "c".repeat(64);
+  const assets = [
+    { name: installer, url: `${base}/${installer}` },
+    { name: `${installer}.sig`, url: `${base}/${installer}.sig` },
+    { name: "SHA256SUMS", url: `${base}/SHA256SUMS` },
+    { name: "SHA256SUMS.asc", url: `${base}/SHA256SUMS.asc` },
+  ];
+  const nativeFetch = vi.fn<(url: string) => Promise<Response>>();
+  const invoke = vi.fn<(command: string, args: unknown) => Promise<unknown>>();
+  const blockedPageFetch = vi.fn(async () => {
+    throw new TypeError("Failed to fetch");
+  });
+
+  const download = async (manifest: string) => {
+    nativeFetch.mockImplementation(async (url) =>
+      url === `${base}/SHA256SUMS`
+        ? new Response(manifest)
+        : new Response("", { status: 404 }),
+    );
+    vi.resetModules();
+    vi.doMock("./runtime", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("./runtime")>()),
+      isTauriRuntime: () => true,
+      isFlatpakRuntime: () => false,
+    }));
+    vi.doMock("@tauri-apps/plugin-http", () => ({ fetch: nativeFetch }));
+    vi.doMock("./tauri-invoke", () => ({ invokeNative: invoke }));
+    const service = await import("./update-service");
+    return service.downloadCheckedUpdate(`${base}/${installer}`, assets);
+  };
+
+  beforeEach(() => {
+    nativeFetch.mockReset();
+    invoke.mockReset();
+    blockedPageFetch.mockClear();
+    globalThis.fetch = blockedPageFetch as unknown as typeof fetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    vi.doUnmock("./runtime");
+    vi.doUnmock("@tauri-apps/plugin-http");
+    vi.doUnmock("./tauri-invoke");
+    vi.resetModules();
+  });
+
+  it("downloads and checks through the native client, because a page cannot read GitHub release files", async () => {
+    invoke.mockResolvedValue("/home/me/Downloads/mindwtr.exe");
+
+    await expect(
+      download(`${"0".repeat(64)}  ${installer}.sig\n${digest}  ${installer}\n`),
+    ).resolves.toEqual({ outcome: "verified", path: "/home/me/Downloads/mindwtr.exe" });
+    expect(invoke).toHaveBeenCalledWith("download_checked_update", {
+      url: `${base}/${installer}`,
+      sha256: digest,
+    });
+    expect(blockedPageFetch).not.toHaveBeenCalled();
+  });
+
+  it("reports a file that differs from its SHA256SUMS line", async () => {
+    invoke.mockResolvedValue(null);
+
+    await expect(download(`${digest}  ${installer}\n`)).resolves.toEqual({ outcome: "mismatch" });
+  });
+
+  it("downloads nothing when SHA256SUMS has no line for the file", async () => {
+    await expect(download(`${"b".repeat(64)}  ${installer}.sig\n`)).resolves.toEqual({
+      outcome: "unavailable",
+    });
+    expect(invoke).not.toHaveBeenCalled();
   });
 });

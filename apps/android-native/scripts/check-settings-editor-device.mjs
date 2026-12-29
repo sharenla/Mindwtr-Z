@@ -71,7 +71,7 @@ const core = (mode, db = pullDatabase()) => JSON.parse(execFileSync('bun', ['-e'
         get: async (sql, params = []) => db.query(sql).get(...params) ?? undefined,
         exec: async (sql) => { db.exec(sql); },
     }));
-    const host = createNativeHostContract();
+    const host = createNativeHostContract({ syncSettings: { platform: { os: 'android', isFossBuild: false } } });
     // The phone's locale, as the app passes it: core's "System default (…)" labels name what it resolves to.
     const locale = process.env.CHECK_LOCALE || null;
     if (!(await host.setLanguage({ storedLanguage: 'en', systemLocale: locale })).ok) throw new Error('language');
@@ -449,11 +449,12 @@ try {
     nodes = await openSettings(english, 'gtd', 'gtd');
     const originalLimit = seen.gtd.limit.find((option) => option.selected) ?? fail('core shows no Focus task limit');
     const otherLimit = seen.gtd.limit.find((option) => !option.selected);
+    const revealLimit = (limit) => device.revealNode((current) => withDescription(current, limit.label), `the Focus task limit ${limit.label}`);
     saves = commands('gtdSetting');
-    await tapExpecting(withDescription(nodes, otherLimit.label) ?? fail(`no limit ${otherLimit.label}`), (current) => isOn(withDescription(current, otherLimit.label)), 'the new limit');
+    await tapExpecting(await revealLimit(otherLimit), (current) => isOn(withDescription(current, otherLimit.label)), 'the new limit');
     undo.push({ name: `Focus task limit ${originalLimit.label}`, run: async () => {
         nodes = await openSettings(english, 'gtd', 'gtd');
-        await tapExpecting(withDescription(nodes, originalLimit.label), (current) => isOn(withDescription(current, originalLimit.label)), 'the original limit');
+        await tapExpecting(await revealLimit(originalLimit), (current) => isOn(withDescription(current, originalLimit.label)), 'the original limit');
     } });
     await waitFor('the limit\'s write', () => commands('gtdSetting') === saves + 1, 15_000);
     check(core('views').settings.focusTaskLimit === otherLimit.value, `(e) the Focus task limit ${otherLimit.label} is stored once`);
@@ -461,7 +462,7 @@ try {
     nodes = await killAndRelaunch(onSettings('gtd'), 'the GTD screen after process death');
     check(nodes.some((node) => node.text === seen.gtd.title), '(e) rotation and process death keep Settings › GTD open');
     saves = commands('gtdSetting');
-    await tapExpecting(withDescription(nodes, originalLimit.label), (current) => isOn(withDescription(current, originalLimit.label)), 'the original limit');
+    await tapExpecting(await revealLimit(originalLimit), (current) => isOn(withDescription(current, originalLimit.label)), 'the original limit');
     await waitFor('the limit back', () => commands('gtdSetting') === saves + 1, 15_000);
     undo.pop();
 
@@ -472,25 +473,23 @@ try {
     await tapExpecting(withDescription(nodes, english.tiles.history) ?? fail('no History'), (current) => Boolean(tagged(current, 'menu-screen')), 'History');
 
     const row = await device.revealNode((current) => current.find((node) => node.text === names.task), `${names.task} in History's Done`);
-    const inView = (current) => inEditor(current) && Boolean(tagged(current, 'task-view')) && isOn(withDescription(current, en['markdown.preview']));
-    nodes = await tapExpecting(row, inView, 'the editor on its View tab');
-    check(true, '(f) the Done task opens on the View tab (RN\'s defaultEditTab "view")');
-    await rotateKeeps(inView, 'the View tab');
-    nodes = await killAndRelaunch(inView, 'the View tab after process death');
-    check(true, '(f) rotation and process death keep the editor on its View tab');
+    const inView = (current) => inEditor(current) && Boolean(tagged(current, 'task-screen'));
+    nodes = await tapExpecting(row, inView, 'the task screen');
+    check(true, '(f) the Done task opens on the task screen');
+    await rotateKeeps(inView, 'the task screen');
+    nodes = await killAndRelaunch(inView, 'the task screen after process death');
+    check(true, '(f) rotation and process death keep the task screen');
+    const checklistEditor = async (ready, what) => {
+        const { node: pencil } = await revealTagged('task-checklist-edit', 'the checklist edit button');
+        return tapExpecting(pencil, (current) => Boolean(tagged(current, ready)), what);
+    };
 
 
     const before = core('views').task;
     const first = (current) => withDescription(current, names.items[0]);
     nodes = await waitFor('the first item', (current) => first(current)?.checked === 'true', 20_000);
     nodes = await tapExpecting(first(nodes), (current) => first(current)?.checked === 'false', 'the first item opened');
-    nodes = await tapExpecting(withDescription(nodes, en['markdown.edit']) ?? fail('no Edit tab'), (current) => inEditor(current) && isOn(withDescription(current, en['markdown.edit'])), 'the Form tab');
-    const section = before.section ?? fail('the checklist field is hidden in this editor layout');
-    if (section.titleKey && !section.open) {
-        let found = await screen();
-        for (let step = 0; step < 10 && !withDescription(found, en[section.titleKey]); step += 1) found = await device.swipe(found, 'down');
-        await tapExpecting(withDescription(found, en[section.titleKey]) ?? fail(`no ${en[section.titleKey]} section`), (current) => Boolean(tagged(current, 'checklist-add-item')), 'the checklist field');
-    }
+    await checklistEditor('checklist-add-item', 'the checklist editor');
     const { node: add } = await revealTagged('checklist-add-item', 'Add item');
     nodes = await tapExpecting(add, (current) => current.some((item) => (item['resource-id'] ?? '').endsWith('checklist-item-input') && item.text === ''), 'a new empty item');
     await device.focusAtEnd(nodes.find((item) => (item['resource-id'] ?? '').endsWith('checklist-item-input') && item.text === ''));
@@ -514,18 +513,10 @@ try {
     const result = (current) => current.find((node) => (node['resource-id'] ?? '').endsWith('search-result') && (node['content-desc'] || node.text) === names.task);
     nodes = await waitFor('the task in the results', (current) => Boolean(result(current)), 20_000);
     await hideKeyboard();
-    nodes = await tapExpecting(result(await screen()), (current) => inEditor(current) && Boolean(withDescription(current, en['markdown.edit'])), 'the editor');
-
-    if (!isOn(withDescription(nodes, en['markdown.edit']))) {
-        nodes = await tapExpecting(withDescription(nodes, en['markdown.edit']), (current) => isOn(withDescription(current, en['markdown.edit'])), 'the Form tab');
-    }
-    if (section.titleKey && !section.open) {
-        let found = await screen();
-        for (let step = 0; step < 10 && !withDescription(found, en[section.titleKey]); step += 1) found = await device.swipe(found, 'down');
-        await tapExpecting(withDescription(found, en[section.titleKey]) ?? fail(`no ${en[section.titleKey]} section`), (current) => Boolean(tagged(current, 'checklist-add-item')), 'the checklist field');
-    }
+    nodes = await tapExpecting(result(await screen()), inView, 'the task screen');
+    await checklistEditor('checklist-reset', 'the checklist editor');
     const { node: reset } = await revealTagged('checklist-reset', 'Reset checklist');
-    check(reset['content-desc'] === en['taskEdit.resetChecklist'], `(h) the Form tab offers core's "${en['taskEdit.resetChecklist']}"`);
+    check(reset['content-desc'] === en['taskEdit.resetChecklist'], `(h) the checklist editor offers core's "${en['taskEdit.resetChecklist']}"`);
     const resets = commands('resetChecklist');
     const second = (current) => withDescription(current, names.items[1]);
     nodes = await tapExpecting(reset, (current) => second(current)?.checked === 'false', 'every item open');
@@ -535,8 +526,9 @@ try {
     await sleep(1000);
 
 
-    nodes = await tapExpecting(withDescription(await screen(), en['markdown.preview']) ?? fail('no View tab'), inView, 'the View tab');
-    const { node: pendingBox } = await revealTagged('view-checklist-add', 'the View tab add box');
+    const { node: checklistDone } = await revealTagged('task-checklist-done', 'the checklist editor\'s Done');
+    await tapExpecting(checklistDone, (current) => Boolean(tagged(current, 'view-checklist-add')), 'the checklist at rest');
+    const { node: pendingBox } = await revealTagged('view-checklist-add', 'the + Add Item line');
     await device.focusAtEnd(pendingBox);
     requireAppFront();
     sh(`input text '${names.pending}'`);
@@ -545,7 +537,7 @@ try {
     nodes = await tapExpecting(withDescription(await screen(), en['common.close']) ?? fail('no Close'),
         (current) => Boolean(button(current, en['common.discard'])), 'the discard question');
     check(nodes.some((node) => node.text === en['taskEdit.discardChanges']), '(i) Close with typed add-box text asks before it drops it');
-    nodes = await tapExpecting(button(nodes, en['common.cancel']) ?? fail('no Cancel'), (current) => inView(current) && !button(current, en['common.discard']), 'the View tab again');
+    nodes = await tapExpecting(button(nodes, en['common.cancel']) ?? fail('no Cancel'), (current) => inView(current) && !button(current, en['common.discard']), 'the task screen again');
     check(tagged(nodes, 'view-checklist-add')?.text === names.pending, '(i) Cancel keeps the typed text in the add box');
     const pendingSaves = commands('saveTaskDraft');
     await tapExpecting(withDescription(await screen(), en['common.save']) ?? (await screen()).find((node) => node.text === en['common.save']) ?? fail('no Save'), (current) => !inEditor(current), 'the editor to close');

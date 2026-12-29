@@ -102,6 +102,9 @@ android {
             buildConfigField("boolean", "RN_STORAGE", "true")
             buildConfigField("String", "ANALYTICS_HEARTBEAT_URL", quoted(rnHeartbeatUrl))
             buildConfigField("boolean", "DONATION_PROMPT", rnDonationPrompt.toString())
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             launcherIdentity()
         }
 
@@ -119,9 +122,7 @@ android {
             signingConfig = signingConfigs.getByName("debug")
 
             buildConfigField("boolean", "RN_STORAGE", "false")
-            isMinifyEnabled = true
             isProfileable = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
             buildConfigField("String", "ANALYTICS_HEARTBEAT_URL", "\"\"")
             buildConfigField("boolean", "DONATION_PROMPT", "false")
             launcherIdentity()
@@ -132,6 +133,7 @@ android {
             initWith(getByName("benchmark"))
             isDebuggable = true
             isMinifyEnabled = false
+            isShrinkResources = false
             launcherIdentity()
         }
 
@@ -154,8 +156,17 @@ android {
             dimension = "channel"
             buildConfigField("boolean", "FOSS", "true")
             buildConfigField("String", "DROPBOX_APP_KEY", "\"\"")
+            proguardFile("proguard-foss.pro")
 
             buildConfigField("String", "ANALYTICS_HEARTBEAT_CHANNEL", quoted(rnHeartbeatChannel ?: if (rnHeartbeatUrl.isNotEmpty()) "fdroid" else ""))
+        }
+    }
+
+
+    lint {
+        if (providers.gradleProperty("newApiGate").isPresent) {
+            checkOnly += "NewApi"
+            checkDependencies = true
         }
     }
 
@@ -367,6 +378,8 @@ val buildShortcuts by tasks.registering(Exec::class) {
     inputs.files(
         workingDir.resolve("apps/mobile/plugins/android-app-shortcuts.js"),
         workingDir.resolve("apps/android-native/scripts/build-shortcuts.mjs"),
+        workingDir.resolve("apps/android-native/scripts/os-strings.mjs"),
+        workingDir.resolve("apps/android-native/scripts/os-strings.generated.json"),
     )
     inputs.property("urlSchemes", urlSchemes.toString())
     inputs.property("packages", packages.toString())
@@ -383,6 +396,8 @@ val buildWidgets by tasks.registering(Exec::class) {
         workingDir.resolve("apps/mobile/app.json"),
         fileTree(workingDir.resolve("apps/mobile/assets/images")) { include("widget-*.png") },
         workingDir.resolve("apps/android-native/scripts/build-widgets.mjs"),
+        workingDir.resolve("apps/android-native/scripts/os-strings.mjs"),
+        workingDir.resolve("apps/android-native/scripts/os-strings.generated.json"),
     )
     inputs.property("packages", packages.toString())
     inputs.property("launcherLabels", launcherLabels.toString())

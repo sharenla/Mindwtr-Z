@@ -1,3 +1,4 @@
+import { matchesSavedJournal } from './saved-journal-match';
 import {
     planAppDataTaskUpdate,
     planTaskUpdateEffects,
@@ -28,7 +29,7 @@ import { settingsWithPurgedParentAttachmentDeletes } from './attachment-cleanup'
 import type { StorageAdapter, TaskQueryOptions } from './storage';
 import { taskMatchesQuery } from './task-query';
 import type { PreparedAreaAuthority, PreparedBoardMove, PreparedCalendarCreate, PreparedCalendarTask, PreparedChecklistEffect, PreparedChecklistWriteOptions, PreparedFocusOrder, PreparedInboxEffect, PreparedTaskEdit, PreparedTaskEditResult, PreparedTaskFocus, PreparedTaskPromotion, PreparedTaskToSection, StoreActionResult, TaskFocusWitnessRow, TaskStore } from './store-types';
-import { buildFocusControlsModel, canReorderFocusTasks, mergeFocusReorderIds } from './focus-controls';
+import { buildFocusControlsModel, canReorderFocusTasks, mergeFocusReorderIds, withSyncedFocusSort } from './focus-controls';
 import {
     applyTaskProjectReactivationTransition,
     applyTaskUpdates,
@@ -55,6 +56,7 @@ import {
     isTaskCancelled,
     isTaskFinished,
     normalizeCancellationTimestamp,
+    resolveWaitingSince,
 } from './task-status';
 import { beginNotifyProfile, endNotifyProfile, type NotifyProfile } from './store-notify-profiler';
 import { generateUUID as uuidv4 } from './uuid';
@@ -354,7 +356,7 @@ export const focusOrderEffect = (scope: PreparedFocusOrder['scope'], ids: readon
 };
 
 const currentFocusOrder = (state: TaskStore, controls: PreparedFocusOrder['request']['controls']) => {
-    const model = buildFocusControlsModel({ state: controls, tasks: state.tasks,
+    const model = buildFocusControlsModel({ state: withSyncedFocusSort(controls, state.settings), tasks: state.tasks,
         projects: state.projects, areas: state.areas, sections: state.sections,
         settings: state.settings, now: new Date(), t: (key) => key });
     return { canReorder: model.canReorder, legacyCanReorder: canReorderFocusTasks({
@@ -1055,19 +1057,15 @@ export function buildDuplicateTask({ sourceTask, asNextAction, copyId, now, devi
         }];
     });
     const newTaskId = copyId ?? generateId();
+    const status = asNextAction ? 'next' : isTaskFinished(sourceTask) ? 'inbox' : sourceTask.status;
 
     const newTask: Task = {
         ...sourceTask,
         id: newTaskId,
         title: sourceTask.title,
-        status: asNextAction
-            ? 'next'
-            : isTaskFinished(sourceTask)
-                ? 'inbox'
-                : sourceTask.status,
-
+        status,
         recurrence: typeof sourceTask.recurrence === 'object'
-            ? normalizeRecurrenceForLoad({ ...sourceTask.recurrence, seriesId: newTaskId })
+            ? normalizeRecurrenceForLoad({ ...sourceTask.recurrence, seriesId: newTaskId, completedOccurrences: undefined })
             : sourceTask.recurrence,
         checklist: duplicatedChecklist.length > 0 ? duplicatedChecklist : undefined,
         attachments: duplicatedAttachments.length > 0 ? duplicatedAttachments : undefined,
@@ -1075,6 +1073,9 @@ export function buildDuplicateTask({ sourceTask, asNextAction, copyId, now, devi
         cancelledAt: undefined,
         archivedAt: undefined,
         isFocusedToday: false,
+        pushCount: 0,
+        timeSpentMinutes: undefined,
+        waitingSince: resolveWaitingSince(status, undefined, undefined, now),
 
 
         focusOrder: undefined,
@@ -1465,7 +1466,7 @@ export function createTaskActions({ set, get, getStorage, debouncedSave, flushPe
                 if (!move || deviceIdToInitialize !== null || state.settings.deviceId !== move.deviceIdBefore
                     || !taskEditValuesEqual(boardMoveScope(state, source), move.scope) || !admitMove?.()) return state;
                 try {
-                    if (!matches(boardMoveEffect(source, after.status, move, after.updatedAt), after)) return state;
+                    if (!matchesSavedJournal(boardMoveEffect(source, after.status, move, after.updatedAt), after, matches)) return state;
                 } catch (error) {
                     result = { success: false, reason: 'invalid', error: error instanceof Error ? error.message : 'Board Move scope refused' };
                     return state;

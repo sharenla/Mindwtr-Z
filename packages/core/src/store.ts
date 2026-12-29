@@ -28,6 +28,7 @@ import { sleep } from './async-utils';
 import { instrumentStoreSubscribe } from './store-notify-profiler';
 import { runAfterStoreWriteLock } from './data-transfer-transaction';
 import { markStoreCommand, runStoreCommand } from './store-write-gate';
+import { trackTaskTransitions, withUntrackedTaskWrites } from './task-reopen-snapshots';
 
 export { applyTaskUpdates } from './store-helpers';
 
@@ -340,6 +341,7 @@ const prepareStoreStateUpdate = (
         mapKey: '_tasksById',
         selectVisible: selectVisibleTasks,
     });
+    if (prepared._allTasks && prepared._allTasks !== state._allTasks) trackTaskTransitions(state._tasksById, prepared._allTasks);
     normalizeEntityCollectionUpdate(state, prepared, {
         allKey: '_allProjects',
         visibleKey: 'projects',
@@ -725,15 +727,16 @@ export const useTaskStore = createWithEqualityFn<TaskStore>()(subscribeWithSelec
     });
 }));
 
+
 const originalSetState = useTaskStore.setState;
 
 
 useTaskStore.setState = ((partial, replace) => {
     if (typeof partial === 'function') {
-        originalSetState((state) => prepareStoreStateUpdate(state, partial(state as TaskStore) as Partial<TaskStore> | TaskStore), replace);
+        withUntrackedTaskWrites(() => originalSetState((state) => prepareStoreStateUpdate(state, partial(state as TaskStore) as Partial<TaskStore> | TaskStore), replace));
         return;
     }
-    originalSetState(prepareStoreStateUpdate(useTaskStore.getState(), partial as Partial<TaskStore> | TaskStore), replace);
+    withUntrackedTaskWrites(() => originalSetState(prepareStoreStateUpdate(useTaskStore.getState(), partial as Partial<TaskStore> | TaskStore), replace));
 }) as typeof useTaskStore.setState;
 
 export const useTaskById = (id: string) =>

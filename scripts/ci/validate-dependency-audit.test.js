@@ -9,6 +9,7 @@ import { parse } from "yaml";
 import { validateMobileAuditReport } from "./validate-mobile-npm-audit.js";
 import { AUDIT_EXCEPTIONS, validateBunAuditTopology, validateNpmAuditTopology, validateNpmAuditReport } from "./validate-npm-audit.js";
 import { UPSTREAM_GUARDS, bunLockedVersions, unwatchedLockedVersions, upstreamGuardFailure } from "./check-audit-exception-upstreams.js";
+import { FROZEN_REACT_NATIVE_WORKSPACE, NATIVE_APP_PACKAGES_FROM_FROZEN_WORKSPACE, frozenReactNativeIgnores, shippedPackageNames } from "./frozen-rn-audit-ignores.js";
 
 const rootRequire = createRequire(import.meta.url);
 
@@ -33,12 +34,11 @@ const IMAGE_SIZE_ADVISORIES = ["GHSA-5p2g-fcmc-qvqq", "GHSA-w3rx-r6r6-pgpr"];
 const DEEPMERGE_ADVISORY = "GHSA-gcqx-w48m-w2h4";
 const GLOB_ADVISORY = "GHSA-3g3m-2fjr-6pw4";
 const GLOB_IGNORE_ADVISORY = "GHSA-qxr8-q827-836c";
-const GLOB_BRACE_ROOT_ADVISORY = "GHSA-c6wh-w8c3-cv3g";
 const MINIMATCH_ADVISORY = "GHSA-g3hv-75wg-m249";
 const MINIMATCH_ESCAPE_ADVISORY = "GHSA-c859-jr93-m5j4";
 const TAR_ADVISORIES = Object.keys(AUDIT_EXCEPTIONS.tar.advisories);
-const BUN_ADVISORIES = [...IMAGE_SIZE_ADVISORIES, GLOB_ADVISORY, GLOB_BRACE_ROOT_ADVISORY, MINIMATCH_ADVISORY, MINIMATCH_ESCAPE_ADVISORY, ...TAR_ADVISORIES];
-const profiles = {mobile: "apps/mobile", eas: "tools/eas-cli", desktop: "apps/desktop", "android-native": "apps/android-native/build-tools"};
+const BUN_ADVISORIES = [...IMAGE_SIZE_ADVISORIES, GLOB_ADVISORY, MINIMATCH_ADVISORY, MINIMATCH_ESCAPE_ADVISORY, ...TAR_ADVISORIES];
+const profiles = {mobile: "apps/mobile", desktop: "apps/desktop", "android-native": "apps/android-native/build-tools"};
 const bunLockText = readFileSync("bun.lock", "utf8");
 const parsedBunLock = (() => {
   const parsed = ts.parseConfigFileTextToJson("bun.lock", bunLockText);
@@ -61,12 +61,13 @@ const REQUIRED_PULL_REQUEST_PATHS = [
   "package.json",
   "packages/*/package.json",
   "scripts/ci/validate-dependency-audit.test.js",
-  "scripts/ci/validate-mobile-npm-audit.js",
+  "scripts/ci/frozen-rn-audit-ignores.js",
   "scripts/ci/validate-npm-audit.js",
   "scripts/ci/audit-build-tool-topology.json",
   "scripts/ci/check-audit-exception-upstreams.js",
-  "tools/eas-cli/package.json",
   "apps/android-native/build-tools/package.json",
+  ".bun-version",
+  "scripts/ci/check-bun-runtime-advisories.mjs",
 ];
 
 const TRACKED_NPM_LOCKFILES = execFileSync(
@@ -201,15 +202,47 @@ test("every tracked npm package lock triggers and runs its own audit", () => {
     /npm audit --prefix ([^\s]+) --audit-level=low/g,
   )].map((match) => match[1]).sort();
   expect(auditedPrefixes).toEqual(
-    TRACKED_NPM_LOCKFILES.map((lockfile) => dirname(lockfile)).sort(),
+    TRACKED_NPM_LOCKFILES.map((lockfile) => dirname(lockfile)).filter((prefix) => prefix !== FROZEN_REACT_NATIVE_WORKSPACE).sort(),
   );
+  expect(workflow).not.toContain("npm audit --prefix apps/mobile");
+  expect(workflow).not.toContain("validate-mobile-npm-audit.js");
+});
 
-  expect(workflow).toContain(
-    'npm audit --prefix apps/mobile --audit-level=low --json > "$mobile_audit_report"',
-  );
-  expect(workflow).toContain(
-    'bun scripts/ci/validate-mobile-npm-audit.js "$mobile_audit_report"',
-  );
+test("Bun audit excuses only advisories that reach nothing but the frozen React Native workspace", () => {
+  const step = parse(readFileSync(".github/workflows/dependency-audit.yml", "utf8")).jobs["bun-audit"].steps
+    .find((candidate) => candidate.name === "Audit Bun dependencies").run;
+  expect(step).toContain('bun audit --json > "$RUNNER_TEMP/bun-audit.json" || true');
+  expect(step).toContain('bun scripts/ci/frozen-rn-audit-ignores.js "$RUNNER_TEMP/bun-audit.json" > "$RUNNER_TEMP/frozen-rn-ignores.txt"');
+  expect(step.indexOf("frozen-rn-audit-ignores.js")).toBeLessThan(step.indexOf("if ! bun audit"));
+  expect(step).toContain('"${frozen_rn_ignores[@]}"');
+
+  const cssWhat = [1, 2].map((n) => ({ url: `https://github.com/advisories/GHSA-cssw-hat${n}-000${n}` }));
+  const report = { "css-what": cssWhat, hono: [{ url: "https://github.com/advisories/GHSA-hono-0000-0001" }] };
+  expect(frozenReactNativeIgnores(report, bunLock())).toEqual(cssWhat.map((advisory, index) => ({
+    name: "css-what", id: `GHSA-cssw-hat${index + 1}-000${index + 1}`,
+  })));
+  for (const workspace of ["apps/desktop", "packages/core", "apps/cloud", "apps/mcp-server", ""]) {
+    const lock = bunLock();
+    lock.workspaces[workspace].dependencies = { ...lock.workspaces[workspace].dependencies, "react-native-svg": "15.12.1" };
+    expect(frozenReactNativeIgnores(report, lock)).toEqual([]);
+  }
+  const transitive = bunLock();
+  transitive.packages.hono[2] = { ...transitive.packages.hono[2], dependencies: { ...transitive.packages.hono[2]?.dependencies, "css-select": "^5.1.0" } };
+  expect(frozenReactNativeIgnores(report, transitive)).toEqual([]);
+  expect(() => frozenReactNativeIgnores({ "css-what": [{ url: "https://evil.example/GHSA-cssw-hat1-0001" }] }, bunLock())).toThrow(/without a GHSA URL/);
+  expect(frozenReactNativeIgnores({ "whisper.rn": [{ url: "https://github.com/advisories/GHSA-whis-per0-0001" }] }, bunLock())).toEqual([]);
+});
+
+test("every node_modules package a native build reads counts as shipped in the Bun audit", () => {
+  const shipped = shippedPackageNames(bunLock());
+  const nativeBuildFiles = [
+    ...execFileSync("git", ["ls-files", ".github/workflows/release-*.yml", "apps/ios-native/scripts", "apps/android-native/android"], { encoding: "utf8" })
+      .trim().split("\n").filter((path) => /\.(ya?ml|sh|py|kts)$|CMakeLists\.txt$/.test(path)),
+  ];
+  const packages = new Set(nativeBuildFiles.flatMap((path) => [...readFileSync(path, "utf8")
+    .matchAll(/node_modules\/((?:@[\w.-]+\/)?[\w.-]+)/g)].map((match) => match[1]).filter((name) => name !== ".bin")));
+  expect([...packages].sort()).toEqual([...NATIVE_APP_PACKAGES_FROM_FROZEN_WORKSPACE].sort());
+  for (const name of packages) expect([name, shipped.has(name)]).toEqual([name, true]);
 });
 
 const advisory = (name, id, range, severity) => ({
@@ -227,11 +260,10 @@ const allowedReport = (profile) => {
     vulnerabilities.glob = {name: "glob", severity: "moderate", via: [
       advisory("glob", GLOB_ADVISORY, ">=9.0.0 <13.0.7", "moderate"),
       advisory("glob", GLOB_IGNORE_ADVISORY, ">=13.0.5 <=14.0.5", "moderate"),
-      advisory("glob", GLOB_BRACE_ROOT_ADVISORY, "<=14.0.5", "moderate"),
       "minimatch",
     ], nodes: ["node_modules/glob"]};
   }
-  if (profile === "mobile" || profile === "eas") {
+  if (profile === "mobile") {
     vulnerabilities.tar = {name: "tar", severity: "high", nodes: ["node_modules/tar"], via: Object.entries(AUDIT_EXCEPTIONS.tar.advisories)
       .map(([id, {range, severity}]) => advisory("tar", id, range, severity))};
   }
@@ -360,10 +392,10 @@ test("Bun exceptions reject new runtime consumers, nested copies, and changed ve
 
 test("Hono is pinned to the patched version throughout the Bun lock", () => {
   const manifest = JSON.parse(readFileSync("package.json", "utf8"));
-  expect(manifest.overrides.hono).toBe("4.13.19");
-  expect(manifest.resolutions.hono).toBe("4.13.19");
+  expect(manifest.overrides.hono).toBe("4.13.26");
+  expect(manifest.resolutions.hono).toBe("4.13.26");
   const versions = Object.values(bunLock().packages).filter((metadata) => metadata[0].startsWith("hono@"));
-  expect(versions.map((metadata) => metadata[0])).toEqual(["hono@4.13.19"]);
+  expect(versions.map((metadata) => metadata[0])).toEqual(["hono@4.13.26"]);
 });
 
 const buildToolImportNames = [
@@ -470,7 +502,6 @@ test("glob, minimatch and tar exceptions name only the reviewed advisories and f
   expect(AUDIT_EXCEPTIONS.glob).toEqual({versions: ["6.0.4", "7.2.3", "10.5.0", "13.0.1", "13.0.6"], advisories: {
     [GLOB_ADVISORY]: {range: ">=9.0.0 <13.0.7", severity: "moderate"},
     [GLOB_IGNORE_ADVISORY]: {range: ">=13.0.5 <=14.0.5", severity: "moderate"},
-    [GLOB_BRACE_ROOT_ADVISORY]: {range: "<=14.0.5", severity: "moderate"},
   }});
   expect(AUDIT_EXCEPTIONS.minimatch).toEqual({versions: ["3.1.5", "5.1.8", "9.0.9", "10.2.4", "10.2.6"], advisories: {
     [MINIMATCH_ADVISORY]: {range: ">=7.0.0 <11.0.1", severity: "moderate"},
@@ -487,7 +518,7 @@ test("glob, minimatch and tar exceptions name only the reviewed advisories and f
   expect(upstream.run.trim().endsWith("bun scripts/ci/check-audit-exception-upstreams.js")).toBe(true);
   expect(steps.slice(0, -1).some((step) => /check-audit-exception-upstreams|npm view deepmerge/.test(step.run ?? ""))).toBe(false);
   expect(UPSTREAM_GUARDS.filter((guard) => guard.dependency === "glob").map((guard) => [guard.consumer, guard.fixed, guard.advisory]))
-    .toEqual([["@expo/cli", "14.0.6", GLOB_ADVISORY], ["@expo/cli", "14.0.6", GLOB_IGNORE_ADVISORY], ["@expo/cli", "14.0.6", GLOB_BRACE_ROOT_ADVISORY]]);
+    .toEqual([["@expo/cli", "14.0.6", GLOB_ADVISORY], ["@expo/cli", "14.0.6", GLOB_IGNORE_ADVISORY]]);
   const minimatchConsumers = UPSTREAM_GUARDS.filter((guard) => guard.dependency === "minimatch");
   const consumerNames = [
     "eslint", "@eslint/config-array", "@eslint/eslintrc", "glob", "glob", "glob", "@expo/cli", "@expo/fingerprint", "@expo/metro-config",
@@ -521,7 +552,6 @@ test("every locked glob and minimatch consumer in bun.lock sits inside a guarded
   expect(unwatchedLockedVersions(movedLine)).toEqual([
     "@expo/cli@55.0.1 in bun.lock is outside the GHSA-3g3m-2fjr-6pw4 guard ranges ^54.0.20 for glob: move the guard to the locked line.",
     "@expo/cli@55.0.1 in bun.lock is outside the GHSA-qxr8-q827-836c guard ranges ^54.0.20 for glob: move the guard to the locked line.",
-    "@expo/cli@55.0.1 in bun.lock is outside the GHSA-c6wh-w8c3-cv3g guard ranges ^54.0.20 for glob: move the guard to the locked line.",
     "@expo/cli@55.0.1 in bun.lock is outside the GHSA-g3hv-75wg-m249 guard ranges ^54.0.20 for minimatch: move the guard to the locked line.",
     "@expo/cli@55.0.1 in bun.lock is outside the GHSA-c859-jr93-m5j4 guard ranges ^54.0.20 for minimatch: move the guard to the locked line.",
     "@expo/cli@55.0.1 in bun.lock is outside the tar <8.0.2 guard ranges ^54.0.20 for tar: move the guard to the locked line.",
@@ -538,21 +568,17 @@ test("every locked glob and minimatch consumer in bun.lock sits inside a guarded
   ]);
 });
 
-test("the desktop, mobile, eas and android-native npm audits each run through their exact validator profile", () => {
+test("the desktop and android-native npm audits each run through their exact validator profile", () => {
   const run = parse(readFileSync(".github/workflows/dependency-audit.yml", "utf8")).jobs["bun-audit"].steps
     .find((step) => step.name === "Audit shipped npm package locks").run;
   for (const line of [
     'npm audit --prefix apps/desktop --audit-level=low --json > "$desktop_audit_report"',
     'bun scripts/ci/validate-npm-audit.js "$desktop_audit_report" desktop',
-    'npm audit --prefix apps/mobile --audit-level=low --json > "$mobile_audit_report"',
-    'bun scripts/ci/validate-mobile-npm-audit.js "$mobile_audit_report"',
     "npm audit --prefix packages/core --audit-level=low\n",
-    'npm audit --prefix tools/eas-cli --audit-level=low --json > "$eas_audit_report"',
-    'bun scripts/ci/validate-npm-audit.js "$eas_audit_report" eas',
     'npm audit --prefix apps/android-native/build-tools --audit-level=low --json > "$android_native_audit_report"',
     'bun scripts/ci/validate-npm-audit.js "$android_native_audit_report" android-native',
   ]) expect(run).toContain(line);
-  expect(run.match(/validate-(?:mobile-)?npm-audit\.js/g)).toHaveLength(4);
+  expect(run.match(/validate-(?:mobile-)?npm-audit\.js/g)).toHaveLength(2);
 });
 
 test("topology closure follows peer dependencies", () => {

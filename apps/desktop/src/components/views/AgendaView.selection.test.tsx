@@ -127,7 +127,8 @@ describe('Focus bulk selection', () => {
         await waitFor(() => expect(view.getByText('Task second')).toBeInTheDocument());
         expect(useTaskStore.getState()._tasksById.get('first')?.status).toBe('done');
         expect(useTaskStore.getState()._tasksById.get('second')?.status).toBe('next');
-        expect(view.queryByRole('checkbox')).not.toBeInTheDocument();
+        expect(view.container.querySelector('[data-task-selection-checkbox]')).toBeNull();
+        expect(view.getByText('Task first').closest('[data-task-id]')).toHaveAttribute('data-recently-completed', 'true');
     });
 
     it('keeps selected tasks when bulk deletion is canceled', () => {
@@ -201,6 +202,42 @@ describe('Focus bulk selection', () => {
         fireEvent.click(view.getByRole('button', { name: 'Done' }));
         expect(view.queryByRole('checkbox')).not.toBeInTheDocument();
         expect(view.getAllByRole('button', { name: 'Reorder' })).toHaveLength(3);
+    });
+});
+
+describe('Focus keyboard reorder (#1683)', () => {
+    beforeEach(() => {
+        vi.useFakeTimers({ now: new Date(nowIso), toFake: ['Date'] });
+        window.localStorage.removeItem('mindwtr:view:focus:v1');
+        useTaskStore.setState(initialTaskState, true);
+        useUiStore.setState(initialUiState, true);
+        useTaskStore.setState({
+            tasks: [], _allTasks: [], projects: [], _allProjects: [],
+            sections: [], _allSections: [], areas: [], _allAreas: [], settings: { language: 'en', keybindingStyle: 'standard' },
+            error: null, highlightTaskId: null,
+        });
+    });
+    afterEach(async () => {
+        vi.useRealTimers();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    it('moves the selected focus task with Alt+Down through reorderFocusedTasks, and stops at the top', async () => {
+        const reorderFocusedTasks = vi.fn(async () => ({ success: true as const }));
+        useTaskStore.setState({ reorderFocusedTasks });
+        setTasks([makeTask('one', { isFocusedToday: true, focusOrder: 0 }), makeTask('two', { isFocusedToday: true, focusOrder: 1 }), makeTask('three', { isFocusedToday: true, focusOrder: 2 })]);
+        const view = renderAgenda();
+        const firstRow = view.container.querySelector<HTMLElement>('[data-task-id="one"]');
+        if (!firstRow) throw new Error('First task row missing');
+        within(firstRow).getByRole('button', { name: 'Toggle task details: Task one' }).focus();
+        fireEvent.keyDown(document.activeElement ?? window, { key: 'ArrowUp', altKey: true });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(reorderFocusedTasks).not.toHaveBeenCalled();
+        const secondRow = view.container.querySelector<HTMLElement>('[data-task-id="two"]');
+        if (!secondRow) throw new Error('Second task row missing');
+        within(secondRow).getByRole('button', { name: 'Toggle task details: Task two' }).focus();
+        fireEvent.keyDown(document.activeElement ?? window, { key: 'ArrowDown', altKey: true });
+        await waitFor(() => expect(reorderFocusedTasks).toHaveBeenCalledWith(['one', 'three', 'two']));
     });
 });
 

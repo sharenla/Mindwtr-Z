@@ -167,6 +167,7 @@ export function createIosReminderMethods(deps: Dependencies) {
     let advanceScheduled = false;
     let startAdvanceScheduled = 0;
     let dateOnlyScheduled = 0;
+    let localTimeScheduled = 0;
     let rnRetired = 0;
     let revision = 0, unsubscribe: (() => void) | null = null, resolvedLanguage: string | null = null;
     const changed = () => { revision += 1; };
@@ -203,6 +204,7 @@ export function createIosReminderMethods(deps: Dependencies) {
             advanceScheduled = false;
             startAdvanceScheduled = 0;
             dateOnlyScheduled = 0;
+            localTimeScheduled = 0;
             rnRetired = 0;
             const check = deps.capture(); check(); owner = { token, current: check }; return null;
         },
@@ -241,26 +243,33 @@ export function createIosReminderMethods(deps: Dependencies) {
                 ? result.value.schedule.length : 0;
             dateOnlyScheduled = result.value.schedule.some((alarm) => record(alarm.details.data) && alarm.details.data.dateOnly === 'true')
                 ? result.value.schedule.length : 0;
+            localTimeScheduled = result.value.schedule.filter((alarm) => alarm.repeat === 'once' && alarm.calendar).length;
             rnRetired = retired;
             return { storedAlarms, storedState, plan: result.value };
         },
-        async acknowledge(token: string, mode: string, scheduled: number, cancelled: number, collapsed = 0, rearmed = 0) {
+        async acknowledge(token: string, mode: string, scheduled: number, cancelled: number, collapsed = 0, rearmed = 0, retiredDelivered = 0) {
             current(token);
             if (!['active', 'inactive', 'revoked'].includes(mode) || !Number.isInteger(scheduled) || scheduled < 0 || scheduled > 64
                 || !Number.isInteger(cancelled) || cancelled < 0 || cancelled > 4096
                 || !Number.isInteger(collapsed) || collapsed < 0 || collapsed > 4096
-                || !Number.isInteger(rearmed) || rearmed < 0 || rearmed > scheduled || rearmed > 64) throw unavailable();
+                || !Number.isInteger(rearmed) || rearmed < 0 || rearmed > scheduled || rearmed > 64
+                || !Number.isInteger(retiredDelivered) || retiredDelivered < 0 || retiredDelivered > 4096) throw unavailable();
             const admitted = zoned; zoned = 0;
             try { await deps.acknowledged(mode, scheduled, cancelled, collapsed, rearmed, admitted); } catch {                                                       }
             const advanceConfirmed = advanceScheduled && scheduled > 0; advanceScheduled = false;
             const startAdvanceConfirmed = startAdvanceScheduled > 0 && scheduled >= startAdvanceScheduled; startAdvanceScheduled = 0;
             const dateOnlyConfirmed = dateOnlyScheduled > 0 && scheduled >= dateOnlyScheduled; dateOnlyScheduled = 0;
+            const localTimeConfirmed = scheduled >= localTimeScheduled ? localTimeScheduled : 0; localTimeScheduled = 0;
             const retiredConfirmed = rnRetired; rnRetired = 0;
             try {
                 if (retiredConfirmed > 0) logInfo('Native iOS reminders from the previous app retired', { scope: 'notifications', force: true,
                     context: { releaseCheck: 'v1.4.0/ios-rn-reminder-cleanup', outcome: 'retired', count: retiredConfirmed, scheduled } });
+                if (retiredDelivered > 0) logInfo('Native iOS delivered reminders from the previous app retired', { scope: 'notifications', force: true,
+                    context: { releaseCheck: 'v1.4.1/ios-rn-delivered-reminder-cleanup', outcome: 'retired', count: retiredDelivered } });
                 if (dateOnlyConfirmed) logInfo('Date-only reminder scheduled', { scope: 'notifications', force: true,
                     context: { releaseCheck: 'v1.3.9/date-only-reminders', outcome: 'scheduled' } });
+                if (localTimeConfirmed > 0) logInfo('Native iOS reminders that follow local time scheduled', { scope: 'notifications', force: true,
+                    context: { releaseCheck: 'v1.4.1/ios-local-time-reminders', outcome: 'scheduled', count: localTimeConfirmed } });
                 if (advanceConfirmed) logInfo('Advance reminder scheduled', { scope: 'notifications', force: true,
                     context: { releaseCheck: 'v1.3.8/due-advance-reminder', outcome: 'scheduled' } });
                 if (startAdvanceConfirmed) logInfo('Start advance reminder scheduled', { scope: 'notifications', force: true,

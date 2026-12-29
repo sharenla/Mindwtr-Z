@@ -12,6 +12,8 @@ struct CaptureSheet: View {
     @State private var importingText = false
     private var copy: CoreObject { model.capture.object("text") }
 
+    @Environment(\.windowLayout) private var windowLayout
+
     var body: some View {
         ZStack(alignment: .bottom) {
             if !model.captureLinesConfirmationPresented {
@@ -21,8 +23,12 @@ struct CaptureSheet: View {
                         .scrollDismissesKeyboard(.immediately)
                     footer
                 }
-                .background { CaptureCorners().fill(palette.card).ignoresSafeArea(edges: .bottom) }
-                .frame(maxHeight: .infinity, alignment: .bottom)
+                .background {
+                    if windowLayout.compact { CaptureCorners().fill(palette.card).ignoresSafeArea(edges: .bottom) }
+                    else { RoundedRectangle(cornerRadius: 20).fill(palette.card) }
+                }
+                .padding(.vertical, windowLayout.compact ? 0 : 12)
+                .frame(maxHeight: .infinity, alignment: windowLayout.panelAlignment)
                 .accessibilityHidden(model.contextPickerPresented)
             }
             if model.contextPickerPresented {
@@ -99,21 +105,27 @@ struct CaptureSheet: View {
             Text(model.bulkConfirm.text("message")).rnFont(14).foregroundStyle(palette.secondary)
                 .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("capture-lines-message")
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) { linesConfirmationButtons }
-                VStack(spacing: 12) { linesConfirmationButtons }
+                HStack(spacing: 12) { linesConfirmationButtons(oneRow: true) }
+                VStack(spacing: 12) { linesConfirmationButtons(oneRow: false) }
             }
         }
     }
 
-    @ViewBuilder private var linesConfirmationButtons: some View {
+    @ViewBuilder private func linesConfirmationButtons(oneRow: Bool) -> some View {
         Button { model.cancelCaptureLinesConfirmation() } label: {
-            Text(model.bulkConfirm.text("cancelLabel")).rnFont(14, .semibold)
+            Text(model.bulkConfirm.text("cancelLabel")).rnFont(14, .semibold).fixedSize(horizontal: oneRow, vertical: false)
                 .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
         }
         .buttonStyle(.plain).modifier(ModelDisabled { model.busy || model.retryNeeded })
         .accessibilityIdentifier("capture-lines-cancel")
+        Button { Task { await model.confirmCaptureAsOneTask() } } label: {
+            Text(model.bulkConfirm.text("oneTaskLabel")).rnFont(14, .semibold).fixedSize(horizontal: oneRow, vertical: false)
+                .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).modifier(ModelDisabled { !model.canConfirmCaptureLines })
+        .accessibilityIdentifier("capture-lines-one-task")
         Button { Task { await model.confirmCaptureLines() } } label: {
-            Text(model.bulkConfirm.text("confirmLabel")).rnFont(14, .bold)
+            Text(model.bulkConfirm.text("confirmLabel")).rnFont(14, .bold).fixedSize(horizontal: oneRow, vertical: false)
                 .foregroundStyle(palette.captureForeground).padding(.horizontal, 12)
                 .frame(maxWidth: .infinity, minHeight: 44).background(palette.captureBackground, in: RoundedRectangle(cornerRadius: 10))
         }
@@ -279,6 +291,7 @@ struct CaptureSheet: View {
 
 
 #if DEBUG && os(iOS) && targetEnvironment(simulator)
+            if CaptureSaveProbe.enabled { CaptureSaveProbeLabel() }
             if !model.captureCopilotFixtureState.isEmpty {
                 Text(model.captureCopilotFixtureState).rnFont(10)
                     .accessibilityIdentifier("capture-ai-fixture-state")
@@ -331,38 +344,14 @@ struct CaptureSheet: View {
         }
         .padding(.horizontal, 16).padding(.bottom, 20)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.card.ignoresSafeArea(edges: .bottom))
+        .background((windowLayout.compact ? palette.card : Color.clear).ignoresSafeArea(edges: .bottom))
     }
 
     @ViewBuilder private var captureCopilot: some View {
         let labels = model.captureCopilotOptions.object("labels")
-        if !model.captureCopilotOptions.object("request").isEmpty || model.captureCopilotWorking
-            || !model.captureCopilotView.objects("chips").isEmpty
+        if !model.captureCopilotView.objects("chips").isEmpty
             || !model.captureCopilotView.text("appliedLabel").isEmpty || model.captureCopilotError != nil {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    if model.captureCopilotWorking {
-                        ProgressView().accessibilityHidden(true)
-                        Text(labels.text("working")).rnFont(12, .medium).foregroundStyle(palette.secondary)
-                            .accessibilityIdentifier("capture-copilot-working")
-                        Spacer(minLength: 0)
-                        Button { model.cancelCaptureCopilot() } label: {
-                            Text(model.label("common.cancel")).rnFont(12, .semibold)
-                                .padding(.horizontal, 12).frame(minHeight: 44)
-                        }
-                        .buttonStyle(.plain).accessibilityIdentifier("capture-copilot-cancel")
-                    } else if !model.captureCopilotOptions.object("request").isEmpty {
-                        Button { Task { await model.suggestCaptureCopilot() } } label: {
-                            Label(labels.text("suggest"), systemImage: "sparkles").rnFont(12, .semibold)
-                                .padding(.horizontal, 12).frame(minHeight: 44)
-                                .background(palette.filter, in: Capsule())
-                                .overlay(Capsule().stroke(palette.border, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain).modifier(ModelDisabled { !model.captureCopilotCanSuggest })
-                        .accessibilityIdentifier("capture-copilot-suggest")
-                        Spacer(minLength: 0)
-                    }
-                }
                 if !model.captureCopilotView.objects("chips").isEmpty {
                     Text(labels.text("hint")).rnFont(11).foregroundStyle(palette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -417,8 +406,9 @@ struct CaptureSheet: View {
             Text(copy.text("saveAndEdit")).rnFont(13, .bold)
                 .frame(minWidth: 80, minHeight: 44).padding(.horizontal, 16)
                 .overlay(Capsule().stroke(palette.border, lineWidth: 1))
+                .background(CaptureSaveProbeMark())
         }
-        .buttonStyle(.plain).modifier(ModelDisabled { model.captureVoiceIsRecording ? !model.captureVoiceCanStop : (!model.canSave || model.captureVoiceWorking) })
+        .buttonStyle(.plain).modifier(ModelDisabled { model.captureVoiceIsRecording ? !model.captureVoiceCanStop : (!model.captureSaveEnabled || model.captureVoiceWorking) })
         .accessibilityIdentifier("capture-save-edit")
         if !model.captureVoiceIsRecording {
         Button { submit(openAfterSave: false) } label: {
@@ -426,8 +416,9 @@ struct CaptureSheet: View {
                 .foregroundStyle(palette.captureForeground)
                 .frame(minWidth: 72, minHeight: 44).padding(.horizontal, 16)
                 .background(palette.captureBackground, in: Capsule())
+                .background(CaptureSaveProbeMark())
         }
-        .buttonStyle(.plain).modifier(ModelDisabled { !model.canSave || model.captureVoiceWorking })
+        .buttonStyle(.plain).modifier(ModelDisabled { !model.captureSaveEnabled || model.captureVoiceWorking })
         .accessibilityIdentifier("capture-save")
         }
     }
@@ -522,7 +513,7 @@ struct CaptureSheet: View {
         let priority = model.capture.object("priority")
         focusChip
         if !due.object("time").isEmpty {
-            optionChip("capture-due-time", label: due.object("time").text("accessibilityLabel"), text: nil,
+            optionChip("capture-due-time", label: due.object("time").text("accessibilityLabel"), text: due.object("time").text("label"),
                        action: { openDuePicker("time") }, reset: due.object("time").object("clear")) { AppIcon(name: "clock", size: 16) }
         }
         optionChip("capture-contexts", label: contexts.text("accessibilityLabel"), text: contexts.text("label"),
@@ -540,13 +531,13 @@ struct CaptureSheet: View {
         }
     }
 
-    private func optionChip<Icon: View>(_ identifier: String, label: String, text: String?, action: @escaping () -> Void,
+    private func optionChip<Icon: View>(_ identifier: String, label: String, text: String, action: @escaping () -> Void,
                                         reset: CoreObject, @ViewBuilder icon: () -> Icon) -> some View {
         let glyph = icon()
         return LongPressButton(identity: identifier, action: action, longPress: { Task { await model.editCapture(reset) } }) {
             HStack(spacing: 6) {
                 glyph
-                if let text { Text(text).rnFont(12, .semibold).lineLimit(2).multilineTextAlignment(.center) }
+                Text(text).rnFont(12, .semibold).lineLimit(2).multilineTextAlignment(.center)
             }
             .foregroundStyle(palette.text)
             .padding(.horizontal, 10).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -621,6 +612,7 @@ struct CaptureSheet: View {
                     .datePickerStyle(.graphical).labelsHidden()
                     .accessibilityLabel(model.label("taskEdit.dueDateLabel"))
                     .accessibilityIdentifier("capture-due-date-picker")
+                    .persianCalendar(firstWeekday: model.persianCalendarFirstWeekday)
             }
             Button(model.label("common.done")) {
                 var calendar = Calendar(identifier: .gregorian)
@@ -1078,3 +1070,35 @@ private struct CaptureSheetStack: Layout {
         return (max(0, min(content, (limit ?? .infinity) - footer)), footer)
     }
 }
+
+private struct CaptureSaveProbeMark: View {
+    #if DEBUG
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        if CaptureSaveProbe.enabled { Color.clear.onChange(of: enabled) { _, _ in CaptureSaveProbe.shared.record() } }
+    }
+    #else
+    var body: some View { EmptyView() }
+    #endif
+}
+
+#if DEBUG
+final class CaptureSaveProbe: ObservableObject {
+    static let enabled = ProcessInfo.processInfo.arguments.contains("--native-ui-test-capture-save-probe")
+    static let shared = CaptureSaveProbe()
+    @Published private(set) var changes = 0
+
+    func record() { changes += 1 }
+}
+
+private struct CaptureSaveProbeLabel: View {
+    @ObservedObject private var probe = CaptureSaveProbe.shared
+
+    var body: some View {
+        Text("changes=\(probe.changes)").font(.system(size: 1))
+            .frame(width: 1, height: 1).clipped().allowsHitTesting(false)
+            .accessibilityIdentifier("capture-save-probe")
+    }
+}
+#endif

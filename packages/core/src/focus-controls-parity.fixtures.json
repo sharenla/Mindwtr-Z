@@ -3,7 +3,7 @@
   "command": "cd apps/mobile && TZ=UTC MINDWTR_CAPTURE_FOCUS_CONTROLS=1 bunx vitest run lib/focus-controls-parity.test.tsx",
   "capturedAt": "6cb44d10c5b45fbdd2ef54bd441050e1d0a01948",
   "sourceState": "The harness file was added to a checkout of that commit before any other change; the RN Focus screen, filter sheet and selections hook were unchanged.",
-  "manualAdjustment": "2026-12-09: the 44 Upcoming section titles now read \"Upcoming · Next 7 Days\" (feedback 56e251f2); section content is unchanged. 2026-09-24: moved the existing Next Actions section before Review Due in 74 observations for Focus #1281; original RN capture inputs and section content are unchanged. This was not recaptured from runtime.",
+  "manualAdjustment": "2026-12-20: core regenerated the observations for #1702: the Focus sort list offers Energy after Priority while a Focus task has an energy level, and the empty \"nothing to do\" scenario offers no Energy grouping; every other observation and every input is unchanged. 2026-12-09: the 44 Upcoming section titles now read \"Upcoming · Next 7 Days\" (feedback 56e251f2); section content is unchanged. 2026-09-24: moved the existing Next Actions section before Review Due in 74 observations for Focus #1281; original RN capture inputs and section content are unchanged. This was not recaptured from runtime.",
   "recapture": "2026-09-26 (task rn-focus-menu-bugs-20260924-01): recaptured with MINDWTR_CAPTURE_FOCUS_CONTROLS=1 after two RN fixes. (1) useTaskFilterSelections drops an applied saved filter's selections for hidden sections: observations 1-3 of \"priority rules with priorities off\" now show priorities [] and More filters \"All\". (2) markSavedFilterDeleted changes only the deleted entry: observations 2-3 of \"delete saved filters\" now write sf-list with its stored view \"list\" in stored order, so \"List only\" no longer appears in the Focus saved row. Every other observation and every input is byte-identical.",
   "clockRecapture": "2026-09-28: recaptured via MINDWTR_CAPTURE_FOCUS_CONTROLS=1 on 8d0a3267ae002400f992186f2ad1ef7aeadb3b28 after the shared saved-filter store adopted monotonic update clocks. Only one repeated-edit write timestamp advances from .000Z to .001Z; all inputs and other observations are unchanged.",
   "areaSelectionRecapture": " 2026-10-20 (#1421): real RN Focus harness recaptured with the area-selection fix; only Today’s Focus sections/counts and the occupied empty state changed in 47 observations. Empty sibling sections are retained with that occupied header. Occupied slots are global before criteria; no inputs, writes, nonempty sibling sections, or other behavior changed.",
@@ -1138,6 +1138,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -1407,6 +1411,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -1681,6 +1689,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -1971,6 +1983,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -2267,6 +2283,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -2575,6 +2595,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -2898,6 +2922,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -3228,6 +3256,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -3553,6 +3585,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -3899,6 +3935,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -4260,6 +4300,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -4639,6 +4683,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -5038,6 +5086,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -5457,6 +5509,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -5897,6 +5953,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -6320,6 +6380,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -6723,6 +6787,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -7108,6 +7176,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -7478,6 +7550,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -7766,6 +7842,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -8038,6 +8118,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -8307,6 +8391,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -8601,6 +8689,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -8880,6 +8972,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -9150,6 +9246,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -9212,7 +9312,28 @@
      "f2": 0,
      "f3": 2
     },
-    "writes": []
+    "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ]
+    ]
    },
    {
     "sections": [
@@ -9417,6 +9538,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -9482,7 +9607,48 @@
      "f2": 0,
      "f3": 2
     },
-    "writes": []
+    "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "start"
+       }
+      }
+     ]
+    ]
    },
    {
     "sections": [
@@ -9690,6 +9856,10 @@
        "selected": true
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -9752,7 +9922,68 @@
      "f2": 0,
      "f3": 2
     },
-    "writes": []
+    "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "start"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "priority"
+       }
+      }
+     ]
+    ]
    },
    {
     "sections": [
@@ -9960,6 +10191,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": true
       },
@@ -10022,7 +10257,88 @@
      "f2": 0,
      "f3": 2
     },
-    "writes": []
+    "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "start"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "priority"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created"
+       }
+      }
+     ]
+    ]
    },
    {
     "sections": [
@@ -10230,6 +10546,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -10292,7 +10612,108 @@
      "f2": 0,
      "f3": 2
     },
-    "writes": []
+    "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "start"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "priority"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created-desc"
+       }
+      }
+     ]
+    ]
    },
    {
     "sections": [
@@ -10500,6 +10921,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -10562,7 +10987,128 @@
      "f2": 0,
      "f3": 2
     },
-    "writes": []
+    "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "start"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "priority"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created-desc"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default"
+       }
+      }
+     ]
+    ]
    },
    {
     "sections": [
@@ -10775,6 +11321,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -10854,6 +11404,127 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "start"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "priority"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created-desc"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "context"
        }
       }
@@ -11070,6 +11741,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -11149,6 +11824,127 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "start"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "priority"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created-desc"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "context"
        }
       }
@@ -11169,6 +11965,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "project"
        }
       }
@@ -11384,6 +12181,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -11463,6 +12264,127 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "start"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "priority"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created-desc"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "context"
        }
       }
@@ -11483,6 +12405,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "project"
        }
       }
@@ -11503,6 +12426,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "area"
        }
       }
@@ -11718,6 +12642,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -11797,6 +12725,127 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "start"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "priority"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created-desc"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "context"
        }
       }
@@ -11817,6 +12866,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "project"
        }
       }
@@ -11837,6 +12887,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "area"
        }
       }
@@ -11857,6 +12908,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "energy"
        }
       }
@@ -12073,6 +13125,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -12152,6 +13208,127 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "start"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "priority"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created-desc"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "context"
        }
       }
@@ -12172,6 +13349,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "project"
        }
       }
@@ -12192,6 +13370,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "area"
        }
       }
@@ -12212,6 +13391,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "energy"
        }
       }
@@ -12232,6 +13412,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "priority"
        }
       }
@@ -12447,6 +13628,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -12526,6 +13711,127 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "start"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "priority"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created-desc"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "context"
        }
       }
@@ -12546,6 +13852,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "project"
        }
       }
@@ -12566,6 +13873,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "area"
        }
       }
@@ -12586,6 +13894,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "energy"
        }
       }
@@ -12606,6 +13915,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "priority"
        }
       }
@@ -12626,6 +13936,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "person"
        }
       }
@@ -12841,6 +14152,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -12920,6 +14235,127 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "start"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "priority"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created-desc"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "context"
        }
       }
@@ -12940,6 +14376,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "project"
        }
       }
@@ -12960,6 +14397,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "area"
        }
       }
@@ -12980,6 +14418,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "energy"
        }
       }
@@ -13000,6 +14439,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "priority"
        }
       }
@@ -13020,6 +14460,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "person"
        }
       }
@@ -13040,6 +14481,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "tag"
        }
       }
@@ -13252,6 +14694,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -13331,6 +14777,127 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "start"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "priority"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created-desc"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "context"
        }
       }
@@ -13351,6 +14918,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "project"
        }
       }
@@ -13371,6 +14939,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "area"
        }
       }
@@ -13391,6 +14960,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "energy"
        }
       }
@@ -13411,6 +14981,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "priority"
        }
       }
@@ -13431,6 +15002,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "person"
        }
       }
@@ -13451,6 +15023,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "tag"
        }
       }
@@ -13471,6 +15044,7 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "default",
         "focusGroupBy": "none"
        }
       }
@@ -13667,6 +15241,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -13919,6 +15497,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -13981,7 +15563,29 @@
      "f2": 0,
      "f3": 2
     },
-    "writes": []
+    "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "focusGroupBy": "project",
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ]
+    ]
    },
    {
     "sections": [
@@ -14171,6 +15775,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -14233,7 +15841,29 @@
      "f2": 0,
      "f3": 2
     },
-    "writes": []
+    "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "focusGroupBy": "project",
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ]
+    ]
    }
   ],
   "priority rules with priorities off": [
@@ -14438,6 +16068,10 @@
       },
       {
        "label": "Start date",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -14699,6 +16333,10 @@
       },
       {
        "label": "Start date",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -14975,6 +16613,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -15035,7 +16677,29 @@
      "f2": 0,
      "f3": 2
     },
-    "writes": []
+    "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "focusGroupBy": "priority",
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ]
+    ]
    },
    {
     "sections": [
@@ -15246,6 +16910,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -15311,6 +16979,27 @@
       "updateSettings",
       {
        "gtd": {
+        "focusGroupBy": "priority",
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
         "focusGroupBy": "context",
         "taskEditor": {
          "hidden": [
@@ -15323,7 +17012,8 @@
          ],
          "defaultsVersion": 6
         },
-        "focusGroupByDefaultsVersion": 1
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
        }
       }
      ]
@@ -15531,6 +17221,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -15599,6 +17293,27 @@
       "updateSettings",
       {
        "gtd": {
+        "focusGroupBy": "priority",
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
         "focusGroupBy": "context",
         "taskEditor": {
          "hidden": [
@@ -15611,7 +17326,8 @@
          ],
          "defaultsVersion": 6
         },
-        "focusGroupByDefaultsVersion": 1
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
        }
       }
      ]
@@ -15624,8 +17340,8 @@
       "title": "Today's Focus",
       "total": 3,
       "items": [
-       "f2",
        "f1",
+       "f2",
        "f3"
       ]
      },
@@ -15688,7 +17404,7 @@
     "savedRow": {
      "all": {
       "label": "All",
-      "selected": true
+      "selected": false
      },
      "chips": [
       {
@@ -15815,14 +17531,18 @@
      "sort": [
       {
        "label": "Default",
-       "selected": true
-      },
-      {
-       "label": "Due date",
        "selected": false
       },
       {
+       "label": "Due date",
+       "selected": true
+      },
+      {
        "label": "Start date",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -15870,7 +17590,7 @@
      }
     },
     "reorder": {
-     "toggle": "Reorder",
+     "toggle": null,
      "rows": null
     },
     "saveName": null,
@@ -15878,7 +17598,7 @@
      "criteria": {
       "priority": "<undefined>"
      },
-     "sortBy": "default",
+     "sortBy": "due",
      "sortOrder": null
     },
     "focusOrder": {
@@ -15887,6 +17607,27 @@
      "f3": 2
     },
     "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "focusGroupBy": "priority",
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
      [
       "updateSettings",
       {
@@ -15903,7 +17644,8 @@
          ],
          "defaultsVersion": 6
         },
-        "focusGroupByDefaultsVersion": 1
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
        }
       }
      ]
@@ -16090,6 +17832,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -16340,6 +18086,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -16621,6 +18371,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -16887,6 +18641,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -17182,6 +18940,10 @@
        "selected": true
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -17464,6 +19226,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -17729,6 +19495,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -18007,6 +19777,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -18279,6 +20053,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -18548,6 +20326,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -18653,7 +20435,7 @@
     ],
     "empty": null,
     "header": {
-     "viewOptionsTinted": true,
+     "viewOptionsTinted": false,
      "filterTinted": true,
      "filterBadge": "2"
     },
@@ -18823,11 +20605,11 @@
      "sort": [
       {
        "label": "Default",
-       "selected": false
+       "selected": true
       },
       {
        "label": "Due date",
-       "selected": true
+       "selected": false
       },
       {
        "label": "Start date",
@@ -18835,6 +20617,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -18898,7 +20684,7 @@
       ],
       "contextMatchMode": "all"
      },
-     "sortBy": "due",
+     "sortBy": "default",
      "sortOrder": null
     },
     "focusOrder": {
@@ -19110,6 +20896,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -19391,6 +21181,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -19457,7 +21251,28 @@
      "f2": 0,
      "f3": 2
     },
-    "writes": []
+    "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ]
+    ]
    },
    {
     "sections": [
@@ -19664,6 +21479,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -19730,7 +21549,28 @@
      "f2": 0,
      "f3": 2
     },
-    "writes": []
+    "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ]
+    ]
    },
    {
     "sections": [
@@ -19945,6 +21785,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -20028,6 +21872,27 @@
          "defaultsVersion": 6
         },
         "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due",
         "focusGroupBy": "context"
        }
       }
@@ -20242,6 +22107,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -20513,6 +22382,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -20806,6 +22679,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -21119,6 +22996,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -21435,6 +23316,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -21751,6 +23636,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -21823,7 +23712,28 @@
      "f2": 0,
      "f3": 2
     },
-    "writes": []
+    "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ]
+    ]
    },
    {
     "sections": [
@@ -22039,6 +23949,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -22114,7 +24028,28 @@
      "f2": 0,
      "f3": 2
     },
-    "writes": []
+    "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ]
+    ]
    },
    {
     "sections": [
@@ -22333,6 +24268,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -22405,7 +24344,28 @@
      "f2": 0,
      "f3": 2
     },
-    "writes": []
+    "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ]
+    ]
    },
    {
     "sections": [
@@ -22638,6 +24598,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -22711,6 +24675,26 @@
      "f3": 2
     },
     "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
      [
       "updateSettings",
       {
@@ -22821,8 +24805,8 @@
       "title": "Today's Focus",
       "total": 3,
       "items": [
-       "f2",
        "f1",
+       "f2",
        "f3"
       ]
      },
@@ -22850,10 +24834,10 @@
       "total": 5,
       "items": [
        "n2",
-       "n5",
-       "n1",
        "n3",
-       "n4"
+       "n1",
+       "n4",
+       "n5"
       ]
      },
      {
@@ -22873,14 +24857,14 @@
     ],
     "empty": null,
     "header": {
-     "viewOptionsTinted": false,
+     "viewOptionsTinted": true,
      "filterTinted": false,
      "filterBadge": null
     },
     "savedRow": {
      "all": {
       "label": "All",
-      "selected": true
+      "selected": false
      },
      "chips": [
       {
@@ -22982,7 +24966,7 @@
       ]
      ],
      "clear": false,
-     "save": null,
+     "save": "Save",
      "advancedChips": [],
      "selections": {
       "tokens": [],
@@ -23010,11 +24994,11 @@
      "sort": [
       {
        "label": "Default",
-       "selected": true
+       "selected": false
       },
       {
        "label": "Due date",
-       "selected": false
+       "selected": true
       },
       {
        "label": "Start date",
@@ -23022,6 +25006,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -23073,13 +25061,13 @@
      }
     },
     "reorder": {
-     "toggle": "Reorder",
+     "toggle": null,
      "rows": null
     },
     "saveName": null,
     "widget": {
      "criteria": {},
-     "sortBy": "default",
+     "sortBy": "due",
      "sortOrder": null
     },
     "focusOrder": {
@@ -23088,6 +25076,26 @@
      "f3": 2
     },
     "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "due"
+       }
+      }
+     ],
      [
       "updateSettings",
       {
@@ -23399,6 +25407,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -23669,6 +25681,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -23731,7 +25747,28 @@
      "f2": 0,
      "f3": 2
     },
-    "writes": []
+    "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created-desc"
+       }
+      }
+     ]
+    ]
    },
    {
     "sections": [
@@ -23914,6 +25951,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -23976,7 +26017,28 @@
      "f2": 0,
      "f3": 2
     },
-    "writes": []
+    "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created-desc"
+       }
+      }
+     ]
+    ]
    },
    {
     "sections": [
@@ -24189,6 +26251,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -24252,6 +26318,26 @@
      "f3": 2
     },
     "writes": [
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "created-desc"
+       }
+      }
+     ],
      [
       "updateSettings",
       {
@@ -24553,6 +26639,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -24839,6 +26929,10 @@
       {
        "label": "Priority",
        "selected": true
+      },
+      {
+       "label": "Energy",
+       "selected": false
       },
       {
        "label": "Oldest",
@@ -25131,6 +27225,10 @@
       {
        "label": "Priority",
        "selected": true
+      },
+      {
+       "label": "Energy",
+       "selected": false
       },
       {
        "label": "Oldest",
@@ -25495,6 +27593,10 @@
       {
        "label": "Priority",
        "selected": true
+      },
+      {
+       "label": "Energy",
+       "selected": false
       },
       {
        "label": "Oldest",
@@ -25922,6 +28024,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -26364,6 +28470,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -26868,6 +28978,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -27137,6 +29251,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -27244,7 +29362,7 @@
     ],
     "empty": null,
     "header": {
-     "viewOptionsTinted": true,
+     "viewOptionsTinted": false,
      "filterTinted": true,
      "filterBadge": "1"
     },
@@ -27395,11 +29513,11 @@
      "sort": [
       {
        "label": "Default",
-       "selected": false
+       "selected": true
       },
       {
        "label": "Due date",
-       "selected": true
+       "selected": false
       },
       {
        "label": "Start date",
@@ -27407,6 +29525,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -27468,7 +29590,7 @@
        "@phone"
       ]
      },
-     "sortBy": "due",
+     "sortBy": "default",
      "sortOrder": null
     },
     "focusOrder": {
@@ -27601,7 +29723,7 @@
     ],
     "empty": null,
     "header": {
-     "viewOptionsTinted": true,
+     "viewOptionsTinted": false,
      "filterTinted": true,
      "filterBadge": "1"
     },
@@ -27747,11 +29869,11 @@
      "sort": [
       {
        "label": "Default",
-       "selected": false
+       "selected": true
       },
       {
        "label": "Due date",
-       "selected": true
+       "selected": false
       },
       {
        "label": "Start date",
@@ -27759,6 +29881,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -27820,7 +29946,7 @@
        "@phone"
       ]
      },
-     "sortBy": "due",
+     "sortBy": "default",
      "sortOrder": null
     },
     "focusOrder": {
@@ -28206,6 +30332,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -28392,6 +30522,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -28631,6 +30765,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -28882,6 +31020,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -29135,6 +31277,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -29483,6 +31629,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -29780,6 +31930,10 @@
       },
       {
        "label": "Priority",
+       "selected": false
+      },
+      {
+       "label": "Energy",
        "selected": false
       },
       {
@@ -30082,6 +32236,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -30377,6 +32535,10 @@
        "selected": false
       },
       {
+       "label": "Energy",
+       "selected": false
+      },
+      {
        "label": "Oldest",
        "selected": false
       },
@@ -30463,6 +32625,26 @@
        "f1",
        "f2"
       ]
+     ],
+     [
+      "updateSettings",
+      {
+       "gtd": {
+        "taskEditor": {
+         "hidden": [
+          "section",
+          "priority",
+          "energyLevel",
+          "timeEstimate",
+          "assignedTo",
+          "location"
+         ],
+         "defaultsVersion": 6
+        },
+        "focusGroupByDefaultsVersion": 1,
+        "focusSortBy": "start"
+       }
+      }
      ]
     ]
    }
@@ -30622,10 +32804,6 @@
       },
       {
        "label": "Area",
-       "selected": false
-      },
-      {
-       "label": "Energy",
        "selected": false
       },
       {

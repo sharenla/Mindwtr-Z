@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { act, fireEvent, render, waitFor, within } from '@testing-library/react';
 import { safeFormatDate, useTaskStore, type Project, type SavedFilter, type Task } from '@mindwtr/core';
 import { LanguageProvider } from '../../contexts/language-context';
@@ -22,6 +22,9 @@ vi.mock('@dnd-kit/core', () => ({
     PointerSensor: class {},
     KeyboardSensor: class {},
     closestCenter: () => null,
+    pointerWithin: () => null,
+    useDroppable: () => ({ setNodeRef: () => {}, isOver: false }),
+    useDraggable: () => ({ attributes: {}, listeners: {}, setNodeRef: () => {}, setActivatorNodeRef: () => {}, isDragging: false }),
     useSensor: () => ({}),
     useSensors: () => [],
 }));
@@ -185,6 +188,86 @@ describe('AgendaView', () => {
         expect(getByText('Starred starting tonight')).toBeInTheDocument();
     });
 
+    it('groups Today and Next Actions into Eisenhower matrix quadrants by priority above Review Due (#1179)', () => {
+        vi.useFakeTimers({ now: new Date(nowIso), toFake: ['Date'] });
+        const make = (id: string, fields: Partial<Task>): Task => ({
+            id, title: id, status: 'next', contexts: [], tags: [], createdAt: nowIso, updatedAt: nowIso, ...fields,
+        });
+        const tasks = [
+            make('urgent-next', { priority: 'urgent' }),
+            make('plain-overdue', { dueDate: '2026-02-20' }),
+            make('low-today', { priority: 'low', dueDate: '2026-02-28' }),
+            make('waiting-due', { status: 'waiting', dueDate: '2026-02-28' }),
+        ];
+        useTaskStore.setState({ tasks, _allTasks: tasks, settings: { gtd: { focusGroupBy: 'matrix' }, features: { matrix: true } } });
+
+        const { container, getByRole, getByTestId, queryByText } = renderAgenda();
+
+        expect(getByRole('combobox', { name: 'Group' })).toHaveTextContent('Eisenhower matrix');
+        expect(container.querySelector('#agenda-section-schedule')).toBeNull();
+        const grid = getByTestId('focus-matrix-grid');
+        const idsIn = (quadrant: string) => Array.from(getByTestId(`focus-matrix-quadrant-${quadrant}`).querySelectorAll<HTMLElement>('[data-task-id]'))
+            .map((element) => element.dataset.taskId);
+        expect(idsIn('importantUrgent')).toEqual(['urgent-next']);
+        expect(idsIn('urgentNotImportant')).toEqual(['plain-overdue']);
+        expect(idsIn('neither')).toEqual(['low-today']);
+        expect(within(getByTestId('focus-matrix-quadrant-importantUrgent')).getByText('Do these first.')).toBeInTheDocument();
+        expect(within(getByTestId('focus-matrix-quadrant-neither')).getAllByText('Neither').length).toBeGreaterThan(0);
+        expect(getByTestId('focus-matrix-empty-importantNotUrgent')).toHaveTextContent('Plan a time for these.');
+        expect(getByTestId('focus-matrix-empty-importantNotUrgent')).toHaveTextContent('Drag a task here, or set its priority to this quadrant.');
+        const rowLabels = (quadrant: string) => Array.from(getByTestId(`focus-matrix-quadrant-${quadrant}`).querySelectorAll<HTMLElement>('[aria-expanded][aria-label]'))
+            .map((element) => element.getAttribute('aria-label') ?? '');
+        expect(rowLabels('importantUrgent').join()).toContain('Priority: Important and urgent');
+        expect(rowLabels('neither').join()).toContain('Priority: Neither');
+        expect([...rowLabels('importantUrgent'), ...rowLabels('neither')].join()).not.toMatch(/Priority: (Urgent|Low)\b/);
+        expect(within(grid).getAllByRole('button', { name: 'Move to another quadrant' }).length).toBe(3);
+        const reviewDue = queryByText('Review Due');
+        expect(reviewDue).not.toBeNull();
+        expect(grid.compareDocumentPosition(reviewDue as Node) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+        expect(within(grid).queryByText('waiting-due')).toBeNull();
+    });
+
+    it('writes only the priority when a task is dropped on another quadrant (#1179)', async () => {
+        vi.useFakeTimers({ now: new Date(nowIso), toFake: ['Date'] });
+        const overdue: Task = { id: 'plain-overdue', title: 'plain-overdue', status: 'next', contexts: [], tags: [], dueDate: '2026-02-20',
+            startTime: '2026-02-19T09:00:00.000Z', createdAt: nowIso, updatedAt: nowIso };
+        useTaskStore.setState({ tasks: [overdue], _allTasks: [overdue], settings: { gtd: { focusGroupBy: 'matrix' }, features: { matrix: true } } });
+        const updateTask = vi.fn().mockResolvedValue({ success: true });
+        const originalUpdateTask = useTaskStore.getState().updateTask;
+        useTaskStore.setState({ updateTask } as never);
+        onTestFinished(() => useTaskStore.setState({ updateTask: originalUpdateTask }));
+        renderAgenda();
+        const drop = (over: string | null) => act(() => {
+            capturedFocusDndProps.onDragEnd?.({ active: { id: 'plain-overdue' }, over: over ? { id: over } : null });
+        });
+        drop('matrix:urgentNotImportant');
+        drop(null);
+        expect(updateTask).not.toHaveBeenCalled();
+        drop('matrix:importantNotUrgent');
+        expect(updateTask).toHaveBeenLastCalledWith('plain-overdue', { priority: 'high' });
+        drop('matrix:neither');
+        expect(updateTask).toHaveBeenLastCalledWith('plain-overdue', { priority: 'low' });
+        expect(updateTask).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+        ['the Eisenhower matrix switch is off', {}],
+        ['Priorities is off', { priorities: false, matrix: true }],
+    ])('drops the matrix grouping while %s', (_label, features) => {
+        const plain: Task = { ...focusedTask, id: 'plain', title: 'Plain task', isFocusedToday: false, checklist: undefined, priority: 'urgent' };
+        useTaskStore.setState({
+            tasks: [plain], _allTasks: [plain],
+            settings: { gtd: { focusGroupBy: 'matrix' }, features },
+        });
+
+        const { getByRole, queryByTestId, getByText, queryByText } = renderAgenda();
+
+        expect(queryByTestId('focus-matrix-grid')).toBeNull();
+        expect(getByText('Plain task')).toBeInTheDocument();
+        expect(getByRole('combobox', { name: 'Group' })).not.toHaveTextContent('Eisenhower matrix');
+        expect(queryByText('Important and urgent')).toBeNull();
+    });
+
     it('keeps the focus cap disabled when search hides every starred task', () => {
         const hiddenFocused = Array.from({ length: 5 }, (_, index): Task => ({
             ...focusedTask,
@@ -230,20 +313,70 @@ describe('AgendaView', () => {
         expect(getByText('Checklist item')).toBeInTheDocument();
     });
 
-    it('marks every starred Focus row so it reads as one highlighted group, and leaves other rows plain (#1302)', () => {
+    it('drops the starred tint inside Todays Focus while keeping each row star and the tint in other Focus sections (#1689)', () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date(nowIso));
+        setAgendaTasks([
+            makeAgendaTask('star-1', 'First starred', { isFocusedToday: true }),
+            makeAgendaTask('star-2', 'Second starred', { isFocusedToday: true }),
+            makeAgendaTask('starred-later', 'Starred for later', { isFocusedToday: true, startTime: '2026-03-03' }),
+            makeAgendaTask('plain-next', 'Plain next action'),
+        ]);
+        const { getByRole, getByTestId, getByText } = renderAgenda();
+
+        const focusSection = getByTestId('todays-focus-section');
+        expect(focusSection.querySelectorAll('[data-focus-row]')).toHaveLength(0);
+        expect(focusSection.querySelectorAll('[data-task-id]')).toHaveLength(2);
+        expect(getByText('First starred').closest('[data-focus-row]')).toBeNull();
+        expect(getByText('Second starred').closest('[data-focus-row]')).toBeNull();
+        expect(getByText('First starred').closest('[data-task-id]')?.querySelector('button[aria-label="Remove from focus"]')).not.toBeNull();
+        expect(getByText('Starred for later').closest('[data-focus-row]')).not.toBeNull();
+        expect(getByText('Plain next action').closest('[data-focus-row]')).toBeNull();
+
+        fireEvent.click(getByRole('button', { name: 'Select' }));
+        expect(getByTestId('todays-focus-section').querySelectorAll('[data-focus-row]')).toHaveLength(0);
+    });
+
+    it('keeps tasks completed in Focus in their sections, checked and dimmed, until Focus is left (#1302)', async () => {
         setAgendaTasks([
             makeAgendaTask('star-1', 'First starred', { isFocusedToday: true }),
             makeAgendaTask('star-2', 'Second starred', { isFocusedToday: true }),
             makeAgendaTask('plain-next', 'Plain next action'),
         ]);
-        const { getByTestId, getByText } = renderAgenda();
+        const view = renderAgenda();
+        const rowOf = (title: string) => view.getByText(title).closest<HTMLElement>('[data-task-id]')!;
 
-        const marked = [...getByTestId('todays-focus-section').querySelectorAll('[data-focus-row]')];
-        expect(marked.map((row) => row.textContent)).toEqual([
-            expect.stringContaining('First starred'),
-            expect.stringContaining('Second starred'),
+        fireEvent.click(rowOf('First starred').querySelector('[data-task-complete]')!);
+        fireEvent.click(rowOf('Plain next action').querySelector('[data-task-complete]')!);
+        await waitFor(() => expect(rowOf('First starred').dataset.recentlyCompleted).toBe('true'));
+        await waitFor(() => expect(rowOf('Plain next action').dataset.recentlyCompleted).toBe('true'));
+        expect(useTaskStore.getState()._tasksById.get('star-1')?.status).toBe('done');
+
+        const focusRows = [...view.getByTestId('todays-focus-section').querySelectorAll<HTMLElement>('[data-task-id]')];
+        expect(focusRows.map((row) => row.dataset.taskId)).toEqual(['star-1', 'star-2']);
+
+        view.unmount();
+        const back = renderAgenda();
+        expect(back.queryByText('First starred')).toBeNull();
+        expect(back.queryByText('Plain next action')).toBeNull();
+        expect(back.getByText('Second starred')).toBeInTheDocument();
+    });
+
+    it('completes down Focus with repeated x presses and keeps each row (#1302)', async () => {
+        setAgendaTasks([
+            makeAgendaTask('star-1', 'First starred', { isFocusedToday: true }),
+            makeAgendaTask('star-2', 'Second starred', { isFocusedToday: true }),
+            makeAgendaTask('plain-next', 'Plain next action'),
         ]);
-        expect(getByText('Plain next action').closest('[data-focus-row]')).toBeNull();
+        const view = renderAgendaWithKeyboard();
+        const status = (id: string) => useTaskStore.getState()._tasksById.get(id)?.status;
+        fireEvent.keyDown(window, { key: 'x' });
+        await waitFor(() => expect(status('star-1')).toBe('done'));
+        await waitFor(() => expect(view.getByText('First starred').closest('[data-task-id]')).toHaveAttribute('data-recently-completed', 'true'));
+        fireEvent.keyDown(window, { key: 'x' });
+        await waitFor(() => expect(status('star-2')).toBe('done'));
+        expect(status('star-1')).toBe('done');
+        expect(status('plain-next')).toBe('next');
     });
 
     it('keeps the starred highlight on a starred task that shows in another Focus section (#1302)', () => {
@@ -2203,6 +2336,25 @@ describe('AgendaView', () => {
         expect(getByRole('combobox', { name: 'Group' })).toHaveTextContent('Context');
     });
 
+    it('hides only the context a Focus group already shows, and shows it again without grouping (#1703)', () => {
+        const errand: Task = {
+            id: 'errand-task', title: 'Errand', status: 'next', contexts: ['@home', '@phone'], tags: [],
+            createdAt: nowIso, updatedAt: nowIso,
+        };
+        useTaskStore.setState({ tasks: [errand], _allTasks: [errand], projects: [], _allProjects: [], areas: [], _allAreas: [], settings: {}, highlightTaskId: null });
+        useUiStore.setState((state) => ({ listOptions: { ...state.listOptions, showDetails: true, focusGroupBy: 'context' } }));
+        const contextsByRow = (container: HTMLElement) => Array.from(container.querySelectorAll<HTMLElement>('[data-task-id="errand-task"]'),
+            (row) => Array.from(row.querySelectorAll('.metadata-badge--context'), (badge) => badge.textContent?.trim()));
+
+        const grouped = renderAgenda();
+        expect(contextsByRow(grouped.container)).toEqual([['@phone'], ['@home']]);
+        grouped.unmount();
+
+        useUiStore.setState((state) => ({ listOptions: { ...state.listOptions, focusGroupBy: 'none' } }));
+        const flat = renderAgenda();
+        expect(contextsByRow(flat.container)).toEqual([['@home', '@phone']]);
+    });
+
     it('cancels and confirms saved Focus filter deletion from its menu', async () => {
         const deskTask: Task = {
             id: 'desk-task',
@@ -2617,6 +2769,47 @@ describe('AgendaView', () => {
                 groupBy: 'project',
             });
         });
+    });
+
+    it('keeps the chosen Focus sort and group in synced settings across a remount and a saved filter toggle (#1302)', async () => {
+        useTaskStore.setState({
+            tasks: [],
+            _allTasks: [],
+            projects: [],
+            _allProjects: [],
+            areas: [],
+            _allAreas: [],
+            settings: {
+                savedFilters: [{
+                    id: 'filter-due',
+                    name: 'Due first',
+                    view: 'focus',
+                    criteria: {},
+                    sortBy: 'due',
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                }],
+            },
+            highlightTaskId: null,
+        });
+
+        const first = renderAgenda();
+        selectToolbarOption('Sort', 'Start date', { getByRole: first.getByRole });
+        selectToolbarOption('Group', 'Project', { getByRole: first.getByRole });
+        await waitFor(() => {
+            expect(useTaskStore.getState().settings.gtd).toMatchObject({ focusSortBy: 'start', focusGroupBy: 'project' });
+        });
+        expect(useUiStore.getState().listOptions.focusGroupBy).toBe('none');
+        first.unmount();
+
+        const { getByRole } = renderAgenda();
+        expect(getByRole('combobox', { name: 'Sort' })).toHaveTextContent('Start date');
+        expect(getByRole('combobox', { name: 'Group' })).toHaveTextContent('Project');
+        fireEvent.click(getByRole('button', { name: 'Due first' }));
+        expect(getByRole('combobox', { name: 'Sort' })).toHaveTextContent('Due date');
+        fireEvent.click(getByRole('button', { name: 'Due first' }));
+        expect(getByRole('combobox', { name: 'Sort' })).toHaveTextContent('Start date');
+        expect(useTaskStore.getState().settings.gtd?.focusSortBy).toBe('start');
     });
 
     it('treats a hidden Priority sort as Default after Priorities is disabled', async () => {

@@ -231,16 +231,19 @@ fun FocusGroupHeading(heading: JSONObject, onToggle: () -> Unit) {
     val title = heading.getString("title")
     val count = heading.getInt("count")
     val collapsed = heading.optBoolean("collapsed")
+    val description = heading.optString("description")
     val state = t(if (collapsed) "markdown.expand" else "markdown.collapse")
-    Row(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 6.dp).heightIn(min = 44.dp)
-        .clearAndSetSemantics { contentDescription = "$title $count"; role = Role.Button; onClick(label = state) { onToggle(); true } }
-        .clickable(onClick = onToggle).padding(top = 4.dp, start = 4.dp, end = 4.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(if (collapsed) "▸" else "▾", style = rnText(12, 400), color = c.secondaryText, textAlign = TextAlign.Center, modifier = Modifier.width(14.dp))
-        Box(Modifier.size(8.dp).clip(CircleShape).background(if (muted) c.secondaryText else LocalTheme.current.identityColorOrNull(heading.menuText("dotColor")) ?: c.tint))
-        Text(title.uppercase(), style = rnText(13, 700, letterSpacing = 0.6f), color = if (muted) c.secondaryText else c.text, maxLines = 1,
-            overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-        Text("$count", style = rnText(12, 700), color = c.secondaryText)
+    Column(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 6.dp)
+        .clearAndSetSemantics { contentDescription = if (description.isEmpty()) "$title $count" else "$title $count $description"; role = Role.Button; onClick(label = state) { onToggle(); true } }
+        .clickable(onClick = onToggle).padding(top = 4.dp, start = 4.dp, end = 4.dp)) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(if (collapsed) "▸" else "▾", style = rnText(12, 400), color = c.secondaryText, textAlign = TextAlign.Center, modifier = Modifier.width(14.dp))
+            Box(Modifier.size(8.dp).clip(CircleShape).background(if (muted) c.secondaryText else LocalTheme.current.identityColorOrNull(heading.menuText("dotColor")) ?: c.tint))
+            Text(title.uppercase(), style = rnText(13, 700, letterSpacing = 0.6f), color = if (muted) c.secondaryText else c.text, maxLines = 1,
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+            Text("$count", style = rnText(12, 700), color = c.secondaryText)
+        }
+        if (description.isNotEmpty() && !collapsed) Text(description, style = rnText(12, 400), color = c.secondaryText, modifier = Modifier.padding(start = 30.dp, bottom = 4.dp))
     }
 }
 
@@ -378,9 +381,9 @@ private fun FocusSheet(model: InboxViewModel, filters: Boolean = false, tall: Bo
     val close = t("common.close")
     val bottom = if (filters) max(12.dp, windowNavigationBottom()) else 20.dp
     Box(Modifier.fillMaxSize().windowScrim(theme.scrim).clickable(role = Role.Button) { model.menu.focusControls.keepDialog(null) }.semantics { contentDescription = close }) {
-        val shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+        val shape = sheetShape(24.dp)
         val height = (LocalConfiguration.current.screenHeightDp * (if (filters) 0.82f else 0.78f)).dp
-        Column(Modifier.align(Alignment.BottomCenter).windowImePadding().fillMaxWidth().then(if (tall) Modifier.height(height) else Modifier.heightIn(max = height))
+        Column(Modifier.align(sheetAlignment()).windowImePadding().fillMaxWidth().then(if (tall) Modifier.height(height) else Modifier.heightIn(max = height))
             .clip(shape).background(c.cardBg).rnBorder(1.dp, c.border, shape).pointerInput(Unit) { detectTapGestures { } }
             .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = bottom), content = content)
     }
@@ -412,7 +415,7 @@ private fun ViewOptionsSheet(model: InboxViewModel, controls: JSONObject) = with
             val sorts = sort.menuObjects("options")
             GrowingChipRows(sorts.size) { index ->
                 val option = sorts[index]
-                SheetChip(option.getString("label"), option.getBoolean("selected"), false, enabled = idle) { edit(option.getJSONObject("edit")) }
+                SheetChip(option.getString("label"), option.getBoolean("selected"), false, enabled = idle) { sort(option.getString("value")) }
             }
             val grouping = view.getJSONObject("group")
             SheetLabel(grouping.getString("label"))

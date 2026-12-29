@@ -6,9 +6,14 @@ import XCTest
 private final class ForegroundCleanupJobs: @unchecked Sendable {
     private let lock = NSLock()
     private var value: NativeAttachmentFileJobs?
-    private var count = 0
+    private var count = 0, latest: String?
     func set(_ jobs: NativeAttachmentFileJobs) { lock.lock(); value = jobs; lock.unlock() }
-    func record() { lock.lock(); count += 1; lock.unlock() }
+    func record(_ id: String? = nil) { lock.lock(); count += 1; latest = id; lock.unlock() }
+    var latestJobCancelled: Bool {
+        lock.lock(); let jobs = value, id = latest; lock.unlock()
+        guard let jobs, let id else { return false }
+        return jobs.jobCancelled(id)
+    }
     var submitted: Int { lock.lock(); defer { lock.unlock() }; return count }
     var jobs: NativeAttachmentFileJobs? { lock.lock(); defer { lock.unlock() }; return value }
 }
@@ -296,7 +301,7 @@ final class NativeForegroundCleanupTests: XCTestCase {
             let reached = expectation(description: mode + " foreground retirement entered"), release = DispatchSemaphore(value: 0)
             let counter = ForegroundCleanupJobs(), hooks = NativeAttachmentHostHooks()
             hooks.configureJobs = { jobs in
-                counter.set(jobs); jobs.beforeWork = { _, _ in counter.record() }
+                counter.set(jobs); jobs.beforeWork = { id, _ in counter.record(id) }
                 jobs.beforeRetirementUnlink = {
                     reached.fulfill()
                     guard release.wait(timeout: .now() + 10) == .success else { throw HostFailure("Foreground fixture barrier timed out") }
@@ -307,7 +312,11 @@ final class NativeForegroundCleanupTests: XCTestCase {
             let operation = Task { try await value.foregroundSync(command: "syncNow", requestJSON: outer) }
             defer { release.signal() }; await fulfillment(of: [reached], timeout: 10)
             var closing: Task<Void, Never>?
-            if mode == "cancel" { operation.cancel() }
+            if mode == "cancel" {
+                operation.cancel()
+                let aborted = expectation(for: NSPredicate { _, _ in counter.latestJobCancelled }, evaluatedWith: nil)
+                await fulfillment(of: [aborted], timeout: 10)
+            }
             else {
                 let closeStarted = expectation(description: "Foreground close entered")
                 closing = Task { closeStarted.fulfill(); await value.close() }
@@ -366,7 +375,7 @@ final class NativeForegroundCleanupTests: XCTestCase {
         try await configured(value, counter: counter); _ = try await value.start(); let before = try rows(), outer = try input([request()])
         let pending = try json(["version": 2, "method": "complete", "argumentsJSON": json([taskID])])
         try Data(pending.utf8).write(to: journal)
-        await assertFailure(foregroundFailure) { try await value.foregroundSync(command: "syncNow", requestJSON: outer) }
+        await assertFailure("NOT_READY: Sync is busy (save-journal)") { try await value.foregroundSync(command: "syncNow", requestJSON: outer) }
         XCTAssertEqual(try Data(contentsOf: journal), Data(pending.utf8)); try FileManager.default.removeItem(at: journal)
         let raw: [String: Any] = ["title": "", "note": "", "location": "", "estimate": "", "estimateResolved": "", "timeSpent": "", "timeSpentResolved": "",
             "tokens": [:], "tokenCanonical": [:], "tokenResolved": [:], "tokenEdited": [], "checklistInputs": [:], "checklistAppend": "", "relativeAmount": "", "relativeUnit": "", "relativeOwned": false,
@@ -376,10 +385,10 @@ final class NativeForegroundCleanupTests: XCTestCase {
         let snapshot = EditorDraftSnapshot(sessionID: UUID().uuidString.lowercased(), taskID: taskID, generation: 1, payloadJSON: try json(payload))
         try await value.checkpointEditorDraft(snapshot)
         let editor = EditorDraftStore(databaseURL: database), editorBefore = try Data(contentsOf: editor.url)
-        await assertFailure(foregroundFailure) { try await value.foregroundSync(command: "syncNow", requestJSON: outer) }
+        await assertFailure("NOT_READY: Sync is busy (editor-drafts)") { try await value.foregroundSync(command: "syncNow", requestJSON: outer) }
         _ = try await value.beginAttachmentDraftV3(expectedSession: snapshot.sessionID, expectedGeneration: 1)
         let sidecar = NativeAttachmentDraftStore(databaseURL: database), sidecarBefore = try Data(contentsOf: sidecar.url)
-        await assertFailure(foregroundFailure) { try await value.foregroundSync(command: "syncNow", requestJSON: outer) }
+        await assertFailure("NOT_READY: Sync is busy (editor-drafts)") { try await value.foregroundSync(command: "syncNow", requestJSON: outer) }
         XCTAssertEqual(try Data(contentsOf: editor.url), editorBefore); XCTAssertEqual(try Data(contentsOf: sidecar.url), sidecarBefore)
         XCTAssertEqual(counter.submitted, 0); XCTAssertEqual(try rows(), before); XCTAssertEqual(try Data(contentsOf: target), bytes)
         XCTAssertFalse(FileManager.default.fileExists(atPath: journal.path)); await value.close()

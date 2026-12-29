@@ -146,6 +146,8 @@ function QuickPanelHarness({ initialDraft, ...overrides }: Partial<InboxProcessi
             setNextActionDraft={noop}
             extraActionDrafts={[]}
             setExtraActionDrafts={noop}
+            projectDueDate=""
+            setProjectDueDate={noop}
             addProject={async () => null}
             onSubmit={noop}
             {...overrides}
@@ -219,6 +221,8 @@ function WizardHarness({ processingStep = 'refine' as ProcessingStep, initialDra
             nextActionDraft=""
             extraActionDrafts={[]}
             setExtraActionDrafts={noop}
+            projectDueDate=""
+            setProjectDueDate={noop}
             handleConvertToProject={noop}
             projectSearch=""
             setProjectSearch={noop}
@@ -290,6 +294,20 @@ describe('Inbox processing similar-task hint', () => {
     });
 });
 
+describe('Inbox processing guided project conversion', () => {
+    it('says why Create project is unavailable (#1675)', () => {
+        const { getByRole, getByText, rerender } = render(
+            <WizardHarness processingStep="project" convertToProject processingTask={{ ...processingTask, checklist: [] }} />,
+        );
+        const create = getByRole('button', { name: 'process.createProject' }) as HTMLButtonElement;
+        expect(create.disabled).toBe(true);
+        expect(getByText('process.nextActionRequired').id).toBe(create.getAttribute('aria-describedby'));
+        rerender(<WizardHarness processingStep="project" convertToProject nextActionDraft="Call" processingTask={{ ...processingTask, checklist: [] }} />);
+        expect(create.disabled).toBe(false);
+        expect(create.getAttribute('aria-describedby')).toBeNull();
+    });
+});
+
 describe('InboxProcessingQuickPanel draft editing', () => {
     afterEach(() => {
         cleanup();
@@ -298,6 +316,16 @@ describe('InboxProcessingQuickPanel draft editing', () => {
     it('keeps the Quick/Guided switch on the one-page quick panel (#1206)', () => {
         const { getByRole } = render(<QuickPanelHarness />);
         expect(getByRole('button', { name: 'process.modeGuided' })).toBeInTheDocument();
+    });
+
+    it('saves a picture pasted into the notes through the processing importer (#1684)', async () => {
+        const onImportPastedImage = vi.fn(async () => [{ id: 'inbox-image', kind: 'file' as const, title: 'p.png', uri: '/data/attachments/inbox-image.png', createdAt: '', updatedAt: '' }]);
+        const { getByLabelText } = render(<QuickPanelHarness onImportPastedImage={onImportPastedImage} />);
+        const notes = getByLabelText('taskEdit.descriptionLabel') as HTMLTextAreaElement;
+        const html = '<p><b>Receipt</b></p><p><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGOQq7hDEmIY1TCqYfhqAAD2K3IQoc2C5QAAAABJRU5ErkJggg==" alt="receipt"></p>';
+        fireEvent.paste(notes, { clipboardData: { items: [], files: [], types: ['text/html'], getData: (type: string) => (type === 'text/html' ? html : 'Receipt') } });
+        await vi.waitFor(() => expect((getByLabelText('taskEdit.descriptionLabel') as HTMLTextAreaElement).value).toBe('**Receipt**\n\n![receipt](mindwtr://attachment/inbox-image)'));
+        expect(onImportPastedImage).toHaveBeenCalledOnce();
     });
 
     it('writes title edits through the draft', () => {
@@ -320,6 +348,17 @@ describe('InboxProcessingQuickPanel draft editing', () => {
         fireEvent.click(getByText('+ process.addAnotherAction'));
 
         expect(setExtraActionDrafts).toHaveBeenCalledWith(['Book venue', '']);
+    });
+
+    it('labels the project fields and groups for assistive technology (#1675)', () => {
+        const { getByRole, getByLabelText } = render(<QuickPanelHarness convertToProject />);
+
+        expect(getByRole('region', { name: 'taskEdit.projectLabel' })).toBeTruthy();
+        expect(getByRole('region', { name: 'process.nextAction' })).toBeTruthy();
+        expect(getByLabelText('taskEdit.areaLabel').getAttribute('aria-haspopup')).toBe('listbox');
+        expect(document.querySelector('section[aria-label]')).toBeNull();
+        const dueLabel = Array.from(document.querySelectorAll('label')).find((label) => label.textContent === 'taskEdit.dueDateLabel')!;
+        expect(document.getElementById(dueLabel.htmlFor)?.tagName).toBe('INPUT');
     });
 
     it('uses the title input as the only project name input during conversion', () => {
@@ -449,13 +488,13 @@ describe('InboxProcessingWizard draft editing', () => {
 
     it('offers independent project name and next action fields in the project step', () => {
         const setProjectName = vi.fn();
-        const { getByLabelText } = render(
+        const { getByLabelText, getByRole } = render(
             <WizardHarness processingStep="project" convertToProject nextActionDraft="Call Alex" setProjectName={setProjectName} />,
         );
 
         fireEvent.change(getByLabelText('projects.projectName'), { target: { value: 'Launch event' } });
         expect(setProjectName).toHaveBeenCalledWith('Launch event');
-        expect(getByLabelText('process.nextAction')).toHaveValue('Call Alex');
+        expect(getByRole('textbox', { name: 'process.nextAction' })).toHaveValue('Call Alex');
     });
 
     it('writes organization-step selections through the draft', () => {

@@ -49,11 +49,18 @@ import org.json.JSONObject
 import tech.dongdongbh.mindwtr.pilot.core.CoreHost
 
 
+internal const val GMAIL_CAPTURE_RELEASED = false
+
+internal fun gmailSectionShown(released: Boolean, accountSeen: Boolean, config: JSONObject?): Boolean =
+    released || accountSeen || config?.optBoolean("connected") == true
+
+
 class GmailCaptureModel(private val menu: MenuModel) {
     private val shell get() = menu.shell
 
     var open by mutableStateOf(false); private set
     var config by mutableStateOf<JSONObject?>(null); private set
+    var accountSeen by mutableStateOf(false); private set
     var labels by mutableStateOf<List<JSONObject>>(emptyList()); private set
     var labelId by mutableStateOf(""); private set
     var pickerOpen by mutableStateOf(false); private set
@@ -113,7 +120,7 @@ class GmailCaptureModel(private val menu: MenuModel) {
     fun leave() {
         generation += 1
         mounted = false
-        open = false; config = null; labels = emptyList(); labelId = ""; pickerOpen = false
+        open = false; config = null; accountSeen = false; labels = emptyList(); labelId = ""; pickerOpen = false
         operation = null; error = null; notice = null; receiptsReset = false
     }
 
@@ -145,6 +152,7 @@ class GmailCaptureModel(private val menu: MenuModel) {
     }
 
     private fun retireAccount() {
+        accountSeen = accountSeen || config?.optBoolean("connected") == true
         config = config?.let { JSONObject(it.toString()).put("connected", false).put("account", JSONObject.NULL)
             .put("accountId", JSONObject.NULL).put("labelId", JSONObject.NULL).put("enabled", false) }
         labels = emptyList()
@@ -208,6 +216,7 @@ internal fun GmailCaptureSection(model: InboxViewModel) {
     val c = LocalTheme.current.colors
     LaunchedEffect(Unit) { gmail.mount() }
     val config = gmail.config
+    if (!gmailSectionShown(GMAIL_CAPTURE_RELEASED, gmail.accountSeen, config)) return
     val connected = config?.optBoolean("connected") == true
     val busy = gmail.busy
     Box(Modifier.padding(top = 12.dp).testTag("gmail-capture-section")) {
@@ -291,7 +300,7 @@ internal fun GmailLabelPicker(model: InboxViewModel) {
     val theme = LocalTheme.current
     val c = theme.colors
     BackHandler { gmail.closePicker() }
-    BoxWithConstraints(Modifier.fillMaxSize().windowScrim(theme.settingsScrim).pointerInput(Unit) { detectTapGestures { gmail.closePicker() } }.padding(20.dp),
+    BoxWithConstraints(Modifier.fillMaxSize().windowScrim(theme.settingsScrim).pointerInput(Unit) { detectTapGestures { gmail.closePicker() } }.dialogFrame().padding(20.dp),
         contentAlignment = Alignment.Center) {
         val shape = RoundedCornerShape(16.dp)
         Column(Modifier.widthIn(max = 440.dp).fillMaxWidth().heightIn(max = maxHeight * 0.7f).clip(shape).background(c.cardBg)

@@ -307,6 +307,26 @@ final class NativeHTTPHostTests: XCTestCase {
         }
     }
 
+    func testOversizedRequestBodyNamesTheUploadLimitAndSendsNothing() throws {
+        let faults = faults { $0.reply() }; faults.httpByteLimit = 4
+        let jobs = NativeHTTPJobs(registry: NativeAttachmentLocalRequests(), faults: faults)
+        defer { jobs.shutdown() }
+        let request: [String: Any] = ["url": base, "method": "PUT", "redirect": "follow", "headers": []]
+        for body: [String: Any] in [["text": "12345"], ["base64": Data([1, 2, 3, 4, 5]).base64EncodedString()]] {
+            XCTAssertThrowsError(try jobs.submit(json(request.merging(body) { $1 }))) { error in
+                XCTAssertEqual(error.localizedDescription, "Request exceeds the 4 byte upload limit")
+            }
+        }
+        XCTAssertThrowsError(try jobs.submit(String(repeating: " ", count: 12 * 1024 * 1024 + 1))) { error in
+            XCTAssertEqual(error.localizedDescription, "Request exceeds the 4 byte upload limit")
+        }
+        XCTAssertThrowsError(try jobs.submit(json(request.merging(["base64": "!!!!"]) { $1 }))) { error in
+            XCTAssertEqual(error.localizedDescription, "HTTP request is invalid")
+        }
+        XCTAssertEqual(state.count, 0)
+        XCTAssertEqual(jobs.counters.jobs, 0)
+    }
+
     func testAbortPreservesReasonAndLateAnswerDrainsBeforeNextFetch() async throws {
         let faults = faults { transport in
             if transport.request.url!.path == "/hold" { transport.reply(Data([1]), headers: ["Content-Length": "100"], finish: false) }
@@ -425,17 +445,42 @@ final class NativeHTTPHostTests: XCTestCase {
         XCTAssertEqual(jobs.counters.jobs, 0)
     }
 
-    func testTwoRetainedSlotsRefuseThirdAndReleaseAfterBodyDelivery() async throws {
+    func testFifthConcurrentFetchWaitsForASlotAndAllFiveDeliver() async throws {
         let faults = faults { $0.reply(Data([6]), headers: ["Content-Length":"1"]) }
         let host = try host("""
-        const url=\(try literal(base)), first=fetch(url), second=fetch(url); let capacity=false;
-        try{await fetch(url)}catch(e){capacity=e.name==='TypeError'&&e.message==='HTTP bridge is unavailable or at capacity'}
-        const pair=await Promise.all([first,second]); const bytes=await Promise.all(pair.map(r=>r.arrayBuffer()));
-        const next=await fetch(url); return {capacity,lengths:bytes.map(b=>b.byteLength),next:(await next.arrayBuffer()).byteLength};
+        const url=\(try literal(base)), responses=await Promise.all([fetch(url), fetch(url), fetch(url), fetch(url), fetch(url)]);
+        const bytes=await Promise.all(responses.map(r=>r.arrayBuffer()));
+        const next=await fetch(url); return {lengths:bytes.map(b=>b.byteLength),next:(await next.arrayBuffer()).byteLength};
         """, faults: faults)
         try await start(host); let result = try await probe(host)
-        XCTAssertEqual(result["capacity"] as? Bool, true); XCTAssertEqual(result["lengths"] as? [Int], [1,1])
-        XCTAssertEqual(result["next"] as? Int, 1); XCTAssertEqual(state.count, 3); try await drained()
+        XCTAssertEqual(result["lengths"] as? [Int], [1,1,1,1,1])
+        XCTAssertEqual(result["next"] as? Int, 1); XCTAssertEqual(state.count, 6); try await drained()
+    }
+
+    func testAnAbortedUnansweredFetchWritesThePathLineWithoutTheHost() async throws {
+        let faults = faults { _ in }
+        let host = try host("""
+        const controller=new AbortController(), pending=fetch(\(try literal(base + "v1/data")), {signal:controller.signal});
+        setTimeout(()=>controller.abort(), 200); let aborted=false;
+        try{await pending}catch(e){aborted=e.name==='AbortError'} return {aborted};
+        """, faults: faults)
+        try await start(host); let result = try await probe(host)
+        XCTAssertEqual(result["aborted"] as? Bool, true)
+        let log = root.appendingPathComponent("logs/mindwtr.log")
+        var lines: [String] = []
+        for _ in 0..<500 {
+            lines = ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+                .filter { $0.contains("v1.4.1/ios-http-unanswered-path") }
+            if !lines.isEmpty { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(lines.count, 1)
+        let line = try object(try XCTUnwrap(lines.first))
+        XCTAssertEqual(line["message"] as? String, "Native iOS HTTP request ended without an answer")
+        let context = try XCTUnwrap(line["context"] as? [String: Any])
+        XCTAssertEqual(context["outcome"] as? String, "cancelled")
+        XCTAssertFalse(try XCTUnwrap(lines.first).contains(hostname)); XCTAssertFalse(try XCTUnwrap(lines.first).contains("v1/data"))
+        try await drained()
     }
 
     func testCloseTrailingHeldCompletionRetainsLockUntilDelegateDrains() async throws {

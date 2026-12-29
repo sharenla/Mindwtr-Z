@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_FOCUS_CONTROL_STATE, type FocusControlState } from './focus-controls';
-import { focusControlsWrites, loadFocusControlsFixture, seedFocusControlsStore } from './focus-controls.replay';
+import { focusControlsWrites, loadFocusControlsFixture, seedFocusControlsStore, syncFocusSort } from './focus-controls.replay';
 import { loadTranslations } from './i18n/i18n-loader';
 import { createNativeHostContract } from './native-host-contract';
 import { flushPendingSave, resetForTests, useTaskStore } from './store';
@@ -60,11 +60,36 @@ describe('native checked Focus grouping', () => {
         expect(focusControlsWrites()).toEqual([]);
     });
 
+    it('offers Energy sort and grouping only while a Focus task has an energy level, and reads a stored choice as the default without one (#1702)', async () => {
+        const host = await open();
+        useTaskStore.setState((state) => ({ settings: { ...state.settings, gtd: { ...state.settings.gtd, focusSortBy: 'energy', focusGroupBy: 'energy' } } }));
+        const controls = { ...DEFAULT_FOCUS_CONTROL_STATE, sortBy: 'energy' as const };
+        const read = () => {
+            const sort = value(host.getFocusSortOptions({ controls })).choices;
+            const group = value(host.getFocusGroupOptions({ controls })).choices;
+            return {
+                sort: sort.map((choice) => choice.value), sortSelected: sort.find((choice) => choice.selected)?.value,
+                group: group.map((choice) => choice.value), groupSelected: group.find((choice) => choice.selected)?.value,
+            };
+        };
+        expect(read()).toMatchObject({ sortSelected: 'energy', groupSelected: 'energy' });
+        expect(read().sort).toContain('energy');
+        expect(read().group).toContain('energy');
+        const withoutEnergy = <T extends { energyLevel?: unknown }>(tasks: T[]) => tasks.map(({ energyLevel: _energy, ...task }) => task as T);
+        useTaskStore.setState((state) => ({ tasks: withoutEnergy(state.tasks), _allTasks: withoutEnergy(state._allTasks) }));
+        expect(read()).toMatchObject({ sortSelected: 'default', groupSelected: 'none' });
+        expect(read().sort).not.toContain('energy');
+        expect(read().group).not.toContain('energy');
+        expect(useTaskStore.getState().settings.gtd).toMatchObject({ focusSortBy: 'energy', focusGroupBy: 'energy' });
+        expect(focusControlsWrites()).toEqual([]);
+    });
+
     it('writes one GTD scalar, detaches a saved filter, and preserves unrelated data', async () => {
         const host = await open();
         const state = useTaskStore.getState();
         const before = structuredClone({ tasks: state._allTasks, projects: state._allProjects, sections: state._allSections,
             areas: state._allAreas, people: state._allPeople, savedFilters: state.settings.savedFilters });
+        syncFocusSort('due');
         const controls = { ...DEFAULT_FOCUS_CONTROL_STATE, sortBy: 'due' as const, savedFilterId: 'sf-phone' };
         const input = request(host, 'context', controls);
         expect(value(await host.setFocusGroupChecked(input))).toEqual({ groupBy: 'context', controls: { ...controls, savedFilterId: null } });
@@ -202,5 +227,31 @@ describe('native checked Focus grouping', () => {
         expect(await aba.setFocusGroupChecked(input)).toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } });
         expect(useTaskStore.getState().settings.gtd?.focusGroupBy).toBe('project');
         expect(focusControlsWrites()).toEqual([]);
+    });
+
+    it('writes matrix and reads Today and Next Actions as one grouped section above Review Due', async () => {
+        const host = await open();
+        expect(value(host.getFocusGroupOptions({ controls: DEFAULT_FOCUS_CONTROL_STATE })).choices.map((choice) => choice.value)).not.toContain('matrix');
+        await useTaskStore.getState().updateSettings({ features: { ...useTaskStore.getState().settings.features, matrix: true } });
+        const options = value(host.getFocusGroupOptions({ controls: DEFAULT_FOCUS_CONTROL_STATE }));
+        expect(options.choices.find((choice) => choice.value === 'matrix')?.label).toBe(english['focus.group.matrix']);
+        value(await host.setFocusGroupChecked(request(host, 'matrix')));
+        expect(useTaskStore.getState().settings.gtd?.focusGroupBy).toBe('matrix');
+        const before = value(host.getFocus({ limit: 100 })).sections;
+        const scheduled = before.find((section) => section.key === 'schedule')?.total ?? 0;
+        const next = before.find((section) => section.key === 'next')?.total ?? 0;
+        const grouped = value(host.getFocus({ limit: 100, controls: DEFAULT_FOCUS_CONTROL_STATE })).sections;
+        const keys = grouped.map((section) => section.key);
+        expect(keys).not.toContain('schedule');
+        if (keys.includes('reviewDue')) expect(keys.indexOf('next')).toBeLessThan(keys.indexOf('reviewDue'));
+        const matrix = grouped.find((section) => section.key === 'next')!;
+        expect(matrix.total).toBe(scheduled + next);
+        expect(scheduled).toBeGreaterThan(0);
+        const groups = (matrix as { groups?: { id: string; axis: string; count: number }[] }).groups ?? [];
+        expect(groups.length).toBeGreaterThan(0);
+        expect(groups.every((group) => group.id.startsWith('matrix:') && group.axis === 'matrix')).toBe(true);
+        expect(groups.every((group) => typeof (group as { description?: string }).description === 'string')).toBe(true);
+        expect(groups.reduce((sum, group) => sum + group.count, 0)).toBe(matrix.total);
+        expect(matrix.rows.some((row) => (row as { laterToday?: boolean }).laterToday)).toBe(false);
     });
 });

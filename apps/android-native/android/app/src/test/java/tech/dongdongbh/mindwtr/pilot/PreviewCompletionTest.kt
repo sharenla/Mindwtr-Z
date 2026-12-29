@@ -29,7 +29,7 @@ class PreviewCompletionTest {
 
 
     @Test fun pendingAppendPrecedesDoneWithoutLosingTheDirtyDraft() {
-        val original = TaskEditor.open(model(), "view").edit(mapOf("title" to "Edited", "description" to "Notes"))
+        val original = TaskEditor.open(model(), moreOpen = false).edit(mapOf("title" to "Edited", "description" to "Notes"))
             .copy(checklistAdd = " Pending item ").typed("tags", "#work")
         val queued = original.previewCompletionQueued()
         assertEquals("Edited", queued.text("title"))
@@ -46,7 +46,7 @@ class PreviewCompletionTest {
     }
 
     @Test fun aRefusedDraftEditCancelsCompletionAndPreservesPendingChecklistText() {
-        val queued = TaskEditor.open(model(), "view").copy(checklistAdd = "Item").previewCompletionQueued()
+        val queued = TaskEditor.open(model(), moreOpen = false).copy(checklistAdd = "Item").previewCompletionQueued()
         val refused = queued.refused(queued.pending.first())
         assertNull(refused.previewCompletionSeq)
         assertTrue(refused.pending.isEmpty())
@@ -57,9 +57,9 @@ class PreviewCompletionTest {
     @Test fun backdatedCompletionPreservesSelectedTimeAndMinutesInTheOwnedSaveQueue() {
         val current = model()
         val edit = JSONObject().put("type", "backdatedCompletion").put("day", "2026-11-18").put("time", "15:45").put("timeSpentText", "35")
-        val original = TaskEditor.open(current, "view").edit(mapOf("title" to "Edited")).copy(checklistAdd = "Item")
+        val original = TaskEditor.open(current, moreOpen = false).edit(mapOf("title" to "Edited")).copy(checklistAdd = "Item")
         val queued = original.previewCompletionQueued(edit)
-        val restored = TaskEditor.restore(current, queued.state())
+        val restored = TaskEditor.restore(current, queued.state()).editor
         assertEquals("Edited", restored.text("title"))
         assertEquals("Item", JSONObject(restored.pending.first().edit).getJSONObject("checklist").getString("title"))
         val completion = restored.pending.last()
@@ -71,25 +71,25 @@ class PreviewCompletionTest {
 
     @Test fun queuedAndReadyCompletionIntentsSurviveDraftRecovery() {
         val current = model()
-        val queued = TaskEditor.open(current, "view").copy(checklistAdd = "Item").previewCompletionQueued()
-        val restored = TaskEditor.restore(current, queued.state())
+        val queued = TaskEditor.open(current, moreOpen = false).copy(checklistAdd = "Item").previewCompletionQueued()
+        val restored = TaskEditor.restore(current, queued.state()).editor
         assertEquals(queued.previewCompletionSeq, restored.previewCompletionSeq)
         assertEquals(queued.pending, restored.pending)
         assertSame(restored, restored.previewCompletionQueued())
         val ready = queued.copy(pending = emptyList()).edit(mapOf("status" to "done"))
-        val readyRestored = TaskEditor.restore(current, ready.state())
+        val readyRestored = TaskEditor.restore(current, ready.state()).editor
         assertNotNull(readyRestored.previewCompletionSeq)
         assertEquals("done", readyRestored.text("status"))
         assertTrue(readyRestored.dirty)
-        assertNull(TaskEditor.restore(current, TaskEditor.open(current, "view").state().apply { remove("previewCompletionSeq") }).previewCompletionSeq)
+        assertNull(TaskEditor.restore(current, TaskEditor.open(current, moreOpen = false).state().apply { remove("previewCompletionSeq") }).editor.previewCompletionSeq)
     }
 
     @Test fun terminalReferenceAndReadOnlyDraftsCannotStartCompletion() {
         for (status in listOf("done", "archived", "reference")) {
-            val current = TaskEditor.open(model(status), "view")
+            val current = TaskEditor.open(model(status), moreOpen = false)
             assertSame(current, current.previewCompletionQueued())
         }
-        val readOnly = TaskEditor.open(model(readOnly = true), "view")
+        val readOnly = TaskEditor.open(model(readOnly = true), moreOpen = false)
         assertSame(readOnly, readOnly.previewCompletionQueued())
     }
 }

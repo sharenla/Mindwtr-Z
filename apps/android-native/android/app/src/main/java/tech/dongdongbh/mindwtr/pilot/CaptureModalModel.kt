@@ -16,6 +16,12 @@ import java.util.UUID
 val CAPTURE_MODAL_KINDS = setOf("captureModal", "captureModalLines")
 
 
+fun CaptureModal.asOneTask(plan: JSONObject): CaptureModal = copy(confirm = null, lineIds = emptyList(), queuedSave = false,
+    edits = edits + JSONObject().put("type", "setText").put("value", plan.getString("text"))
+        + JSONObject().put("type", "setDescription").put("value", plan.getString("note")))
+    .drafted("text", plan.getString("text")).drafted("description", plan.getString("note"))
+
+
 private val READ = JSONObject().put("read", true)
 
 
@@ -58,7 +64,7 @@ data class CaptureModal(
 class CaptureModalModel(private val shell: InboxViewModel, private val saved: SavedStateHandle, private val dir: File) {
 
     var open by mutableStateOf<CaptureModal?>(null); private set
-    private val file = File(dir, "modal")
+    val file = File(dir, "modal")
 
     private var inFlight: JSONObject? = null
 
@@ -85,8 +91,14 @@ class CaptureModalModel(private val shell: InboxViewModel, private val saved: Sa
     }
 
 
+    val hasDraft: Boolean get() = stored() != null
+
+    private fun wanted() = stored()?.takeIf { saved.get<Boolean>("captureModal") == true || it.pending != null }
+    val reopens: Boolean get() = wanted() != null
+
+
     fun resume() {
-        val restored = stored()?.takeIf { saved.get<Boolean>("captureModal") == true || it.pending != null }
+        val restored = wanted()
         if (restored == null) { keep(null); return }
 
         keep(restored.copy(edits = restored.edits + READ))
@@ -152,9 +164,10 @@ class CaptureModalModel(private val shell: InboxViewModel, private val saved: Sa
                 val draft = result.getJSONObject("draft").put("text", now.draft.getString("text")).put("description", now.draft.getString("description"))
                 keep(now.copy(draft = draft, view = result.getJSONObject("view"), edits = now.edits.drop(1)))
             }.onFailure { failure ->
+                if (shell.keptForRestart(failure)) return@background
 
                 Log.w(CoreHost.TAG, "Capture screen edit refused", failure)
-                shell.showToast(null, (failure.message ?: failure.javaClass.simpleName).substringAfter(": "), "warning")
+                shell.showToast(null, shell.userMessage(failure), "warning")
                 keep(now.copy(edits = emptyList(), queuedSave = null))
             }
             pump()
@@ -189,6 +202,16 @@ class CaptureModalModel(private val shell: InboxViewModel, private val saved: Sa
 
 
     fun cancelLines() { open?.let { keep(it.copy(confirm = null, lineIds = emptyList())) } }
+
+
+    fun createOneTask() {
+        val current = open ?: return
+        if (current.lineIds.isEmpty() || current.pending != null || shell.busy || shell.failedAction != null) return
+        val request = JSONObject().put("text", current.draft.getString("text")).put("note", current.draft.getString("description")).toString()
+        readThenPump(shell::performThen, shell::ui, ::pump, { runtime -> runtime.menuRead("captureOneTask", request) }) { plan ->
+            open?.takeIf { it.session == current.session && it.lineIds.isNotEmpty() }?.let { keep(it.asOneTask(plan)) }
+        }
+    }
 
 
     fun cancel(leave: Boolean = true) {

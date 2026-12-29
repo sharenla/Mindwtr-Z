@@ -68,7 +68,10 @@ test("Docker bases and Bun installs follow the repository release pins", () => {
     ),
   ).toBe(true);
   expect(app).toContain("RUN bun install --frozen-lockfile");
-  expect(cloud).toContain("RUN bun install --production --frozen-lockfile");
+  expect(cloud).toContain(
+    "RUN bun install --frozen-lockfile --ignore-scripts --no-optional --production --filter mindwtr-cloud --filter @mindwtr/core",
+  );
+  expect(cloud).toContain("COPY --from=build /build/dist/server.js /app/server.js");
 });
 
 test("MCP publisher is versioned and checksum-verified before credentials are used", () => {
@@ -99,10 +102,13 @@ test("Linux AppImage repair pins and verifies appimagetool and its runtime", () 
     'APPIMAGETOOL_X86_64_SHA256: "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"',
   );
   expect(workflow).toContain(
-    "releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage",
+    'APPIMAGETOOL_AARCH64_SHA256: "f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158"',
   );
   expect(workflow).toContain(
-    "printf '%s  appimagetool.AppImage\\n' \"$APPIMAGETOOL_X86_64_SHA256\"",
+    "releases/download/${APPIMAGETOOL_VERSION}/appimagetool-${RUNNER_ARCH}.AppImage",
+  );
+  expect(workflow).toContain(
+    "printf '%s  appimagetool.AppImage\\n' \"$APPIMAGETOOL_SHA256\"",
   );
   expect(workflow).toContain(
     'sha256sum --check --strict appimagetool.sha256',
@@ -118,11 +124,14 @@ test("Linux AppImage repair pins and verifies appimagetool and its runtime", () 
     'APPIMAGE_RUNTIME_X86_64_SHA256: "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"',
   );
   expect(workflow).toContain(
-    'releases/download/${APPIMAGE_RUNTIME_VERSION}/runtime-x86_64',
+    'APPIMAGE_RUNTIME_AARCH64_SHA256: "00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444"',
+  );
+  expect(workflow).toContain(
+    'releases/download/${APPIMAGE_RUNTIME_VERSION}/runtime-${RUNNER_ARCH}',
   );
   expect(workflow).not.toContain('type2-runtime/releases/assets/');
   expect(workflow).toContain(
-    "printf '%s  runtime-x86_64\\n' \"$APPIMAGE_RUNTIME_X86_64_SHA256\"",
+    "printf '%s  runtime\\n' \"$APPIMAGE_RUNTIME_SHA256\"",
   );
   expect(workflow).toContain("sha256sum --check --strict runtime.sha256");
 
@@ -147,33 +156,12 @@ test("Linux AppImage repair pins and verifies appimagetool and its runtime", () 
   expect(runtimeUseIndex).toBeGreaterThan(runtimeChecksumIndex);
 });
 
-test("Android releases use the isolated, repository-locked EAS CLI", () => {
-  const manifest = JSON.parse(read("tools/eas-cli/package.json"));
-  const lock = JSON.parse(read("tools/eas-cli/package-lock.json"));
-  const workflow = read(".github/workflows/release-android.yml");
-
-  expect(manifest.dependencies["eas-cli"]).toBe("21.5.0");
-  expect(lock.packages["node_modules/eas-cli"].version).toBe("21.5.0");
-  expect(workflow).toContain(
-    "npm ci --prefix tools/eas-cli --ignore-scripts --legacy-peer-deps",
-  );
-  expect(workflow).toContain(
-    "$GITHUB_WORKSPACE/tools/eas-cli/node_modules/.bin/eas",
-  );
-  expect(workflow).not.toContain("npm install -g eas-cli");
-
-
-  expect(read("scripts/ci/governance.sh")).toContain(
-    "npm ci --prefix tools/eas-cli --ignore-scripts --legacy-peer-deps --dry-run",
-  );
-});
-
 test("Apple release workflows execute the locked Fastlane bundle", () => {
   const gemfile = read("Gemfile");
   const lockfile = read("Gemfile.lock");
 
-  expect(gemfile).toContain('gem "fastlane", "2.237.0"');
-  expect(lockfile).toContain("fastlane (= 2.237.0)");
+  expect(gemfile).toContain('gem "fastlane", "2.241.2"');
+  expect(lockfile).toContain("fastlane (= 2.241.2)");
   expect(lockfile).toContain("BUNDLED WITH\n  4.0.3");
 
   for (const path of [

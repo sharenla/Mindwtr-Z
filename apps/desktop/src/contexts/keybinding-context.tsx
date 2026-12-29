@@ -6,7 +6,7 @@ import { isFlatpakRuntime, isLinuxRuntime, isTauriRuntime } from '../lib/runtime
 import { reportError } from '../lib/report-error';
 import { isImeComposing } from '../lib/ime';
 import { nextDensityMode } from '../lib/density';
-import { takeUndoableAction } from '../lib/undo-registry';
+import { takeRedoableAction, takeUndoableAction } from '../lib/undo-registry';
 import { logInfo, logWarn } from '../lib/app-log';
 import { useUiStore } from '../store/ui-store';
 import { saveStoredFullscreen } from '../lib/window-state';
@@ -19,15 +19,28 @@ import {
     resolveGlobalQuickAddApplyOutcome,
 } from '../lib/global-quick-add-shortcut';
 import { areaFilterSelectionToFilters } from '@mindwtr/core';
-import type { TaskStatus } from '@mindwtr/core';
+import type { Task, TaskStatus } from '@mindwtr/core';
 import { getWorkspaceCache } from '../lib/workspace-cache';
+import { foldAllSections, foldSection, focusViewFilter, type FoldAction } from '../lib/keyboard-view-commands';
+import { navigateToTaskView } from '../lib/created-task-follow';
 import type { NavigationDirection, NavigationInput } from '../lib/navigation-history';
+import type { ReorderDirection } from '../lib/keyboard-reorder';
+import { isRowTaskEditorOpen } from '../components/Task/task-editor-pane-context';
 
 export type KeybindingStyle = 'vim' | 'emacs' | 'standard';
+
+export const TOGGLE_PROJECTS_PANEL_EVENT = 'mindwtr:toggle-projects-panel';
+
+export function projectsPanelShortcutLabel(): string {
+    const isMac = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform);
+    return `${isMac ? 'Cmd' : 'Ctrl'}+Shift+B`;
+}
 
 function isKeybindingStyle(value: unknown): value is KeybindingStyle {
     return value === 'vim' || value === 'emacs' || value === 'standard';
 }
+
+export type SelectionTarget = 'next' | 'prev' | 'first' | 'last';
 
 export interface TaskListScope {
     kind: 'taskList';
@@ -46,9 +59,19 @@ export interface TaskListScope {
     setStatusSelected?: (status: TaskStatus) => void;
     copySelected?: (includeDescription: boolean, requireHighlight?: boolean) => boolean;
     focusAddInput?: () => boolean;
+    moveSelected?: (direction: ReorderDirection) => TaskMoveOutcome;
+    insertTask?: (position: TaskInsertPosition) => TaskInsertOutcome;
+    extendSelection?: (target: SelectionTarget) => void;
+    startRangeSelection?: () => void;
+    selectAll?: () => boolean;
+    clearSelection?: () => boolean;
+    hasSelection?: () => boolean;
 
 
     focusSelected?: () => boolean;
+    getSelectedTask?: () => Task | null;
+    foldSelectedGroup?: (action: FoldAction) => boolean;
+    foldAllGroups?: (action: 'open' | 'close') => boolean;
 }
 
 export interface ProjectListScope {
@@ -59,8 +82,13 @@ export interface ProjectListScope {
     selectLast: () => void;
     focusSelected: () => boolean;
     activateSelected?: () => void;
+    moveSelected?: (direction: ReorderDirection) => void;
     ownsFocus: () => boolean;
 }
+
+export type TaskMoveOutcome = 'handled' | 'sorted';
+export type TaskInsertPosition = 'below' | 'above';
+export type TaskInsertOutcome = 'inserted' | 'add' | 'none';
 
 
 const STATUS_CHORD_MAP: Record<string, TaskStatus> = {
@@ -70,6 +98,7 @@ const STATUS_CHORD_MAP: Record<string, TaskStatus> = {
     s: 'someday',
     d: 'done',
     a: 'archived',
+    e: 'reference',
 };
 
 interface KeybindingContextType {
@@ -121,7 +150,7 @@ function hasProjectNestedControlFocus(target: EventTarget | null): boolean {
         : document.activeElement instanceof Element
             ? document.activeElement
             : null;
-    return candidate?.closest('[data-project-navigation-item] [data-project-selection-ignore="true"]') !== null;
+    return candidate?.closest('[data-project-navigation-root] [data-project-selection-ignore="true"]') !== null;
 }
 
 const SIDEBAR_FOCUS_TARGET_SELECTOR = '[data-sidebar-section-toggle], [data-sidebar-item]';
@@ -238,6 +267,37 @@ function getAreaChordKey(event: KeyboardEvent): string {
     return digit ?? event.key;
 }
 
+function reorderShortcutDirection(event: KeyboardEvent, style: KeybindingStyle, isMac: boolean): ReorderDirection | null {
+    const arrow = event.key === 'ArrowUp' ? 'up' : event.key === 'ArrowDown' ? 'down' : null;
+    if (arrow && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) return arrow;
+    if (arrow && isMac && event.ctrlKey && event.metaKey && !event.altKey && !event.shiftKey) return arrow;
+    if (style === 'emacs' || event.ctrlKey || event.metaKey || event.altKey || !event.shiftKey) return null;
+    if (event.key === 'K') return 'up';
+    if (event.key === 'J') return 'down';
+    return null;
+}
+
+function insertShortcutPosition(event: KeyboardEvent, style: KeybindingStyle): TaskInsertPosition | null {
+    if (event.altKey || event.metaKey) return null;
+    if (style === 'emacs') return event.ctrlKey && !event.shiftKey && event.key === 'o' ? 'below' : null;
+    if (event.ctrlKey) return null;
+    if (event.key === 'o' && !event.shiftKey) return 'below';
+    if (event.key === 'O' && event.shiftKey) return 'above';
+    return null;
+}
+
+function hasSidebarNavFocus(): boolean {
+    const active = document.activeElement;
+    return active instanceof HTMLElement && active.closest('[data-sidebar-nav]') !== null;
+}
+
+function editorBlocksListKeys(target: EventTarget | null): boolean {
+    const ui = useUiStore.getState();
+    if (!ui.editingTaskId) return false;
+    if (isRowTaskEditorOpen(ui)) return true;
+    return target instanceof Element && Boolean(target.closest('[data-task-editor-pane]'));
+}
+
 function triggerTaskEditCancel(taskId: string) {
     const CancelEvent = typeof window.CustomEvent === 'function' ? window.CustomEvent : CustomEvent;
     window.dispatchEvent(new CancelEvent('mindwtr:cancel-task-edit', { detail: { taskId } }));
@@ -341,6 +401,7 @@ export function KeybindingProvider({
     const scopeRef = useRef<TaskListScope | null>(null);
     const projectScopeRef = useRef<ProjectListScope | null>(null);
     const pendingRef = useRef<{ key: string | null; timestamp: number }>({ key: null, timestamp: 0 });
+    const visualSelectionRef = useRef(false);
 
     useEffect(() => {
         if (isTest) return;
@@ -364,6 +425,7 @@ export function KeybindingProvider({
 
     const registerTaskListScope = useCallback((scope: TaskListScope | null) => {
         if (pendingRef.current.key === 'y') pendingRef.current.key = null;
+        visualSelectionRef.current = false;
         scopeRef.current = scope;
     }, []);
 
@@ -388,6 +450,7 @@ export function KeybindingProvider({
 
     useEffect(() => {
         if (pendingRef.current.key === 'y') pendingRef.current.key = null;
+        visualSelectionRef.current = false;
     }, [currentView, style]);
 
 
@@ -512,6 +575,83 @@ export function KeybindingProvider({
     }), [timelineEnabled]);
 
     useEffect(() => {
+        const goToSelectedTaskProject = () => {
+            if (projectScopeRef.current?.ownsFocus()) return;
+            const task = scopeRef.current?.getSelectedTask?.();
+            if (task?.projectId) navigateToTaskView(task, 'projects');
+        };
+
+        const foldOrigin = (): Element | null => {
+            const active = document.activeElement;
+            if (active instanceof HTMLElement && active.closest('[data-fold-toggle]')) return active;
+            const task = scopeRef.current?.getSelectedTask?.();
+            return (task && document.querySelector(`[data-task-id="${task.id}"]`)) || active;
+        };
+        const foldSelected = (action: FoldAction) => {
+            if (projectScopeRef.current?.ownsFocus()) return;
+            const active = document.activeElement;
+            const headerHasFocus = active instanceof HTMLElement && active.closest('[data-fold-toggle]') !== null;
+            if (!headerHasFocus && scopeRef.current?.foldSelectedGroup?.(action)) return;
+            foldSection(foldOrigin(), action);
+        };
+        const foldAll = (action: 'open' | 'close') => {
+            if (projectScopeRef.current?.ownsFocus()) return;
+            if (!scopeRef.current?.foldAllGroups?.(action)) foldAllSections(action);
+        };
+        const VIM_FOLD_CHORDS: Record<string, () => void> = {
+            a: () => foldSelected('toggle'),
+            o: () => foldSelected('open'),
+            c: () => foldSelected('close'),
+            R: () => foldAll('open'),
+            M: () => foldAll('close'),
+        };
+        const BRACKET_FOLD_KEYS: Record<string, () => void> = {
+            '[': () => foldSelected('close'),
+            ']': () => foldSelected('open'),
+            '{': () => foldAll('close'),
+            '}': () => foldAll('open'),
+        };
+
+        const openSavedSearchByNumber = (key: string): boolean => {
+            if (!/^[1-9]$/.test(key)) return false;
+            const search = (useTaskStore.getState().settings?.savedSearches ?? [])[Number(key) - 1];
+            if (!search) return false;
+            onNavigate(`savedSearch:${search.id}`);
+            return true;
+        };
+
+        const runUndo = (e: KeyboardEvent) => {
+            const undo = takeUndoableAction();
+            if (!undo) return;
+            e.preventDefault();
+            undo();
+        };
+        const runRedo = (e: KeyboardEvent) => {
+            const redo = takeRedoableAction();
+            if (!redo) return;
+            e.preventDefault();
+            redo();
+        };
+        const visualSelectionActive = (scope: TaskListScope | null): boolean => {
+            if (!visualSelectionRef.current) return false;
+            if (scope?.hasSelection?.()) return true;
+            visualSelectionRef.current = false;
+            return false;
+        };
+        const selectOrExtend = (
+            scope: TaskListScope | null,
+            navigationScope: TaskListScope | ProjectListScope | null,
+            target: SelectionTarget,
+        ) => {
+            if (scope && navigationScope === scope && visualSelectionActive(scope) && scope.extendSelection) {
+                scope.extendSelection(target);
+                return;
+            }
+            if (target === 'next') navigationScope?.selectNext();
+            else if (target === 'prev') navigationScope?.selectPrev();
+            else if (target === 'first') navigationScope?.selectFirst();
+            else navigationScope?.selectLast();
+        };
         const handleVim = (e: KeyboardEvent) => {
             if (e.metaKey || e.ctrlKey || e.altKey) return;
             if (e.key === 'F11') {
@@ -521,7 +661,7 @@ export function KeybindingProvider({
                 }
                 return;
             }
-            if (editingTaskIdRef.current) return;
+            if (editorBlocksListKeys(e.target)) return;
             if (isEditableTarget(e.target)) return;
             if (hasModalDialogOpen()) return;
 
@@ -540,12 +680,16 @@ export function KeybindingProvider({
                 e.preventDefault();
                 if (pending === 'g') {
                     if (e.key === 'g') {
-                        navigationScope?.selectFirst();
-                    } else if (vimGoMap[e.key]) {
+                        selectOrExtend(scope, navigationScope, 'first');
+                    } else if (e.key === 'P') {
+                        goToSelectedTaskProject();
+                    } else if (!openSavedSearchByNumber(getAreaChordKey(e)) && vimGoMap[e.key]) {
                         onNavigate(vimGoMap[e.key]);
                     }
                 } else if (pending === 'A') {
                     applyAreaFilterShortcut(getAreaChordKey(e));
+                } else if (pending === 'z') {
+                    VIM_FOLD_CHORDS[e.key]?.();
                 } else if (pending === 'd') {
                     if (!projectListOwnsFocus && e.key === 'd') {
                         scope?.deleteSelected();
@@ -566,7 +710,7 @@ export function KeybindingProvider({
                         break;
                     }
                     e.preventDefault();
-                    navigationScope?.selectNext();
+                    selectOrExtend(scope, navigationScope, 'next');
                     break;
                 case 'k':
                     if (moveSidebarFocus(e.target, 'prev')) {
@@ -574,7 +718,7 @@ export function KeybindingProvider({
                         break;
                     }
                     e.preventDefault();
-                    navigationScope?.selectPrev();
+                    selectOrExtend(scope, navigationScope, 'prev');
                     break;
                 case 'h':
                     if (focusPreviousPane()) {
@@ -588,7 +732,21 @@ export function KeybindingProvider({
                     break;
                 case 'G':
                     e.preventDefault();
-                    navigationScope?.selectLast();
+                    selectOrExtend(scope, navigationScope, 'last');
+                    break;
+                case 'V':
+                    if (projectListOwnsFocus || !scope?.startRangeSelection) break;
+                    e.preventDefault();
+                    if (visualSelectionActive(scope)) {
+                        visualSelectionRef.current = false;
+                        scope.clearSelection?.();
+                    } else {
+                        scope.startRangeSelection();
+                        visualSelectionRef.current = true;
+                    }
+                    break;
+                case 'u':
+                    runUndo(e);
                     break;
                 case 'e':
                     e.preventDefault();
@@ -617,6 +775,7 @@ export function KeybindingProvider({
                     break;
                 case 'g':
                 case 'd':
+                case 'z':
                     e.preventDefault();
                     if (e.key !== 'd' || !projectListOwnsFocus) {
                         pendingRef.current = { key: e.key, timestamp: now };
@@ -643,7 +802,7 @@ export function KeybindingProvider({
                 }
                 return;
             }
-            if (editingTaskIdRef.current) return;
+            if (editorBlocksListKeys(e.target)) return;
             if (isEditableTarget(e.target)) return;
             if (hasModalDialogOpen()) return;
 
@@ -663,7 +822,9 @@ export function KeybindingProvider({
                 if (pending === 'g') {
                     if (e.key === 'g') {
                         navigationScope?.selectFirst();
-                    } else if (vimGoMap[e.key]) {
+                    } else if (e.key === 'P') {
+                        goToSelectedTaskProject();
+                    } else if (!openSavedSearchByNumber(getAreaChordKey(e)) && vimGoMap[e.key]) {
                         onNavigate(vimGoMap[e.key]);
                     }
                 } else if (pending === 'A') {
@@ -712,10 +873,6 @@ export function KeybindingProvider({
                     e.preventDefault();
                     if (!projectListOwnsFocus) scope?.toggleSelectSelected?.();
                     break;
-                case 'S':
-                    e.preventDefault();
-                    if (!projectListOwnsFocus) scope?.toggleFocusSelected?.();
-                    break;
                 case 'F2':
                     e.preventDefault();
                     if (!projectListOwnsFocus) scope?.renameSelected?.();
@@ -724,14 +881,9 @@ export function KeybindingProvider({
                     e.preventDefault();
                     if (!projectListOwnsFocus) scope?.deleteSelected();
                     break;
-                case 'z': {
-                    const undo = takeUndoableAction();
-                    if (undo) {
-                        e.preventDefault();
-                        undo();
-                    }
+                case 'z':
+                    runUndo(e);
                     break;
-                }
                 case 'Enter':
                     if (e.shiftKey && (!hasInteractiveFocus() || hasTaskRowFocus())) {
                         e.preventDefault();
@@ -771,7 +923,7 @@ export function KeybindingProvider({
                 }
                 return;
             }
-            if (editingTaskIdRef.current) return;
+            if (editorBlocksListKeys(e.target)) return;
             if (isEditableTarget(e.target)) return;
             if (hasModalDialogOpen()) return;
             const scope = scopeRef.current;
@@ -787,6 +939,15 @@ export function KeybindingProvider({
             }
 
             if (e.altKey && !e.ctrlKey && !e.metaKey) {
+                if (e.shiftKey && e.code === 'KeyP') {
+                    e.preventDefault();
+                    goToSelectedTaskProject();
+                    return;
+                }
+                if (!e.shiftKey && openSavedSearchByNumber(/^(?:Digit|Numpad)(\d)$/.exec(e.code)?.[1] ?? '')) {
+                    e.preventDefault();
+                    return;
+                }
                 const view = emacsAltMap[e.key];
                 if (view) {
                     e.preventDefault();
@@ -845,7 +1006,7 @@ export function KeybindingProvider({
         };
 
         const isHistoryNavigationBlocked = (target: EventTarget | null) => (
-            Boolean(useUiStore.getState().editingTaskId)
+            isRowTaskEditorOpen(useUiStore.getState())
             || isEditableTarget(target)
             || isEditableTarget(document.activeElement)
             || hasModalDialogOpen()
@@ -864,8 +1025,12 @@ export function KeybindingProvider({
                 navigateHistory(e.button === 3 ? -1 : 1, isWryGtkMouseRelease ? 'gtk-mouse' : 'mouse');
             }
         };
+        const isVimReloadKey = (e: KeyboardEvent) => (
+            style === 'vim' && e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'r'
+        );
         const handleKeyDown = (e: KeyboardEvent) => {
             if (e.defaultPrevented || isImeComposing(e)) return;
+            if (isVimReloadKey(e)) e.preventDefault();
             if (onNavigateHistory && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
                 const back = e.altKey ? e.key === 'ArrowLeft' : e.key === 'BrowserBack';
                 const forward = e.altKey ? e.key === 'ArrowRight' : e.key === 'BrowserForward';
@@ -877,7 +1042,7 @@ export function KeybindingProvider({
                 }
             }
             if (pendingRef.current.key === 'y' && (style !== 'vim' || e.key === 'F11' || e.metaKey || e.ctrlKey || e.altKey
-                || CHORD_MODIFIER_KEYS.has(e.key) || editingTaskIdRef.current || isEditableTarget(e.target)
+                || CHORD_MODIFIER_KEYS.has(e.key) || editorBlocksListKeys(e.target) || isEditableTarget(e.target)
                 || hasModalDialogOpen()
                 || hasOpenPopup()
                 || hasProjectNestedControlFocus(e.target)
@@ -905,9 +1070,14 @@ export function KeybindingProvider({
             if (editingTaskIdRef.current) {
                 if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key === 'Escape') {
                     e.preventDefault();
+                    if (!editorBlocksListKeys(e.target) && scopeRef.current?.clearSelection?.()) {
+                        visualSelectionRef.current = false;
+                        return;
+                    }
                     triggerTaskEditCancel(editingTaskIdRef.current);
+                    return;
                 }
-                return;
+                if (editorBlocksListKeys(e.target)) return;
             }
 
 
@@ -933,6 +1103,25 @@ export function KeybindingProvider({
                 ) e.preventDefault();
                 return;
             }
+            if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+                if (!isEditableTarget(e.target) && !isEditableTarget(document.activeElement) && focusViewFilter()) {
+                    e.preventDefault();
+                }
+                return;
+            }
+            if (
+                (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'a'
+                && !isEditableTarget(e.target)
+                && !isEditableTarget(document.activeElement)
+                && !hasOpenPopup()
+                && !(projectScopeRef.current?.ownsFocus() ?? false)
+            ) {
+                if (scopeRef.current?.selectAll?.()) {
+                    e.preventDefault();
+                    visualSelectionRef.current = false;
+                }
+                return;
+            }
             if (pendingRef.current.key === 'y') {
                 handleVim(e);
                 return;
@@ -942,21 +1131,75 @@ export function KeybindingProvider({
                 onNavigate('settings');
                 return;
             }
-            if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'z' && !isEditableTarget(e.target)) {
-                const undo = takeUndoableAction();
-                if (undo) {
+            if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'z' && !isEditableTarget(e.target)) {
+                if (e.shiftKey) runRedo(e);
+                else runUndo(e);
+                return;
+            }
+            if (isVimReloadKey(e) && !isEditableTarget(e.target)) {
+                const redo = takeRedoableAction();
+                redo?.();
+                return;
+            }
+            const reorderDirection = reorderShortcutDirection(e, style, isMac);
+            const insertPosition = reorderDirection ? null : insertShortcutPosition(e, style);
+            if (
+                (reorderDirection || insertPosition)
+                && !pendingRef.current.key
+                && !isEditableTarget(e.target)
+                && !isEditableTarget(document.activeElement)
+                && !hasOpenPopup()
+            ) {
+                const projectScope = projectScopeRef.current;
+                if (projectScope?.ownsFocus()) {
                     e.preventDefault();
-                    undo();
+                    if (reorderDirection) projectScope.moveSelected?.(reorderDirection);
+                    return;
                 }
+                if (hasSidebarNavFocus()) return;
+                e.preventDefault();
+                const scope = scopeRef.current;
+                if (reorderDirection) {
+                    if (!scope) return;
+                    const outcome = scope.moveSelected?.(reorderDirection) ?? 'sorted';
+                    if (outcome === 'sorted' && !e.repeat) {
+                        const sortedHint = translateRef.current('keybindings.list.moveSorted');
+                        showToast(sortedHint, 'info');
+                    }
+                    return;
+                }
+                if (insertPosition && !e.repeat && scope?.insertTask?.(insertPosition) === 'add'
+                    && !scope.focusAddInput?.() && !clickVisibleAddTaskTrigger()) {
+                    triggerQuickAdd();
+                }
+                return;
+            }
+            if (
+                style !== 'vim'
+                && BRACKET_FOLD_KEYS[e.key]
+                && !e.metaKey
+                && (!e.ctrlKey || e.altKey)
+                && !pendingRef.current.key
+                && !isEditableTarget(e.target)
+            ) {
+                e.preventDefault();
+                BRACKET_FOLD_KEYS[e.key]();
                 return;
             }
             if (!e.metaKey && !e.ctrlKey && !e.altKey && !isEditableTarget(e.target)) {
                 const appShortcutKey = getAppScopedShortcutKey(e);
                 const now = Date.now();
-                if ((pendingRef.current.key === 'A' || pendingRef.current.key === 's') && now - pendingRef.current.timestamp > 700) {
+                if (pendingRef.current.key && now - pendingRef.current.timestamp > 700) {
                     pendingRef.current.key = null;
                 }
                 if (pendingRef.current.key && CHORD_MODIFIER_KEYS.has(e.key)) return;
+                if (e.key === 'Escape' && !pendingRef.current.key) {
+                    visualSelectionRef.current = false;
+                    if (!(projectScopeRef.current?.ownsFocus() ?? false) && scopeRef.current?.clearSelection?.()) {
+                        e.preventDefault();
+                        return;
+                    }
+                }
                 if (pendingRef.current.key === 'A') {
                     e.preventDefault();
                     applyAreaFilterShortcut(getAreaChordKey(e));
@@ -991,6 +1234,11 @@ export function KeybindingProvider({
                     }
                     return;
                 }
+                if (!pendingRef.current.key && appShortcutKey === 'S') {
+                    e.preventDefault();
+                    if (!(projectScopeRef.current?.ownsFocus() ?? false)) scopeRef.current?.toggleFocusSelected?.();
+                    return;
+                }
 
 
                 if (!pendingRef.current.key && !e.shiftKey) {
@@ -1013,10 +1261,13 @@ export function KeybindingProvider({
                         return;
                     }
                     e.preventDefault();
+                    const scope = scopeRef.current;
                     if (projectScopeRef.current?.ownsFocus()) {
                         projectScopeRef.current.selectNext();
+                    } else if (scope?.extendSelection && (e.shiftKey || (style === 'vim' && visualSelectionActive(scope)))) {
+                        scope.extendSelection('next');
                     } else {
-                        scopeRef.current?.selectNext();
+                        scope?.selectNext();
                     }
                     return;
                 }
@@ -1026,11 +1277,21 @@ export function KeybindingProvider({
                         return;
                     }
                     e.preventDefault();
+                    const scope = scopeRef.current;
                     if (projectScopeRef.current?.ownsFocus()) {
                         projectScopeRef.current.selectPrev();
+                    } else if (scope?.extendSelection && (e.shiftKey || (style === 'vim' && visualSelectionActive(scope)))) {
+                        scope.extendSelection('prev');
                     } else {
-                        scopeRef.current?.selectPrev();
+                        scope?.selectPrev();
                     }
+                    return;
+                }
+                if (
+                    (e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+                    && e.target instanceof HTMLElement
+                    && e.target.closest('[data-markdown-table]')
+                ) {
                     return;
                 }
                 if (style !== 'emacs' && e.key === 'ArrowLeft') {
@@ -1072,6 +1333,17 @@ export function KeybindingProvider({
                 if (e.code === 'KeyC') {
                     e.preventDefault();
                     toggleDensity();
+                    return;
+                }
+                if (e.code === 'KeyN') {
+                    e.preventDefault();
+                    useUiStore.getState().setProjectView({ createProjectRequested: true });
+                    onNavigate('projects');
+                    return;
+                }
+                if (e.code === 'KeyB' && currentView === 'projects') {
+                    e.preventDefault();
+                    window.dispatchEvent(new Event(TOGGLE_PROJECTS_PANEL_EVENT));
                     return;
                 }
             }
@@ -1119,6 +1391,8 @@ export function KeybindingProvider({
         focusActiveSelection,
         focusPreviousPane,
         applyAreaFilterShortcut,
+        isMac,
+        showToast,
     ]);
 
 

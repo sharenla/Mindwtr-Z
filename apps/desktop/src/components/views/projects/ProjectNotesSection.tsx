@@ -17,12 +17,13 @@ import {
 
 import { ExpandedMarkdownEditor } from '../../ExpandedMarkdownEditor';
 import { MarkdownFormatToolbar } from '../../MarkdownFormatToolbar';
-import { Markdown } from '../../Markdown';
+import { RichMarkdown } from '../../RichMarkdown';
 import { MarkdownReferenceAutocompleteMenu, useMarkdownReferenceAutocomplete } from '../../MarkdownReferenceAutocomplete';
 import { AttachmentProgressIndicator } from '../../AttachmentProgressIndicator';
 import { isFolderLinkAttachment, useBareFileReferenceCheck } from '../../../lib/attachment-reference';
 import { getAttachmentDisplayTitle } from '../../../lib/attachment-utils';
 import { isImeComposing } from '../../../lib/ime';
+import { pasteRichNote, type PastedImageImporter } from '../../../lib/rich-paste';
 
 type ProjectNotesSectionProps = {
     project: Project;
@@ -38,6 +39,7 @@ type ProjectNotesSectionProps = {
     onOpenAttachment: (attachment: Attachment) => void;
     onRemoveAttachment: (attachmentId: string) => void;
     onUpdateNotes: (notes: string) => void;
+    onImportPastedImage?: PastedImageImporter;
     t: (key: string) => string;
     language: string;
     readOnly?: boolean;
@@ -58,6 +60,7 @@ export function ProjectNotesSection({
     onOpenAttachment,
     onRemoveAttachment,
     onUpdateNotes,
+    onImportPastedImage,
     t,
     language,
     readOnly = false,
@@ -296,7 +299,7 @@ export function ProjectNotesSection({
 
                 {(showNotesPreview || readOnly) ? (
                     <div className={`text-xs border border-border rounded-md px-2.5 py-2.5 ${isRtl ? 'text-right' : ''}`} dir={resolvedDirection}>
-                        <Markdown markdown={draftNotes} className={isRtl ? 'text-right' : undefined} />
+                        <RichMarkdown markdown={draftNotes} attachments={visibleAttachments} />
                     </div>
                 ) : (
                     <div className="relative flex flex-col gap-2">
@@ -327,6 +330,7 @@ export function ProjectNotesSection({
                                 };
                             }}
                             onKeyDown={handleNotesKeyDown}
+                            onPaste={(event) => pasteRichNote(event, onImportPastedImage)}
                             onBlur={(event) => {
                                 if (!isProjectReadOnly()) onUpdateNotes(event.target.value);
                                 event.currentTarget.scrollTop = 0;
@@ -418,6 +422,8 @@ export function ProjectNotesSection({
                         notesSelectionRef.current = selection;
                     }}
                     onEditorKeyDown={handleNotesKeyDown}
+                    onEditorPaste={(event) => pasteRichNote(event, onImportPastedImage)}
+                    attachments={visibleAttachments}
                 />
             </div>
         </section>

@@ -5,19 +5,19 @@ import { parse } from "yaml";
 
 
 const GOVERNANCE_COMMANDS = [
+  "bash scripts/ci/check-bun-version.sh",
   "bun run i18n:check",
   "python3 scripts/ci/prepare-ubuntu-apt.test.py",
   "python3 -m unittest discover -s scripts/ci -p test_cleanup_apple_outputs.py",
   "python3 -m unittest discover -s scripts/maintenance -p test_cleanup_merged_worktrees.py",
   "bun run test:governance",
   "bun run docs:check-readme",
+  "node scripts/ci/check-mcp-version-bump.mjs",
   "bash scripts/ci/validate-store-image-assets.sh",
   "python3 scripts/ci/validate-appstream-locales.py",
   "node scripts/ci/validate-workflow-json-newlines.js",
   "node scripts/ci/check-package-lock-sync.js packages/core/package.json packages/core/package-lock.json --check-overrides",
   "node scripts/ci/check-package-lock-sync.js apps/desktop/package.json apps/desktop/package-lock.json --check-overrides",
-  "node scripts/ci/check-mobile-foss-lock-sync.js",
-  "npm ci --prefix tools/eas-cli --ignore-scripts --legacy-peer-deps --dry-run",
   "python3 scripts/ci/prepare-google-play-listing-metadata.test.py",
   "python3 scripts/ci/prepare-google-play-listing-metadata.py",
   "node scripts/ci/check-changelog-length.js",
@@ -40,10 +40,15 @@ test("CI and verify run the same governance script", () => {
   const steps = parse(readFileSync(".github/workflows/ci.yml", "utf8")).jobs.governance.steps;
   const install = steps.findIndex((step) => step.name === "Install dependencies");
   expect(steps.slice(install + 1).map((step) => step.run)).toEqual(["bun run governance"]);
+  const tagFetch = steps.findIndex((step) => step.name === "Fetch the latest stable release tag");
+  expect(tagFetch).toBeGreaterThan(-1);
+  expect(tagFetch).toBeLessThan(install);
+  expect(steps[tagFetch].run).toContain("git fetch --no-tags --depth=1 origin");
 });
 
 test("the governance script keeps the CI commands in order", () => {
   const script = readFileSync("scripts/ci/governance.sh", "utf8");
+  expect(script).not.toContain("check-mobile-foss-lock-sync.js");
   let previous = -1;
   for (const command of GOVERNANCE_COMMANDS) {
     const index = script.indexOf(command, previous + 1);

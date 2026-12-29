@@ -11,6 +11,7 @@ import {
     shallow,
     sortTasksBy,
     tFallback,
+    hasTaskEnergyLevel,
     useTaskStore,
 } from '@mindwtr/core';
 import type { BulkOrganizeTaskUpdateInput } from '@mindwtr/core';
@@ -32,6 +33,7 @@ import {
     LIST_VIRTUAL_ROW_ESTIMATE,
 } from './list/virtual-list';
 import { StoreTaskItem } from './list/StoreTaskItem';
+import { useRecentlyCompletedRows } from './list/useRecentlyCompletedRows';
 import { useTaskListScope } from './list/task-list-scope';
 import { LIST_END_GAP, SortBySelect } from './list/list-toolbar';
 import { useTaskSelection } from './list/useTaskSelection';
@@ -72,8 +74,9 @@ export function SearchView({ savedSearchId, onDelete }: SearchViewProps) {
     const savedSearch = settings?.savedSearches?.find(s => s.id === savedSearchId);
     const query = savedSearch?.query || '';
 
-    const sortBy = resolveSavedSearchSortBy(savedSearch, settings);
-    const ownSortBy = getSavedSearchOwnSortBy(savedSearch, settings);
+const energyInUse = useTaskStore((state) => hasTaskEnergyLevel(state.tasks));
+    const sortBy = resolveSavedSearchSortBy(savedSearch, settings, energyInUse);
+    const ownSortBy = getSavedSearchOwnSortBy(savedSearch, settings, energyInUse);
 
     useEffect(() => {
         if (!perf.enabled) return;
@@ -99,13 +102,19 @@ export function SearchView({ savedSearchId, onDelete }: SearchViewProps) {
             sortBy
         );
     }, [tasks, projects, query, sortBy, resolvedAreaFilter, projectMapById, areaById]);
-    const shouldVirtualize = filteredTasks.length > LIST_VIRTUALIZATION_THRESHOLD;
+    const recentlyCompleted = useRecentlyCompletedRows(
+        JSON.stringify([savedSearchId, query, sortBy, resolvedAreaFilter]),
+        filteredTasks,
+    );
+    const listedTasks = recentlyCompleted.shown;
+    const recentlyCompletedById = recentlyCompleted.retained;
+    const shouldVirtualize = listedTasks.length > LIST_VIRTUALIZATION_THRESHOLD;
     const rowVirtualizer = useVirtualizer({
-        count: shouldVirtualize ? filteredTasks.length : 0,
+        count: shouldVirtualize ? listedTasks.length : 0,
         getScrollElement: () => listScrollRef.current,
         estimateSize: () => LIST_VIRTUAL_ROW_ESTIMATE,
         overscan: LIST_VIRTUAL_OVERSCAN_ROWS,
-        getItemKey: (index) => filteredTasks[index]?.id ?? index,
+        getItemKey: (index) => listedTasks[index]?.id ?? index,
     });
 
     const filteredTaskIds = useMemo(() => filteredTasks.map((task) => task.id), [filteredTasks]);
@@ -121,6 +130,7 @@ export function SearchView({ savedSearchId, onDelete }: SearchViewProps) {
         moveSelectedTasks,
         organizeSelectedTasks,
         selectedIdsArray,
+        replaceSelection,
         selectionMode,
         selectAllVisibleTasks,
         toggleMultiSelect,
@@ -139,12 +149,14 @@ export function SearchView({ savedSearchId, onDelete }: SearchViewProps) {
 
     const [selectedTaskIndex, setSelectedTaskIndex] = useState(0);
     useTaskListScope({
-        getTasks: () => filteredTasks,
+        getTasks: () => listedTasks,
         getSelectedIds: () => multiSelectedIds,
         getSelectedIndex: () => selectedTaskIndex,
         setSelectedIndex: setSelectedTaskIndex,
         t,
         toggleSelect: (task) => toggleMultiSelect(task.id),
+        setSelectedIds: replaceSelection,
+        getRecentlyCompletedFrom: (taskId) => recentlyCompletedById.get(taskId),
     });
 
     const handleBatchMove = moveSelectedTasks;
@@ -216,7 +228,7 @@ export function SearchView({ savedSearchId, onDelete }: SearchViewProps) {
             <div className={cn("flex flex-col gap-4", shouldVirtualize && "h-full min-h-0")}>
             <header className="flex items-center justify-between">
                 <div className="space-y-1">
-                    <h2 className="text-2xl font-bold tracking-tight">
+                    <h2 className="text-3xl font-bold tracking-tight">
                         {savedSearch?.name || t('search.savedSearches')}
                     </h2>
                     {query && (
@@ -293,7 +305,7 @@ export function SearchView({ savedSearchId, onDelete }: SearchViewProps) {
                 </div>
             )}
 
-            {filteredTasks.length === 0 && query && (
+            {listedTasks.length === 0 && query && (
                 <div className="text-sm text-muted-foreground">
                     {t('search.noResults')}
                 </div>
@@ -310,7 +322,7 @@ export function SearchView({ savedSearchId, onDelete }: SearchViewProps) {
                         style={{ height: rowVirtualizer.getTotalSize(), position: 'relative' }}
                     >
                         {rowVirtualizer.getVirtualItems().map((virtualRow) => {
-                            const task = filteredTasks[virtualRow.index];
+                            const task = listedTasks[virtualRow.index];
                             if (!task) return null;
                             return (
                                 <div
@@ -331,6 +343,7 @@ export function SearchView({ savedSearchId, onDelete }: SearchViewProps) {
                                             selectionMode={selectionMode}
                                             isMultiSelected={multiSelectedIds.has(task.id)}
                                             onToggleSelectId={toggleMultiSelect}
+                                            recentlyCompletedFrom={recentlyCompletedById.get(task.id)}
                                         />
                                     </div>
                                 </div>
@@ -338,13 +351,14 @@ export function SearchView({ savedSearchId, onDelete }: SearchViewProps) {
                         })}
                     </div>
                 ) : (
-                    filteredTasks.map(task => (
+                    listedTasks.map(task => (
                         <StoreTaskItem
                             key={task.id}
                             taskId={task.id}
                             selectionMode={selectionMode}
                             isMultiSelected={multiSelectedIds.has(task.id)}
                             onToggleSelectId={toggleMultiSelect}
+                            recentlyCompletedFrom={recentlyCompletedById.get(task.id)}
                         />
                     ))
                 )}

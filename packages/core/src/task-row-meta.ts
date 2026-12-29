@@ -13,8 +13,10 @@ import { formatTaskScheduleDisplay } from './task-schedule-display';
 import { isTaskActionable, isTaskCancelled, isTaskCompleted } from './task-status';
 import { getChecklistProgress, getTaskAgeLabel, getTaskUrgency } from './task-utils';
 import { resolveTaskTextDirection } from './text-direction';
+import { isShownByGroup, valuesNotShownByGroup, type TaskGroupShows } from './task-group-sections';
 import { formatTimeSpentLabel } from './time-spent';
 import type { AppSettings, Area, Project, Section, Task, TaskPriority, TaskStatus } from './types';
+import { TASK_REOPEN_FALLBACK_STATUS } from './task-reopen-snapshots';
 
 
 export type TaskRowFeatures = {
@@ -117,6 +119,7 @@ export type TaskRowMetaInput = {
     now?: Date;
     hideProjectMeta?: boolean;
     hideContexts?: boolean;
+    groupShows?: TaskGroupShows;
     hideChecklistProgress?: boolean;
     projectDeadlineLabel?: string;
     sequenceCue?: ProjectSequenceTaskCue;
@@ -143,12 +146,12 @@ const dueToneFor = (task: Task, now: Date): TaskRowDueTone => {
 };
 
 const swipeFor = (status: TaskStatus, t: TranslateFn): TaskRowMeta['swipe'] => {
-    if (status === 'done') return { target: 'inbox', label: tFallback(t, 'archived.restoreToInbox', 'Restore'), icon: 'restore' };
-    if (status === 'next' || status === 'waiting') return { target: 'done', label: tFallback(t, 'common.done', 'Done'), icon: 'done' };
+    if (status === 'done') return { target: TASK_REOPEN_FALLBACK_STATUS, label: tFallback(t, 'trash.restore', 'Restore'), icon: 'restore' };
+    if (status === 'next' || status === 'waiting') return { target: 'done', label: tFallback(t, 'status.done', 'Done'), icon: 'done' };
     if (status === 'someday' || status === 'reference' || status === 'inbox') {
         return { target: 'next', label: tFallback(t, 'status.next', 'Next'), icon: 'next' };
     }
-    return { target: 'done', label: tFallback(t, 'common.done', 'Done'), icon: 'done' };
+    return { target: 'done', label: tFallback(t, 'status.done', 'Done'), icon: 'done' };
 };
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -188,6 +191,7 @@ export function buildTaskRowMeta(input: TaskRowMetaInput): TaskRowMeta {
     const formatDate = createDateFormatter(input.dateFormatting);
     const isReference = task.status === 'reference';
     const area = taskArea ?? projectArea;
+    const statusLabel = isTaskCancelled(task) ? tFallback(t, 'task.cancelled', 'Cancelled') : t(`status.${task.status}`);
     const startDisplay = input.relativeScheduleDates ? formatTaskScheduleDisplay({ value: task.startTime, kind: 'start',
         relative: true, now, dateFormatting: input.dateFormatting, t }) : null;
     const dueDisplay = input.relativeScheduleDates ? formatTaskScheduleDisplay({ value: task.dueDate, kind: 'due',
@@ -201,6 +205,7 @@ export function buildTaskRowMeta(input: TaskRowMetaInput): TaskRowMeta {
         recurrence: task.recurrence,
         t,
         formatDate: (value) => formatDate(value, 'P'),
+        locale: input.language,
     });
     const visibleAttachmentCount = (task.attachments ?? []).filter((attachment) => !attachment.deletedAt).length;
 
@@ -209,30 +214,33 @@ export function buildTaskRowMeta(input: TaskRowMetaInput): TaskRowMeta {
         parts.push({ ...part, detail: DETAIL_PART_KINDS.has(part.kind) && (part.kind !== 'assignedTo' || task.status !== 'waiting') } as TaskRowMetaPart);
     };
 
-    if (!input.hideProjectMeta && project) {
+    const projectShownByGroup = isShownByGroup(input.groupShows, 'project', project?.id);
+    if (!input.hideProjectMeta && project && (!projectShownByGroup || section)) {
         add({
             kind: 'project',
-            text: section ? `${project.title} · ${section.title}` : project.title,
+            text: projectShownByGroup && section ? section.title : section ? `${project.title} · ${section.title}` : project.title,
             projectId: project.id,
             dotColor: themeAccentDisplayColor(getProjectAccentColor(project, new Map(projectArea ? [[projectArea.id, projectArea]] : []), input.themePreset) ?? DEFAULT_AREA_COLOR, input.themePreset),
         });
     }
 
 
-    if ((isReference || !project) && area) {
+    if ((isReference || !project) && area && !isShownByGroup(input.groupShows, 'area', area.id)) {
         add({ kind: 'area', text: area.name, dotColor: themeAccentDisplayColor(area.color || DEFAULT_AREA_COLOR, input.themePreset) });
     }
     if (!isReference && input.projectDeadlineLabel) {
         add({ kind: 'projectDeadline', text: input.projectDeadlineLabel });
     }
-    if (!input.hideContexts && task.contexts?.length) {
-        add({ kind: 'context', text: task.contexts[0], overflowCount: task.contexts.length - 1 });
+    const contexts = valuesNotShownByGroup(task.contexts, input.groupShows, 'context');
+    if (!input.hideContexts && contexts.length) {
+        add({ kind: 'context', text: contexts[0], overflowCount: contexts.length - 1 });
     }
     if ((isReference || task.status === 'waiting') && task.assignedTo?.trim()) {
         add({ kind: 'assignedTo', text: task.assignedTo.trim() });
     }
-    if (task.tags?.length) {
-        add({ kind: 'tag', text: task.tags[0], overflowCount: task.tags.length - 1 });
+    const tags = valuesNotShownByGroup(task.tags, input.groupShows, 'tag');
+    if (tags.length) {
+        add({ kind: 'tag', text: tags[0], overflowCount: tags.length - 1 });
     }
     if (!isReference) {
         if (isTaskCancelled(task)) {
@@ -258,9 +266,9 @@ export function buildTaskRowMeta(input: TaskRowMetaInput): TaskRowMeta {
         }
         if (recurrenceLabel) add({ kind: 'recurrence', text: recurrenceLabel });
         if (features.timeEstimates && task.timeEstimate) {
-            add({ kind: 'estimate', text: formatTimeEstimateLabel(task.timeEstimate) });
+            add({ kind: 'estimate', text: formatTimeEstimateLabel(task.timeEstimate, { t }) });
         }
-        const timeSpentLabel = features.timeSpent ? formatTimeSpentLabel(task.timeSpentMinutes) : null;
+        const timeSpentLabel = features.timeSpent ? formatTimeSpentLabel(task.timeSpentMinutes, t) : null;
         if (timeSpentLabel) {
             add({
                 kind: 'timeSpent',
@@ -295,7 +303,7 @@ export function buildTaskRowMeta(input: TaskRowMetaInput): TaskRowMeta {
         ageLabel,
         descriptionPreview: getInlineMarkdownPreview(task.description ?? '') || null,
         priority: !isReference && features.priorities ? task.priority ?? null : null,
-        statusLabel: isReference ? null : t(`status.${task.status}`),
+        statusLabel: isReference ? null : statusLabel,
         statusHidden: features.status === false,
         canFocus: isTaskActionable(task),
         swipe: swipeFor(task.status, t),
@@ -304,7 +312,7 @@ export function buildTaskRowMeta(input: TaskRowMetaInput): TaskRowMeta {
             ? referenceAccessibilityLabel(input, visibleAttachmentCount)
             : [
                 task.title,
-                `${tFallback(t, 'taskEdit.statusLabel', 'Status')}: ${t(`status.${task.status}`)}`,
+                `${tFallback(t, 'taskEdit.statusLabel', 'Status')}: ${statusLabel}`,
                 exactStartText ?? startText,
                 exactDueText ?? (dueLabel ? `${tFallback(t, 'taskEdit.dueDateLabel', 'Due')}: ${dueLabel}` : null),
 

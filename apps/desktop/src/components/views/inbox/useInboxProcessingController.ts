@@ -5,11 +5,13 @@ import {
     addBreadcrumb,
     buildQuickAddParseOptions,
     commitProcessInboxWorkflowEvent,
-    createTaskSimilarityIndex,
     DEFAULT_PROJECT_COLOR,
+    createTaskSimilarityIndex,
     generateUUID,
     isSandboxMode,
     parseAttachmentLinkBatch,
+    prepareChecklistProjectConversion,
+    resolveProcessInboxWorkflowEvent,
     enterProcessInboxStep,
     getPersonOptionNames,
     getTaskTokenCatalog,
@@ -26,10 +28,14 @@ import {
     tFallback,
     useTaskStore,
     type AppData,
+    type Attachment,
     type Area,
     type Project,
     type ProcessInboxDecision,
+    type PreparedProcessInboxCommit,
     type ProcessInboxWorkflowFields,
+    type ProjectConversionNextAction,
+    type ProjectConversionOptions,
     type StoreActionResult,
     type Task,
 } from '@mindwtr/core';
@@ -38,6 +44,7 @@ import type { InboxProcessingQuickPanelProps } from '../../InboxProcessingQuickP
 import type { InboxProcessingWizardProps, ProcessingStep } from '../../InboxProcessingWizard';
 import { reportError } from '../../../lib/report-error';
 import { isTauriRuntime } from '../../../lib/runtime';
+import { importDroppedFileAttachment } from '../../../lib/attachment-import';
 import { useUiStore } from '../../../store/ui-store';
 import {
     buildDateTimeUpdate,
@@ -48,7 +55,7 @@ import {
     resolveDelegateEmail,
     type InboxProcessingOptionLists,
 } from './inbox-processing-utils';
-import { useInboxProcessingState } from './useInboxProcessingState';
+import { findResumableProcessingTask, forgetSavedProcessingDraft, useInboxProcessingState } from './useInboxProcessingState';
 import { createSomedaySection } from '../../../lib/someday-section-actions';
 
 
@@ -135,6 +142,8 @@ export function useInboxProcessingController({
         setNextActionDraft,
         extraActionDrafts,
         setExtraActionDrafts,
+        projectDueDraft,
+        setProjectDueDraft,
         customContext,
         setCustomContext,
         customTag,
@@ -213,6 +222,20 @@ export function useInboxProcessingController({
         }))]);
         return true;
     }, [setPendingLinks, showToast, t]);
+    const processingTaskIdRef = useRef(processingTask?.id);
+    processingTaskIdRef.current = processingTask?.id;
+    const importPastedImage = useCallback(async (file: File): Promise<Attachment[] | null> => {
+        if (isSandboxMode() || !isTauriRuntime()) return [];
+        const taskIdAtStart = processingTaskIdRef.current;
+        const result = await importDroppedFileAttachment(file);
+        if ('errorKey' in result) {
+            showToast(t(result.errorKey), 'error');
+            return [];
+        }
+        if (processingTaskIdRef.current !== taskIdAtStart) return null;
+        setPendingLinks((current) => [...current, result.attachment]);
+        return [result.attachment];
+    }, [setPendingLinks, showToast, t]);
     const linkAttachments = useMemo(() => [...(processingTask?.attachments ?? []), ...pendingLinks], [processingTask, pendingLinks]);
     const isReturningItem = Boolean(processingTask && isProcessInboxReturningTask(processingTask));
 
@@ -231,13 +254,15 @@ export function useInboxProcessingController({
 
     useEffect(() => {
         if (isProcessing) return;
+        forgetSavedProcessingDraft(processingSession.currentTaskId);
         resetProcessingSession();
     }, [isProcessing, resetProcessingSession]);
 
     const startProcessing = useCallback(() => {
         if (eligibleInboxTasks.length === 0) return;
-        const session = startProcessInboxSession(eligibleInboxTasks, { entryStep: 'refine' });
-        hydrateProcessingTask(eligibleInboxTasks[0], session);
+        const firstTask = findResumableProcessingTask(eligibleInboxTasks) ?? eligibleInboxTasks[0];
+        const session = startProcessInboxSession([firstTask], { entryStep: 'refine' });
+        hydrateProcessingTask(firstTask, session);
         addBreadcrumb('inbox:start');
         setIsProcessing(true);
     }, [eligibleInboxTasks, hydrateProcessingTask, setIsProcessing]);
@@ -247,6 +272,7 @@ export function useInboxProcessingController({
     }, [setIsProcessing]);
 
     const applySessionTransition = useCallback((nextSession: typeof processingSession) => {
+        forgetSavedProcessingDraft(processingSession.currentTaskId);
         const nextTask = nextSession.currentTaskId
             ? eligibleInboxTasks.find((task) => task.id === nextSession.currentTaskId)
             : undefined;
@@ -263,6 +289,7 @@ export function useInboxProcessingController({
     }, [
         eligibleInboxTasks,
         hydrateProcessingTask,
+        processingSession.currentTaskId,
         setField,
         setIsProcessing,
         setProcessingSession,
@@ -307,6 +334,73 @@ export function useInboxProcessingController({
         ],
     );
 
+    const prepareDraftCommit = useCallback((
+        task: Task,
+        decision: ProcessInboxDecision,
+        options: {
+            fields?: ProcessInboxWorkflowFields;
+            titleInput?: string;
+            fallbackTitle?: string;
+            clearStaleReviewAt?: boolean;
+            description?: string;
+        } = {},
+    ) => prepareProcessInboxCommit({
+        task,
+        plan: processInboxPlan,
+        decision,
+        title: draft.title,
+        description: options.description ?? draft.description,
+        parseTitle: (input) => (input === draft.title ? parsedTitle : parseProcessingTitle(input)),
+        selection: {
+            projectId: draft.projectId || null,
+            sectionId: draft.sectionId || null,
+            areaId: draft.areaId || null,
+            contexts: selectedContexts,
+            tags: selectedTags,
+            priority: draft.priority || undefined,
+            energyLevel: draft.energyLevel || undefined,
+            assignedTo: draft.assignedTo,
+            timeEstimate: draft.timeEstimate || undefined,
+        },
+        scheduleUpdates: buildScheduleUpdates(),
+        dirtyScheduleFields: new Set([
+            ...(dirtyScheduleFieldKeys.has('start') ? ['startTime' as const] : []),
+            ...(dirtyScheduleFieldKeys.has('due') ? ['dueDate' as const] : []),
+            ...(dirtyScheduleFieldKeys.has('review') ? ['reviewAt' as const] : []),
+        ]),
+        options: {
+            fields: options.fields,
+            titleOverride: options.titleInput,
+            fallbackTitle: options.fallbackTitle,
+            clearStaleReviewAt: options.clearStaleReviewAt,
+        },
+    }), [
+        buildScheduleUpdates,
+        dirtyScheduleFieldKeys,
+        draft.areaId,
+        draft.assignedTo,
+        draft.description,
+        draft.energyLevel,
+        draft.priority,
+        draft.projectId,
+        draft.sectionId,
+        draft.timeEstimate,
+        draft.title,
+        parseProcessingTitle,
+        parsedTitle,
+        processInboxPlan,
+        selectedContexts,
+        selectedTags,
+    ]);
+
+    const showPrepareFailure = useCallback((prepared: Exclude<PreparedProcessInboxCommit, { ok: true }>) => {
+        if (prepared.reason === 'invalid-date-command') {
+            showToast(`${t('quickAdd.invalidDateCommand')}: ${prepared.invalidDateCommands.join(', ')}`, 'error');
+        } else if (prepared.reason === 'later-start-required') {
+            showToast(tFallback(t, 'process.laterStartRequired', 'Choose a start date for Later.'), 'error');
+        }
+    }, [showToast, t]);
+
     const applyWorkflowDecision = useCallback(async (
         decision: ProcessInboxDecision,
         options: {
@@ -320,43 +414,9 @@ export function useInboxProcessingController({
         if (!processingTask) return false;
 
 
-        const prepared = prepareProcessInboxCommit({
-            task: processingTask,
-            plan: processInboxPlan,
-            decision,
-            title: draft.title,
-            description: draft.description,
-            parseTitle: (input) => (input === draft.title ? parsedTitle : parseProcessingTitle(input)),
-            selection: {
-                projectId: draft.projectId || null,
-                sectionId: draft.sectionId || null,
-                areaId: draft.areaId || null,
-                contexts: selectedContexts,
-                tags: selectedTags,
-                priority: draft.priority || undefined,
-                energyLevel: draft.energyLevel || undefined,
-                assignedTo: draft.assignedTo,
-                timeEstimate: draft.timeEstimate || undefined,
-            },
-            scheduleUpdates: buildScheduleUpdates(),
-            dirtyScheduleFields: new Set([
-                ...(dirtyScheduleFieldKeys.has('start') ? ['startTime' as const] : []),
-                ...(dirtyScheduleFieldKeys.has('due') ? ['dueDate' as const] : []),
-                ...(dirtyScheduleFieldKeys.has('review') ? ['reviewAt' as const] : []),
-            ]),
-            options: {
-                fields: options.fields,
-                titleOverride: options.titleInput,
-                fallbackTitle: options.fallbackTitle,
-                clearStaleReviewAt: options.clearStaleReviewAt,
-            },
-        });
+        const prepared = prepareDraftCommit(processingTask, decision, options);
         if (!prepared.ok) {
-            if (prepared.reason === 'invalid-date-command') {
-                showToast(`${t('quickAdd.invalidDateCommand')}: ${prepared.invalidDateCommands.join(', ')}`, 'error');
-            } else if (prepared.reason === 'later-start-required') {
-                showToast(tFallback(t, 'process.laterStartRequired', 'Choose a start date for Later.'), 'error');
-            }
+            showPrepareFailure(prepared);
             return false;
         }
 
@@ -399,26 +459,13 @@ export function useInboxProcessingController({
         }
     }, [
         applySessionTransition,
-        buildScheduleUpdates,
         deleteTask,
-        dirtyScheduleFieldKeys,
-        draft.areaId,
-        draft.assignedTo,
-        draft.description,
-        draft.energyLevel,
-        draft.priority,
-        draft.projectId,
-        draft.timeEstimate,
-        draft.title,
         eligibleInboxTasks,
-        parseProcessingTitle,
-        parsedTitle,
         pendingLinks,
-        processInboxPlan,
+        prepareDraftCommit,
         processingSession,
         processingTask,
-        selectedContexts,
-        selectedTags,
+        showPrepareFailure,
         showToast,
         t,
         trackInboxCompletion,
@@ -555,7 +602,7 @@ export function useInboxProcessingController({
     const changeProjectConversion = (enabled: boolean) => {
         if (enabled && !convertToProject) {
             setProjectNameDraft(draft.title);
-            setNextActionDraft(parsedTitle.title.trim() || draft.title.trim() || processingTask?.title || '');
+            setNextActionDraft('');
             setExtraActionDrafts([]);
         }
         setConvertToProject(enabled);
@@ -647,7 +694,7 @@ export function useInboxProcessingController({
         }
         try {
             await navigator.clipboard.writeText(`${subject}\n\n${body}`);
-            showToast(tFallback(t, 'process.delegateRequestCopied', 'Request copied — paste it into an email or chat.'), 'success');
+            showToast(tFallback(t, 'process.delegateRequestCopied', 'Request copied. Paste it into an email or chat.'), 'success');
         } catch (error) {
             reportError('Failed to prepare delegation request', error);
             showToast(tFallback(t, 'process.delegateSendError', 'Could not prepare the request.'), 'error');
@@ -749,12 +796,49 @@ export function useInboxProcessingController({
         updateSelectedTags,
     ]);
 
+    const moveIntoProject = useCallback(async (projectTitle: string, existing: Project | undefined, nextActions: string[]) => {
+        if (!processingTask) return;
+        const initialProps = {
+            ...(showAreaField && draft.areaId ? { areaId: draft.areaId } : {}),
+            ...(projectDueDraft ? { dueDate: projectDueDraft } : {}),
+        };
+        const project = existing ?? await addProject(
+            projectTitle,
+            DEFAULT_PROJECT_COLOR,
+            Object.keys(initialProps).length ? initialProps : undefined,
+        );
+        if (!project) return;
+        for (const title of nextActions.slice(1)) {
+            const result = await addTask(title, { status: 'inbox', projectId: project.id });
+            if (!result.success) {
+                showToast(result.error || t('task.addFailed'), 'error');
+                return;
+            }
+            setExtraActionDrafts((currentDrafts) => {
+                const committedIndex = currentDrafts.findIndex((value) => value.trim() === title);
+                return committedIndex < 0
+                    ? currentDrafts
+                    : currentDrafts.filter((_, index) => index !== committedIndex);
+            });
+        }
+        const applied = await applyWorkflowDecision({ type: 'next' }, {
+            fields: { projectId: project.id },
+            titleInput: nextActions[0] ?? processingTask.title,
+            fallbackTitle: processingTask.title,
+            advance: false,
+        });
+        if (!applied) return;
+        setExtraActionDrafts([]);
+        processNext();
+    }, [addProject, addTask, applyWorkflowDecision, draft.areaId, processNext, processingTask, projectDueDraft, setExtraActionDrafts, showAreaField, showToast, t]);
+
     const handleConvertToProject = useCallback(async () => {
         if (!processingTask || projectConversionInFlightRef.current) return;
         const projectTitle = (projectNameDraft ?? draft.title).trim();
         const nextAction = nextActionDraft.trim();
+        const typedTitles = [nextAction, ...extraActionDrafts.map((value) => value.trim())].filter(Boolean);
         if (!projectTitle) return;
-        if (!nextAction) {
+        if (typedTitles.length === 0 && !processingTask.checklist?.length) {
             alert(t('process.nextActionRequired'));
             return;
         }
@@ -764,40 +848,88 @@ export function useInboxProcessingController({
                 isSelectableProjectForTaskAssignment(project)
                 && project.title.toLowerCase() === projectTitle.toLowerCase()
             ));
-            const project = existing ?? await addProject(
-                projectTitle,
-                DEFAULT_PROJECT_COLOR,
-                showAreaField && draft.areaId ? { areaId: draft.areaId } : undefined,
-            );
-            if (!project) return;
-
-
-            const extraActions = extraActionDrafts
-                .map((draftValue) => ({ draftValue, title: draftValue.trim() }))
-                .filter(({ title }) => Boolean(title));
-            for (const { draftValue, title } of extraActions) {
-                const result = await addTask(title, { status: 'inbox', projectId: project.id });
-                if (!result.success) {
-                    showToast(result.error || t('task.addFailed'), 'error');
+            const state = useTaskStore.getState();
+            const source = state._tasksById.get(processingTask.id);
+            if (existing || !source) {
+                await moveIntoProject(projectTitle, existing, typedTitles);
+                return;
+            }
+            let firstAction: ProjectConversionNextAction | null = null;
+            if (nextAction) {
+                const prepared = prepareDraftCommit(processingTask, { type: 'next' }, {
+                    fields: { projectId: undefined, sectionId: undefined, areaId: undefined },
+                    titleInput: nextAction,
+                    fallbackTitle: nextAction,
+                    description: '',
+                });
+                if (!prepared.ok) {
+                    showPrepareFailure(prepared);
                     return;
                 }
-                setExtraActionDrafts((currentDrafts) => {
-                    const committedIndex = currentDrafts.indexOf(draftValue);
-                    return committedIndex < 0
-                        ? currentDrafts
-                        : currentDrafts.filter((_, index) => index !== committedIndex);
-                });
+                const effect = resolveProcessInboxWorkflowEvent(prepared.event);
+                const fields: Partial<Task> = { ...(effect.type === 'update' ? effect.updates : {}), ...prepared.taskUpdates };
+                const date = (field: 'startTime' | 'dueDate' | 'reviewAt', key: 'start' | 'due' | 'review') => (
+                    fields[field] ?? (dirtyScheduleFieldKeys.has(key) ? null : source[field] ?? null)
+                );
+                firstAction = {
+                    title: fields.title || nextAction,
+                    contexts: fields.contexts ?? null,
+                    tags: fields.tags ?? null,
+                    priority: fields.priority ?? null,
+                    energyLevel: fields.energyLevel ?? null,
+                    assignedTo: fields.assignedTo ?? null,
+                    timeEstimate: fields.timeEstimate ?? null,
+                    startTime: date('startTime', 'start'),
+                    dueDate: date('dueDate', 'due'),
+                    reviewAt: date('reviewAt', 'review'),
+                };
             }
-
-            const applied = await applyWorkflowDecision({ type: 'next' }, {
-                fields: { projectId: project.id },
-                titleInput: nextAction,
-                fallbackTitle: processingTask.title,
-                advance: false,
-            });
-            if (!applied) return;
-            setExtraActionDrafts([]);
-            processNext();
+            const options: ProjectConversionOptions = {
+                nextActions: [
+                    ...(firstAction ? [firstAction] : []),
+                    ...extraActionDrafts.map((value) => value.trim()).filter(Boolean).map((title) => ({ title })),
+                ],
+                ...(showAreaField ? { areaId: draft.areaId || null } : {}),
+                project: {
+                    supportNotes: draft.description.trim() || null,
+                    ...(firstAction
+                        ? { dueDate: projectDueDraft || null, startDate: null, reviewAt: null }
+                        : projectDueDraft ? { dueDate: projectDueDraft } : {}),
+                    ...(pendingLinks.length > 0 ? { attachments: [...(source.attachments ?? []), ...pendingLinks] } : {}),
+                },
+            };
+            const planned = prepareChecklistProjectConversion(state, source, projectTitle,
+                undefined, undefined, undefined, options);
+            if (!planned.success) {
+                if (planned.error === 'task.expandChecklistNameExists' || planned.error === 'task.expandChecklistSchedule') {
+                    await moveIntoProject(projectTitle, undefined, typedTitles);
+                } else {
+                    showToast(t(planned.error), 'error');
+                }
+                return;
+            }
+            const command = planned.command;
+            const retryOnSaveFailure = (error: string | undefined, retry: () => Promise<void>) => (
+                error === 'task.expandChecklistSaveFailed' ? { label: t('common.retry'), onClick: () => { void retry(); } } : undefined
+            );
+            const undo = async () => {
+                const restored = await useTaskStore.getState().undoChecklistToProject(command);
+                if (!restored.success) showToast(t(restored.error || 'task.expandChecklistConflict'), 'error', 6000,
+                    retryOnSaveFailure(restored.error, undo));
+            };
+            const convert = async (isRetry: boolean) => {
+                const converted = await useTaskStore.getState().convertChecklistToProject(command);
+                if (!converted.success) {
+                    showToast(t(converted.error || 'task.expandChecklistSaveFailed'), 'error', 6000,
+                        retryOnSaveFailure(converted.error, () => convert(true)));
+                    return;
+                }
+                showToast(t('task.promoteToProjectCreated'), 'success', 6000, { label: t('common.undo'), onClick: () => { void undo(); } });
+                if (isRetry) return;
+                setExtraActionDrafts([]);
+                processNext();
+            };
+            await convert(false);
         } catch (error) {
             reportError('Failed to create project from inbox processing', error);
             showToast(tFallback(t, 'projects.createFailed', 'Failed to create project'), 'error');
@@ -805,23 +937,22 @@ export function useInboxProcessingController({
             projectConversionInFlightRef.current = false;
         }
     }, [
-        addProject,
-        addTask,
-        extraActionDrafts,
-        setExtraActionDrafts,
-        applyWorkflowDecision,
+        dirtyScheduleFieldKeys,
         draft.areaId,
+        draft.description,
         draft.title,
-        projectNameDraft,
+        extraActionDrafts,
+        moveIntoProject,
         nextActionDraft,
-        processingTask,
+        pendingLinks,
+        prepareDraftCommit,
         processNext,
+        processingTask,
+        projectDueDraft,
+        projectNameDraft,
         projects,
-        selectedContexts,
-        selectedTags,
         showAreaField,
-        showContextsField,
-        showTagsField,
+        showPrepareFailure,
         showToast,
         t,
     ]);
@@ -880,16 +1011,16 @@ export function useInboxProcessingController({
             await handleNotActionable(quickActionability);
             return;
         }
+        if (convertToProject) {
+            await handleConvertToProject();
+            return;
+        }
         if (quickTwoMinuteChoice === 'yes') {
             await handleTwoMinDone();
             return;
         }
         if (quickExecutionChoice === 'delegate') {
             await handleConfirmWaiting();
-            return;
-        }
-        if (convertToProject) {
-            await handleConvertToProject();
             return;
         }
         await handleSetProject(draft.projectId || null);
@@ -948,6 +1079,7 @@ export function useInboxProcessingController({
             similarTasks,
             linkAttachments,
             onAddLinks: addLinks,
+            onImportPastedImage: importPastedImage,
             visibility,
             options,
             settings,
@@ -982,6 +1114,8 @@ export function useInboxProcessingController({
             setNextActionDraft,
             extraActionDrafts,
             setExtraActionDrafts,
+            projectDueDate: projectDueDraft,
+            setProjectDueDate: setProjectDueDraft,
             addProject,
             onSubmit: handleQuickSubmit,
         }
@@ -999,6 +1133,7 @@ export function useInboxProcessingController({
         similarTasks,
         linkAttachments,
         onAddLinks: addLinks,
+        onImportPastedImage: importPastedImage,
         visibility,
         options,
         setIsProcessing,
@@ -1047,6 +1182,8 @@ export function useInboxProcessingController({
         nextActionDraft,
         extraActionDrafts,
         setExtraActionDrafts,
+        projectDueDate: projectDueDraft,
+        setProjectDueDate: setProjectDueDraft,
         handleConvertToProject,
         projectSearch,
         setProjectSearch,

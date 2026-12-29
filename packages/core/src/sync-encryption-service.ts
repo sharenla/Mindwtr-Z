@@ -32,6 +32,7 @@ import {
     runEnableSyncEncryptionLocalOnly,
     runEnableSyncEncryptionOverRemote,
     runUpgradeSyncEncryptionOverRemote,
+    type SyncEncryptionUpgradeResult,
     isLegacySyncPreservationName,
     runProvideSyncEncryptionPassphraseOverRemote,
     type SyncEncryptionKeyCachePort,
@@ -57,6 +58,7 @@ import {
     SYNC_REMOTE_MUTATION_REQUEST_HORIZON_MS,
     SyncRemoteMutationFenceUnavailableError,
     acquireSyncRemoteMutationFence,
+    retryEncryptionTransitionRead,
     isSyncRemoteMutationFenceError,
     type SyncRemoteMutationFenceLease,
     type SyncRemoteMutationFencePort,
@@ -774,8 +776,10 @@ export const createSyncEncryptionService = <Lease>(deps: SyncEncryptionServiceDe
 
 
         const urlFor = (name: string): string => `${baseSyncUrl}/${assertManagedRemoteArtifactName(name)}`;
-        const read = (name: string): Promise<SyncEncryptionRemoteRead> =>
-            webdavGetFileVersioned(urlFor(name), requestOptions);
+        const read = (name: string): Promise<SyncEncryptionRemoteRead> => {
+            const url = urlFor(name);
+            return retryEncryptionTransitionRead('artifact', () => webdavGetFileVersioned(url, requestOptions));
+        };
 
 
         const readHead = async (name: string): Promise<Uint8Array | null> => {
@@ -829,8 +833,10 @@ export const createSyncEncryptionService = <Lease>(deps: SyncEncryptionServiceDe
         const authorized = <T,>(operation: (accessToken: string) => Promise<T>): Promise<T> =>
             override ? override.runAuthorized(operation) : deps.runDropboxAuthorized(clientId, operation);
         const fetcher = override?.fetcher ?? deps.fetch;
-        const read = (name: string): Promise<SyncEncryptionRemoteRead> =>
-            authorized((token) => downloadDropboxFileVersioned(token, `/${assertManagedRemoteArtifactName(name)}`, fetcher));
+        const read = (name: string): Promise<SyncEncryptionRemoteRead> => {
+            const path = `/${assertManagedRemoteArtifactName(name)}`;
+            return retryEncryptionTransitionRead('artifact', () => authorized((token) => downloadDropboxFileVersioned(token, path, fetcher)));
+        };
         const listAttachmentKeys = () => authorized((token) => listDropboxAttachmentKeys(token, fetcher));
         let referencedAttachmentKeys: string[] = [];
         return {
@@ -877,7 +883,7 @@ export const createSyncEncryptionService = <Lease>(deps: SyncEncryptionServiceDe
                 else encrypted = true;
             };
             if (options.full) {
-                for (const entry of entries) if (entry.kind === 'document') note((await port.read(entry.name)).bytes);
+                for (const entry of entries) if (entry.kind === 'document' && !entry.leftover) note((await port.read(entry.name)).bytes);
             }
             const picked = options.full ? attachments : Array.from(new Set([attachments[0], attachments[attachments.length - 1]]))
                 .filter((name): name is string => Boolean(name));
@@ -1135,8 +1141,9 @@ export const createSyncEncryptionService = <Lease>(deps: SyncEncryptionServiceDe
                 if (!readTrusted) throw new Error('SYNC_ENCRYPTION_TRUSTED_LOCAL_REQUIRED');
                 const target = await requireTransitionTarget(null);
                 const publishMode = options.allowTrustedLocalPublish ? 'trusted-local' : 'strict';
+                let result: SyncEncryptionUpgradeResult;
                 try {
-                    await withTransitionDiagnostics('upgrade', options, (onProgress) =>
+                    result = await withTransitionDiagnostics('upgrade', options, (onProgress) =>
                         runWithFileTransitionLease(target, (port, releaseFence) =>
                             runWithRemoteMutationFence(port, (remote, keyCache, localState) =>
                                 runUpgradeSyncEncryptionOverRemote(passphrase, readTrusted, remote, keyCache,
@@ -1186,6 +1193,24 @@ export const createSyncEncryptionService = <Lease>(deps: SyncEncryptionServiceDe
                 await location.invalidateCycleProofs();
                 await state.logSyncEncryptionEvent(SYNC_ENCRYPTION_LOG_EVENTS.transition,
                     { releaseCheck: 'v1.3.9/sync-artifact-context', format: '2', artifactKind: 'document', outcome: 'upgraded' });
+                const { outcome } = result;
+                if (outcome === 'finished-remote-upgraded') {
+                    await state.logSyncEncryptionEvent(SYNC_ENCRYPTION_LOG_EVENTS.transition, {
+                        releaseCheck: 'v1.4.1/encryption-upgrade-resume-finished',
+                        outcome,
+                        hadJournal: 'true',
+                    }, { level: 'info', force: true });
+                }
+                if (outcome === 'upgraded') {
+                    await state.logSyncEncryptionEvent(SYNC_ENCRYPTION_LOG_EVENTS.transition, {
+                        releaseCheck: 'v1.4.1/encryption-upgrade-keeps-remote-attachments',
+                        outcome,
+                        publishMode,
+                        remoteOnlyAttachments: String(result.remoteOnlyAttachments),
+                        unverifiedAttachments: String(result.unverifiedAttachments),
+                        unreferencedAttachments: String(result.unreferencedAttachments),
+                    }, { level: 'info', force: true });
+                }
                 if (options.allowTrustedLocalPublish) {
                     await state.logSyncEncryptionEvent(SYNC_ENCRYPTION_LOG_EVENTS.transition, {
                         releaseCheck: 'v1.4.0/sync-encryption-upgrade-reconcile',

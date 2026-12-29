@@ -16,6 +16,7 @@ import {
     isTaskFinished,
     normalizeCancellationTimestamp,
     normalizeTaskLifecycleFields,
+    resolveWaitingSince,
 } from './task-status';
 import {
     isProjectCancelled,
@@ -28,8 +29,10 @@ import { nextRevision, normalizeRevision } from './sync-revision';
 import type { AiSettings, AppData, Area, Attachment, Person, Project, Section, Task, TaskStatus } from './types';
 import { generateUUID as uuidv4 } from './uuid';
 import type { DerivedState, SaveBaseState, TaskStore } from './store-types';
+import { taskEditValuesEqual } from './json-value-equality';
 import { retainRawReadSettingsSnapshot } from './sqlite-raw-snapshot';
 import { mapPass, runToEnd, type CooperativePass } from './cooperative';
+import { withStoredViewSectionClear } from './view-section-clear';
 
 const hasOwnField = (value: object, field: PropertyKey): boolean => Object.prototype.hasOwnProperty.call(value, field);
 
@@ -48,12 +51,31 @@ export const getNextDataChangeAt = (previous: number, now = Date.now()): number 
     Math.max(now, previous + 1)
 );
 
-export const ensureDeviceId = (settings: AppData['settings']): { settings: AppData['settings']; deviceId: string; updated: boolean } => {
+let outsideWriterLabel: string | null = null;
+
+export const setOutsideWriterLabel = (label: string | null): void => {
+    outsideWriterLabel = label?.trim() || null;
+};
+
+const outsideWriterId = (deviceId: string): string => `${outsideWriterLabel}:${deviceId}`;
+
+export const writerIdOf = (settings: AppData['settings']): string | undefined => (
+    settings.deviceId && outsideWriterLabel ? outsideWriterId(settings.deviceId) : settings.deviceId
+);
+
+export const ensureLibraryDeviceId = (settings: AppData['settings']): { settings: AppData['settings']; deviceId: string; updated: boolean } => {
     if (settings.deviceId) {
         return { settings, deviceId: settings.deviceId, updated: false };
     }
     const deviceId = uuidv4();
     return { settings: { ...settings, deviceId }, deviceId, updated: true };
+};
+
+export const ensureDeviceId = (settings: AppData['settings']): { settings: AppData['settings']; deviceId: string; updated: boolean } => {
+    const library = ensureLibraryDeviceId(settings);
+    return outsideWriterLabel
+        ? { settings, deviceId: outsideWriterId(library.deviceId), updated: false }
+        : library;
 };
 
 export const ensureAnalyticsProfileId = (settings: AppData['settings']): { settings: AppData['settings']; updated: boolean } => {
@@ -64,24 +86,58 @@ export const ensureAnalyticsProfileId = (settings: AppData['settings']): { setti
 };
 
 
+const completedOccurrencesOf = (recurrence: Task['recurrence']): number | undefined => (
+    typeof recurrence === 'object' && recurrence ? recurrence.completedOccurrences : undefined
+);
+
+const withoutCompletedOccurrences = (recurrence: Task['recurrence']): Task['recurrence'] => {
+    if (typeof recurrence !== 'object' || !recurrence || recurrence.completedOccurrences === undefined) return recurrence;
+    const { completedOccurrences: _completedOccurrences, ...rule } = recurrence;
+    return rule;
+};
+
+export const withEarlierDuplicateHistory = (source: Task, copy: Task, expected: Task): Task => {
+    const accepted: Task = {
+        ...expected,
+        ...(copy.pushCount === source.pushCount ? { pushCount: source.pushCount } : {}),
+        ...(copy.timeSpentMinutes === source.timeSpentMinutes ? { timeSpentMinutes: source.timeSpentMinutes } : {}),
+        ...(copy.waitingSince === source.waitingSince ? { waitingSince: source.waitingSince } : {}),
+    };
+    const sourceOccurrences = completedOccurrencesOf(source.recurrence);
+    if (sourceOccurrences !== undefined && completedOccurrencesOf(copy.recurrence) === sourceOccurrences
+        && typeof expected.recurrence === 'object' && expected.recurrence) {
+        accepted.recurrence = { ...expected.recurrence, completedOccurrences: sourceOccurrences };
+    }
+    return accepted;
+};
+
+const canonicalRecurrenceJson = (recurrence: Task['recurrence']): string | undefined => JSON.stringify(
+    typeof recurrence === 'object' && recurrence ? normalizeRecurrenceForLoad(recurrence) : recurrence,
+);
+
 export const matchesDuplicateSource = (source: Task, copy: Task, asNextAction = false): boolean => {
     if (source.id === copy.id || source.deletedAt || copy.deletedAt || copy.purgedAt
         || copy.rev !== 1 || copy.createdAt !== copy.updatedAt
         || copy.status !== (asNextAction ? 'next' : isTaskFinished(source) ? 'inbox' : source.status)
         || copy.completedAt !== undefined || copy.cancelledAt !== undefined || copy.isFocusedToday !== false
+        || ((copy.pushCount ?? 0) !== 0 && copy.pushCount !== source.pushCount)
+        || (copy.timeSpentMinutes !== undefined && copy.timeSpentMinutes !== source.timeSpentMinutes)
+        || (copy.waitingSince !== resolveWaitingSince(copy.status, undefined, undefined, copy.createdAt)
+            && copy.waitingSince !== source.waitingSince)
         || copy.focusOrder !== undefined || copy.statusBeforeProjectArchive !== undefined
         || copy.completedAtBeforeProjectArchive !== undefined || copy.isFocusedTodayBeforeProjectArchive !== undefined
         || copy.projectArchivedAt !== undefined) return false;
     const ignored = new Set(['id', 'status', 'recurrence', 'checklist', 'attachments', 'completedAt', 'cancelledAt',
-        'isFocusedToday', 'focusOrder', 'statusBeforeProjectArchive', 'completedAtBeforeProjectArchive',
-        'isFocusedTodayBeforeProjectArchive', 'projectArchivedAt', 'deletedAt', 'purgedAt',
+        'isFocusedToday', 'pushCount', 'timeSpentMinutes', 'waitingSince', 'focusOrder', 'statusBeforeProjectArchive',
+        'completedAtBeforeProjectArchive', 'isFocusedTodayBeforeProjectArchive', 'projectArchivedAt', 'deletedAt', 'purgedAt',
         'createdAt', 'updatedAt', 'rev', 'revBy', 'order', 'orderNum', 'boardOrder']);
     for (const key of new Set([...Object.keys(source), ...Object.keys(copy)])) {
         if (!ignored.has(key) && JSON.stringify(source[key as keyof Task]) !== JSON.stringify(copy[key as keyof Task])) return false;
     }
-    const recurrence = typeof source.recurrence === 'object' && source.recurrence
-        ? normalizeRecurrenceForLoad({ ...source.recurrence, seriesId: copy.id }) : source.recurrence;
-    if (JSON.stringify(recurrence) !== JSON.stringify(copy.recurrence)) return false;
+    const copyRecurrence = canonicalRecurrenceJson(copy.recurrence);
+    const sourceRule = typeof source.recurrence === 'object' && source.recurrence ? { ...source.recurrence, seriesId: copy.id } : source.recurrence;
+    if (copyRecurrence !== canonicalRecurrenceJson(withoutCompletedOccurrences(sourceRule))
+        && copyRecurrence !== canonicalRecurrenceJson(sourceRule)) return false;
     const checklist = (source.checklist ?? []).map((item) => ({ ...item, id: '' }));
     if (JSON.stringify(checklist) !== JSON.stringify((copy.checklist ?? []).map((item) => ({ ...item, id: '' })))) return false;
     const links = (source.attachments ?? []).filter((item) => item.kind !== 'file').map((item) => ({
@@ -203,6 +259,11 @@ export function applyTaskUpdates(
         finalUpdates = { ...finalUpdates, archivedAt: undefined };
     }
 
+    const waitingSince = statusChanged || hasOwnField(updates, 'waitingSince')
+        ? resolveWaitingSince(incomingStatus, oldTask, updates.waitingSince, now)
+        : undefined;
+    if (waitingSince) finalUpdates = { ...finalUpdates, waitingSince };
+
     if (incomingStatus !== 'reference') {
         finalUpdates = resolveRelativeStartUpdates(oldTask, finalUpdates);
     }
@@ -295,7 +356,7 @@ export const normalizeTaskUpdate = (
     context?: { settings?: AppData['settings']; nowMs?: number; futureBoundary?: string;
         futureDates?: import('./task-utils').FocusDateLookup },
 ): Partial<Task> => {
-    let adjustedUpdates = updates;
+    let adjustedUpdates = withStoredViewSectionClear(task, updates);
     if (hasOwnField(updates, 'dueReminderLeadMinutes')) {
         adjustedUpdates = { ...adjustedUpdates, dueReminderLeadMinutes: updates.dueReminderLeadMinutes === undefined
             && task.dueReminderLeadMinutes === undefined ? undefined
@@ -1287,6 +1348,9 @@ export const stripSensitiveSettings = (settings: AppData['settings']): AppData['
         },
     };
 };
+
+export const savedSettingsMatch = (saved: AppData['settings'], loaded: AppData['settings']): boolean =>
+    taskEditValuesEqual(withoutVolatileSyncStatus(saved), withoutVolatileSyncStatus(loaded));
 
 export const normalizeAiSettingsForSync = (ai?: AiSettings): AiSettings | undefined => {
     if (!ai) return ai;

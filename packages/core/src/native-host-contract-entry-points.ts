@@ -21,7 +21,7 @@ import { CAPTURE_MODAL_PARAM_LIMIT } from './native-host-contract-capture-modal'
 import { tFallback, type TranslateFn } from './i18n';
 import { NATIVE_HOST_CONTRACT_VERSION, type NativeHostResult } from './native-host-contract';
 import { fail, isObjectRecord, isText } from './native-host-contract-menu-views';
-import { splitQuickAddBulkLines } from './quick-add';
+import { planQuickAddOneTask, splitQuickAddBulkLines } from './quick-add';
 import {
     createQuickCaptureOptions,
     getQuickCaptureBulkConfirm,
@@ -36,6 +36,8 @@ import { requestRowId } from './native-request-receipts';
 import { buildShareIntentFileCaptureParams, SHARE_INTENT_MAX_FILES } from './share-capture-files';
 import type { Attachment } from './types';
 import { useTaskStore } from './store';
+
+const SHARE_SKIPPED_FILES_LIMIT = 64;
 
 type EntryPointDeps = {
     readiness: () => NativeHostResult<null>;
@@ -87,6 +89,7 @@ export type NativeQuickCaptureImport =
 const URL_LIMIT = 16_000;
 
 const TEXT_LIMIT = 100_000;
+const NOTE_LIMIT = 500_000;
 const SCHEME_PATTERN = /^[a-z][a-z0-9+.-]{0,31}$/;
 const isOptionalString = (value: unknown): value is string | null => value === null || typeof value === 'string';
 const longerThan = (value: string | null, max: number) => (value?.length ?? 0) > max;
@@ -257,7 +260,7 @@ export function createEntryPointMethods(deps: EntryPointDeps) {
         },
 
 
-        async prepareSharedFiles(input: { requestId: string; files: NativeSharedFile[]; text: string | null; subject: string | null }): Promise<NativeHostResult<NativeEntryPoint>> {
+        async prepareSharedFiles(input: { requestId: string; files: NativeSharedFile[]; text: string | null; subject: string | null; skippedFiles?: number }): Promise<NativeHostResult<NativeEntryPoint>> {
             const ready = deps.readiness();
             if (!ready.ok) return ready;
             const isFile = (file: unknown): file is NativeSharedFile => isObjectRecord(file) && isOptionalString(file.path)
@@ -265,8 +268,9 @@ export function createEntryPointMethods(deps: EntryPointDeps) {
             if (!isObjectRecord(input) || typeof input.requestId !== 'string' || !deps.requestIdPattern.test(input.requestId)
                 || !Array.isArray(input.files) || input.files.length > SHARE_INTENT_MAX_FILES || !input.files.every(isFile)
                 || !isOptionalString(input.text) || !isOptionalString(input.subject)
-                || longerThan(input.text, TEXT_LIMIT * 5) || longerThan(input.subject, TEXT_LIMIT)) {
-                return fail('INVALID_INPUT', `A request UUID, at most ${SHARE_INTENT_MAX_FILES} staged files, and the share's text and subject (text or null) are required`);
+                || longerThan(input.text, TEXT_LIMIT * 5) || longerThan(input.subject, TEXT_LIMIT)
+                || (input.skippedFiles !== undefined && !(Number.isSafeInteger(input.skippedFiles) && input.skippedFiles >= 0 && input.skippedFiles <= SHARE_SKIPPED_FILES_LIMIT))) {
+                return fail('INVALID_INPUT', `A request UUID, at most ${SHARE_INTENT_MAX_FILES} staged files, the share's text and subject (text or null), and an optional count of 0 to ${SHARE_SKIPPED_FILES_LIMIT} skipped files are required`);
             }
             const host = deps.attachments();
             const persist = host?.persistAttachmentLocallyDetailed;
@@ -299,7 +303,7 @@ export function createEntryPointMethods(deps: EntryPointDeps) {
 
 
             const unreadable = input.files.filter((file) => !file.path?.trim()).length;
-            const skipped = result.candidateCount - result.attachedCount + (result.attachedCount > 0 ? unreadable : 0);
+            const skipped = result.candidateCount - result.attachedCount + (result.attachedCount > 0 ? unreadable : 0) + (input.skippedFiles ?? 0);
             try {
                 logInfo('Native file share prepared', { scope: 'share-intent', context: {
                     releaseCheck: 'v1.3.7/native-share-files', candidates: result.candidateCount, attached: result.attachedCount, skipped, unreadable,
@@ -343,6 +347,17 @@ export function createEntryPointMethods(deps: EntryPointDeps) {
             if (lines.length === 0) return { ok: true, value: { kind: 'empty' } };
             if (lines.length === 1) return { ok: true, value: { kind: 'setText', text: lines[0] } };
             return { ok: true, value: { kind: 'confirmLines', confirm: getQuickCaptureBulkConfirm(lines, t), lineCount: lines.length, text: input.text } };
+        },
+
+
+        planQuickCaptureOneTask(input: { text: string; note: string }): NativeHostResult<{ text: string; note: string }> {
+            const ready = deps.readiness();
+            if (!ready.ok) return ready;
+            if (!isObjectRecord(input) || Object.keys(input).some((key) => key !== 'text' && key !== 'note')
+                || !isText(input.text, TEXT_LIMIT) || !isText(input.note, NOTE_LIMIT)) {
+                return fail('INVALID_INPUT', 'The pasted text and the typed note are required');
+            }
+            return { ok: true, value: planQuickAddOneTask(input.text, input.note) };
         },
     };
 }

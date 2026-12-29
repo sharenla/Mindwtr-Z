@@ -35,7 +35,8 @@ const { en } = await import(resolve(coreSrc, 'i18n/locales/en.ts'));
 
 const run = `${String(Date.now()).slice(-6)}${String(randomInt(1_000_000)).padStart(6, '0')}`;
 const titles = { shared: `77${run}1`, link: `77${run}2`, note: `77${run}3`, typed: `77${run}4`, first: `77${run}5`, second: `77${run}6`,
-    overDraft: `77${run}7`, killed: `77${run}8`, clean: `77${run}9` };
+    overDraft: `77${run}7`, killed: `77${run}8`, clean: `77${run}9`, replayed: `77${run}12`,
+    afterReplay: `77${run}13` };
 
 const device = connect({ serial, pkg: PKG, uiFile: UI_FILE, adb: adbBin });
 const { sh, home, front, requireAppFront, pid, screen, waitFor, tapExpecting } = device;
@@ -222,7 +223,7 @@ try {
     await waitFor('the keyboard on the empty search', () => /mInputShown=true/.test(sh('dumpsys input_method')), 10_000);
     await back('the tabs after the empty search');
     check(true, '(c) the Search launcher shortcut opens an empty search with the keyboard up');
-    await link(`/open?task=${stored.tasks.shared[0].id}`, (current) => inEditor(current) && hasText(current, titles.shared), 'the shared task in the editor');
+    await link(`/open?task=${stored.tasks.shared[0].id}`, (current) => inEditor(current) && field(current)?.text === titles.shared, 'the shared task on the task screen');
     nodes = await screen();
     await tapExpecting(withDescription(nodes, en['common.close']) ?? fail('no Close in the editor'), onTabs(en['tab.next']), 'Focus under the editor');
     check(true, '(c) open?task opens the task in the editor over Focus');
@@ -286,16 +287,14 @@ try {
         `(g) the entry-point log lines: captureModal ${entries('captureModal')}, capture ${entries('capture')}, notice ${entries('notice')}, task ${entries('task')}, screen ${entries('screen')}`);
 
 
-    await link(`/open?task=${stored.tasks.shared[0].id}`, (current) => inEditor(current) && hasText(current, titles.shared), 'the shared task in the editor');
+    await link(`/open?task=${stored.tasks.shared[0].id}`, (current) => inEditor(current) && field(current)?.text === titles.shared, 'the shared task on the task screen');
     share(titles.clean);
     nodes = await waitFor('the share\'s capture screen over the closed clean editor', modal(titles.clean), 15_000);
     await cancelModal(nodes, (current) => !tagged(current, 'capture-modal') && !inEditor(current), 'the tabs, with no editor');
     check(core().tasks.clean.length === 0, '(h) a share over a clean editor closes it and opens at once (#1410)');
 
 
-    await link(`/open?task=${stored.tasks.shared[0].id}`, (current) => inEditor(current) && hasText(current, titles.shared), 'the shared task in the editor');
-    nodes = await screen();
-    await tapExpecting(withDescription(nodes, 'Edit') ?? fail('no Edit tab in the editor'), (current) => Boolean(field(current)), 'the editor\'s Form tab');
+    await link(`/open?task=${stored.tasks.shared[0].id}`, (current) => inEditor(current) && field(current)?.text === titles.shared, 'the shared task on the task screen');
 
     await device.focusAtEnd(field(await screen()) ?? fail('no title field in the editor'));
     sh('input text 9');
@@ -309,6 +308,18 @@ try {
     await cancelModal(nodes);
     stored = core();
     check(stored.tasks.killed.length === 0 && entries('captureModal') >= 1, '(i) a share queued before a force-stop opens after the relaunch, once');
+
+
+    sh(`am force-stop ${PKG}`);
+    await sleep(1_000);
+    sh(`am start -W -f 0x00100000 -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT '${titles.replayed}' ${PKG}`);
+    await waitFor('the tabs after a share replayed from Recents', (current) => Boolean(tab(current, en['tab.inbox'])) && !tagged(current, 'capture-modal'), 60_000);
+    await holds((current) => !tagged(current, 'capture-modal'), 5_000, 'the tabs after a replayed share');
+    nodes = await send(`-a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT '${titles.afterReplay}'`, modal(titles.afterReplay), 'the next share\'s capture screen, with no replayed share before it');
+    await cancelModal(nodes);
+    stored = core();
+    check(stored.tasks.replayed.length === 0 && stored.tasks.afterReplay.length === 0,
+        '(j) a share that Android replays when Mindwtr opens from Recents does not open the capture screen again; the next share opens first');
     console.log('Entry points device check passed');
 } catch (error) {
     evidenced(error);

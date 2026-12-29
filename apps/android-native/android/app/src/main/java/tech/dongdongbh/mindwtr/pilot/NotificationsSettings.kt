@@ -1,9 +1,7 @@
 package tech.dongdongbh.mindwtr.pilot
 
 import android.Manifest
-import android.app.TimePickerDialog
 import android.content.Context
-import android.text.format.DateFormat
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -78,7 +76,8 @@ internal fun NotificationsSettings(model: InboxViewModel, view: JSONObject) = wi
         }.clickable(enabled = on, onClick = open), dimmed = row.getBoolean("disabled"))
     }
     val setTime = { row: JSONObject, value: String -> notifications(JSONObject().put("type", row.getString("type")).put("value", value)) }
-    val time = { row: JSONObject -> { pickTime(context, row, theme.isDark) { picked -> setTime(row, picked) } } }
+    val place = LocalDialogPlace.current
+    val time = { row: JSONObject -> { pickTime(context, row, theme.isDark, place) { picked -> setTime(row, picked) } } }
     var offOrTime by remember { mutableStateOf<JSONObject?>(null) }
     offOrTime?.let { row ->
         ThemedAlert(row.getString("label"), row.getString("description"), offOrTimeButtons(row, { offOrTime = null }, { value -> setTime(row, value) }, time(row))) { offOrTime = null }
@@ -135,9 +134,8 @@ internal fun NotificationsSettings(model: InboxViewModel, view: JSONObject) = wi
 }
 
 
-internal fun pickTime(context: Context, row: JSONObject, dark: Boolean, picked: (String) -> Unit) {
-    TimePickerDialog(systemDialogContext(context, dark), { _, hour, minute -> picked(coreTime(hour, minute)) }, row.getInt("hour"), row.getInt("minute"),
-        DateFormat.is24HourFormat(context)).show()
+internal fun pickTime(context: Context, row: JSONObject, dark: Boolean, place: DialogPlace?, picked: (String) -> Unit) {
+    appTimePickerDialog(context, dark, row.getInt("hour"), row.getInt("minute"), null) { hour, minute -> picked(coreTime(hour, minute)) }.showWithin(place)
 }
 
 

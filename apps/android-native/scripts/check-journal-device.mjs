@@ -6,7 +6,7 @@ import { createHash, randomInt } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { box, button, check, connect, evidenced, fail, field, hasText, inboxCount, inEditor, isOn, owedRetry, Stopped, tab, tabSelected, tagged, taskRows, withDescription } from './device.mjs';
+import { box, button, check, connect, evidenced, fail, field, hasText, inboxCount, inEditor, owedRetry, Stopped, tab, tabSelected, tagged, taskRows, withDescription } from './device.mjs';
 
 const [serial, apkArg] = process.argv.slice(2);
 if (!serial) {
@@ -26,7 +26,7 @@ if (apkPackage !== PKG) {
 const ACTIVITY = `${PKG}/${PKG}.MainActivity`;
 const TAG = 'MindwtrNativeDev';
 const UI_FILE = '/data/local/tmp/mindwtr-native-dev-ui.xml';
-const PROPS = ['fail_commit', 'delay_before_ms', 'delay_after_ms', 'language', 'journal_stop'];
+const PROPS = ['fail_commit', 'delay_before_ms', 'delay_after_ms', 'language', 'journal_stop', 'hold_reply'];
 const DB = 'mindwtr-native-dev.db';
 const work = resolve(app, 'android/build/journal-check');
 const { en } = await import(resolve(app, '../../packages/core/src/i18n/locales/en.ts'));
@@ -35,9 +35,7 @@ const { zhHans: zh } = await import(resolve(app, '../../packages/core/src/i18n/l
 const CHINESE = /\n    zh: \{[\s\S]*?native: '([^']+)'/.exec(readFileSync(resolve(app, '../../packages/core/src/i18n/i18n-locales.ts'), 'utf8'))[1];
 
 const PREFS = 'shared_prefs/mindwtr-view-state.xml';
-const OPEN_MODE_KEY = 'mindwtr:view:taskOpenMode:v1';
 const LANGUAGE_KEY = 'mindwtr-language';
-const OPEN_MODES = { automatic: en['settings.gtdMobile.taskOpenAutomatic'], preview: en['settings.gtdMobile.taskOpenPreview'] };
 
 const run = `${String(Date.now()).slice(-6)}${String(randomInt(1_000_000)).padStart(6, '0')}`;
 const titles = {
@@ -45,6 +43,7 @@ const titles = {
     done: { before: `73${run}`, after: `74${run}` },
     bulk: { before: [`75${run}1`, `75${run}2`], after: [`76${run}1`, `76${run}2`] },
     owed: { before: `77${run}` },
+    held: { before: `78${run}` },
 };
 
 const device = connect({ serial, pkg: PKG, uiFile: UI_FILE, adb: adbBin });
@@ -113,13 +112,6 @@ const openSettings = async (strings, title, id) => {
     nodes = await tapExpecting(tab(nodes, strings['tab.menu']) ?? fail('no Menu tab'), sheetOpen, 'the More sheet');
     await tapExpecting(withDescription(await device.settle(nodes), strings['nav.settings']) ?? fail('no Settings tile'), onSettings('main'), 'Settings');
     await tapExpecting(await reveal((current) => withPrefix(current, `${title}. `), `${title} row`), onSettings(id), `Settings › ${title}`);
-    return device.toTop();
-};
-
-const openTaskEditorLayout = async () => {
-    await openSettings(en, en['settings.gtd'], 'gtd');
-    await tapExpecting(await reveal((current) => withDescription(current, en['settings.taskEditorLayout']), 'Task editor layout'), onSettings('gtd-task-editor'), 'Task editor layout');
-
     return device.toTop();
 };
 
@@ -374,27 +366,7 @@ try {
 
     {
 
-        let nodes = await openTaskEditorLayout();
-        const [originalMode, originalLabel] = Object.entries(OPEN_MODES).find(([, label]) => isOn(withDescription(nodes, label))) ?? fail('Open tasks in shows neither Automatic nor Preview');
-        const [mode, label] = Object.entries(OPEN_MODES).find(([value]) => value !== originalMode);
-        const before = devicePref(OPEN_MODE_KEY);
-        undo.push({ name: `Open tasks in ${originalLabel}`, run: async () => {
-            const shown = await openTaskEditorLayout();
-            await tapExpecting(withDescription(shown, originalLabel), (current) => isOn(withDescription(current, originalLabel)), originalLabel);
-        } });
-        const stopped = await stopAt('after', 'gtdSetting', async () => tap(withDescription(nodes, label) ?? fail(`no ${label}`)));
-        check(devicePref(OPEN_MODE_KEY) === before, `(5a) the process died after core's reply, before the app stored the choice (${before})`);
-        const { replay, processId } = await relaunch(stopped);
-        check(replayed(replay, 1, 1), `(5a) the boot replayed the GTD write and dropped it: ${replay.split('journal replay ')[1]}`);
-        check(devicePref(OPEN_MODE_KEY) === mode, `(5a) the replay stored the device choice: ${OPEN_MODE_KEY} = ${devicePref(OPEN_MODE_KEY)}`);
-        check(await prunedAfterReplay(processId) && journal().length === 0, '(5a) the journal is empty');
-        nodes = await openTaskEditorLayout();
-        check(isOn(withDescription(nodes, label)), `(5a) GTD shows Open tasks in: ${label}`);
-        await tapExpecting(withDescription(nodes, originalLabel), (current) => isOn(withDescription(current, originalLabel)), originalLabel);
-        await waitFor('the choice back on disk', () => devicePref(OPEN_MODE_KEY) === originalMode, 15_000);
-        undo.pop();
-
-
+        let nodes;
         const language = devicePref(LANGUAGE_KEY);
         await openSettings(en, en['settings.general'], 'general');
         nodes = await tapExpecting(await reveal((current) => withPrefix(current, `${en['settings.language']}: `), 'Language row'),
@@ -414,6 +386,26 @@ try {
         await waitFor('English on disk', () => devicePref(LANGUAGE_KEY) === 'en', 15_000);
         undo.pop();
         check(true, '(5b) English is back, through the app');
+    }
+    {
+        const title = titles.held.before;
+        await toInbox();
+        await typeCapture(title, title);
+        const processId = pid();
+        setProp('hold_reply', '1');
+        try {
+            await tap(button(await screen(), en['common.save']) ?? fail('no Save'));
+            const settled = 'releaseCheck=v1.4.1/android-expire-settle method=captureSubmit settled=true error=none';
+            await waitFor('the held capture to pass its deadline and settle', () => logs(processId).includes(settled), 60_000);
+        } finally {
+            setProp('hold_reply', '');
+        }
+        check(true, '(6) the capture passed its deadline, and the host settled it from core\'s drained reply as saved');
+        const nodes = await waitFor('the popup to close', onInbox, 30_000);
+        check(!nodes.some((node) => (node.text ?? '').includes('timed out')) && !owedRetry(nodes), '(6) no "timed out" warning and no Try again');
+        const rows = stored(title);
+        check(rows.length === 1 && rows[0].rev === 1, '(6) the capture is stored once');
+        check(journal().length === 0, '(6) the journal is empty');
     }
     check(aside().length === 0, 'nothing was set aside');
     console.log('Journal device check passed');

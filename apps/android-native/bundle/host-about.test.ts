@@ -119,6 +119,19 @@ describe('actual exported native diagnostic bridge', () => {
         expect(entries.some((entry) => entry.message === 'Unrelated diagnostic')).toBe(false);
         expect(f.requests).toEqual([]); expect(f.writes).toEqual([]);
     });
+    it.each([
+        ['Native iOS attachment under an old app folder read from its current folder', { releaseCheck: 'v1.4.1/ios-attachment-old-folder-resolved', outcome: 'resolved', count: 2 }],
+        ['Native iOS settled legacy library check skipped', { releaseCheck: 'v1.4.1/ios-legacy-check-skipped', outcome: 'skipped' }],
+        ['Native iOS voice recording missing at start', { releaseCheck: 'v1.4.1/ios-voice-recording-missing', outcome: 'saved-without-audio' }],
+        ['Native iOS Watch recording saved after an iPhone restart', { releaseCheck: 'v1.4.1/ios-watch-audio-restart', outcome: 'saved' }],
+    ] as const)('persists %s with logging disabled', async (message, context) => {
+        const f = fixture(); await f.boot(); f.state.fixture.disableLogging();
+        expect(await f.poll(f.state.MindwtrHost.logLine(message, JSON.stringify(context)))).toEqual({ ok: true, value: {} });
+        await f.poll(f.state.MindwtrHost.logShare());
+        const entries = f.logText().trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+        expect(entries.filter((entry) => entry.message === message).map((entry) => entry.context.releaseCheck)).toEqual([context.releaseCheck]);
+        expect(f.requests).toEqual([]); expect(f.writes).toEqual([]);
+    });
     it('persists ordinary next-action proof with logging off without forcing unrelated lines', async () => {
         const f = fixture(); await f.boot(); f.state.fixture.disableLogging();
         const message = 'Native iOS ordinary project next action confirmed';

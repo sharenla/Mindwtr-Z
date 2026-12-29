@@ -2,10 +2,21 @@ import { useState } from 'react';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { isProcessInboxReturningTask, useTaskStore, type AppData, type Area, type Project, type Task } from '@mindwtr/core';
+import { flushPendingSave, isProcessInboxReturningTask, useTaskStore, type AppData, type Area, type Project, type Task } from '@mindwtr/core';
 import { useUiStore } from '../../../store/ui-store';
 import { useInboxProcessingController } from './useInboxProcessingController';
 import { holdSyncSave } from '../../../test/hold-sync-save';
+import { isTauriRuntime } from '../../../lib/runtime';
+
+const importDroppedMock = vi.hoisted(() => vi.fn());
+vi.mock('../../../lib/attachment-import', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../../../lib/attachment-import')>()),
+    importDroppedFileAttachment: importDroppedMock,
+}));
+vi.mock('../../../lib/runtime', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../../../lib/runtime')>()),
+    isTauriRuntime: vi.fn(() => false),
+}));
 
 type InboxControllerOptions = Parameters<typeof useInboxProcessingController>[0];
 type AddTask = InboxControllerOptions['addTask'];
@@ -209,6 +220,33 @@ describe('useInboxProcessingController not-actionable destinations', () => {
         const saved = useTaskStore.getState()._tasksById.get('one');
         expect(saved?.status).toBe('reference');
         expect(saved?.attachments).toEqual([...remoteAttachments, expect.objectContaining({ title: 'Draft', uri: 'https://draft.example' })]);
+    });
+
+    it('saves a picture pasted into the notes as a task attachment when the item is processed (#1684)', async () => {
+        vi.mocked(isTauriRuntime).mockReturnValue(true);
+        const image = { id: 'inbox-image', kind: 'file' as const, title: 'pasted-image-1.png', uri: '/data/attachments/inbox-image.png', mimeType: 'image/png', createdAt: tasks[0].createdAt, updatedAt: tasks[0].updatedAt };
+        importDroppedMock.mockResolvedValue({ attachment: image });
+        useTaskStore.setState({ _allTasks: tasks });
+        const { result } = renderController((id, updates) => useTaskStore.getState().updateTask(id, updates));
+        await waitFor(() => expect(result.current.wizardProps.processingTask?.id).toBe('one'));
+        let imported: unknown;
+        await act(async () => {
+            imported = await result.current.wizardProps.onImportPastedImage!(new File(['x'], 'pasted-image-1.png', { type: 'image/png' }));
+        });
+        expect(imported).toEqual([image]);
+        expect(useTaskStore.getState()._tasksById.get('one')?.attachments ?? []).toEqual([]);
+        await act(async () => { await result.current.wizardProps.handleConfirmReference(); });
+        expect(useTaskStore.getState()._tasksById.get('one')?.attachments).toEqual([image]);
+        vi.mocked(isTauriRuntime).mockReturnValue(false);
+    });
+
+    it('leaves pasted pictures out of Inbox notes in the browser (#1684)', async () => {
+        importDroppedMock.mockReset();
+        useTaskStore.setState({ _allTasks: tasks });
+        const { result } = renderController((id, updates) => useTaskStore.getState().updateTask(id, updates));
+        await waitFor(() => expect(result.current.wizardProps.processingTask?.id).toBe('one'));
+        await expect(result.current.wizardProps.onImportPastedImage!(new File(['x'], 'a.png', { type: 'image/png' }))).resolves.toEqual([]);
+        expect(importDroppedMock).not.toHaveBeenCalled();
     });
 
     it('appends a title link to the attachments a sync save published while the write waited', async () => {
@@ -656,6 +694,7 @@ describe('useInboxProcessingController project conversion persistence', () => {
         tasks?: Task[];
         projects?: Project[];
         addProject?: Parameters<typeof useInboxProcessingController>[0]['addProject'];
+        liveTasks?: boolean;
     };
 
     const renderController = (
@@ -664,9 +703,10 @@ describe('useInboxProcessingController project conversion persistence', () => {
         options: RenderControllerOptions = {},
     ) => renderHook(() => {
         const [isProcessing, setIsProcessing] = useState(true);
+        const storeTasks = useTaskStore((state) => state.tasks);
         return useInboxProcessingController({
             t: (key) => key,
-            tasks: options.tasks ?? tasks,
+            tasks: options.liveTasks ? storeTasks : options.tasks ?? tasks,
             projects: options.projects ?? [project],
             areas: [],
             settings: {},
@@ -702,9 +742,9 @@ describe('useInboxProcessingController project conversion persistence', () => {
         const captured = result.current.wizardProps.draft.title;
         act(() => result.current.wizardProps.handleProjectCheckYes());
         expect(result.current.wizardProps.projectName).toBe(captured);
-        expect(result.current.wizardProps.nextActionDraft).toBe(captured);
+        expect(result.current.wizardProps.nextActionDraft).toBe('');
         act(() => result.current.wizardProps.setProjectName('Launch outcome'));
-        expect(result.current.wizardProps.nextActionDraft).toBe(captured);
+        expect(result.current.wizardProps.nextActionDraft).toBe('');
         act(() => result.current.wizardProps.setNextActionDraft('Call Alex'));
         act(() => result.current.wizardProps.handleProjectCheckYes());
         expect(result.current.wizardProps.projectName).toBe('Launch outcome');
@@ -743,35 +783,6 @@ describe('useInboxProcessingController project conversion persistence', () => {
             false,
         ],
         [
-            'an archived-only match',
-            [{ id: 'archived', title: 'Plan Launch', status: 'archived' } as Project],
-            'created',
-            true,
-        ],
-        [
-            'completed and deleted matches',
-            [
-                {
-                    id: 'completed',
-                    title: 'Plan Launch',
-                    status: 'completed',
-                    color: '#3b82f6',
-                    order: 0,
-                    tagIds: [],
-                    createdAt: '2026-01-01T00:00:00.000Z',
-                    updatedAt: '2026-01-01T00:00:00.000Z',
-                } as unknown as Project,
-                {
-                    id: 'deleted',
-                    title: 'Plan Launch',
-                    status: 'active',
-                    deletedAt: '2026-01-01T00:00:00.000Z',
-                } as Project,
-            ],
-            'created',
-            true,
-        ],
-        [
             'an active match',
             [{ id: 'active', title: 'Plan Launch', status: 'active' } as Project],
             'active',
@@ -787,10 +798,8 @@ describe('useInboxProcessingController project conversion persistence', () => {
         _case,
         matchingProjects,
         expectedProjectId,
-        shouldCreate,
     ) => {
-        const created = { id: 'created', title: 'Plan Launch', status: 'active' } as Project;
-        const addProject = vi.fn(async () => created);
+        const addProject = vi.fn();
         const addTask = vi.fn(async () => ({ success: true }));
         const updateTask = vi.fn(async () => ({ success: true }));
         const { result } = renderController(addTask, updateTask, {
@@ -804,7 +813,7 @@ describe('useInboxProcessingController project conversion persistence', () => {
             await result.current.wizardProps.handleConvertToProject();
         });
 
-        expect(addProject).toHaveBeenCalledTimes(shouldCreate ? 1 : 0);
+        expect(addProject).not.toHaveBeenCalled();
         expect(addTask).toHaveBeenCalledWith('Book venue', {
             status: 'inbox',
             projectId: expectedProjectId,
@@ -816,6 +825,142 @@ describe('useInboxProcessingController project conversion persistence', () => {
         await waitFor(() => {
             expect(result.current.wizardProps.processingTask?.id).toBe('two');
         });
+    });
+
+    it.each([
+        ['an archived-only match', [{ id: 'archived', title: 'Plan Launch', status: 'archived' } as Project]],
+        ['completed and deleted matches', [
+            { id: 'completed', title: 'Plan Launch', status: 'completed' } as unknown as Project,
+            { id: 'deleted', title: 'Plan Launch', status: 'active', deletedAt: '2026-01-01T00:00:00.000Z' } as Project,
+        ]],
+    ] as Array<[string, Project[]]>)('creates a new project of the same name for %s and files the item there', async (_case, matchingProjects) => {
+        const created = { id: 'created', title: 'Plan Launch', status: 'active' } as Project;
+        const addProject = vi.fn(async () => created);
+        const addTask = vi.fn(async () => ({ success: true }));
+        const updateTask = vi.fn(async () => ({ success: true }));
+        const items = [makeTask('one'), makeTask('two')];
+        act(() => useTaskStore.setState({ _allTasks: items, _allProjects: matchingProjects, _allSections: [], _allAreas: [] }));
+        const { result } = renderController(addTask, updateTask, { tasks: items, projects: matchingProjects, addProject });
+        await prepareConversion(result, ['Book venue']);
+
+        await act(async () => {
+            await result.current.wizardProps.handleConvertToProject();
+        });
+
+        expect(addProject).toHaveBeenCalledTimes(1);
+        expect(addTask).toHaveBeenCalledWith('Book venue', { status: 'inbox', projectId: 'created' });
+        expect(updateTask).toHaveBeenCalledWith('one', expect.objectContaining({
+            title: 'Draft launch brief', status: 'next', projectId: 'created',
+        }));
+        await waitFor(() => {
+            expect(result.current.wizardProps.processingTask?.id).toBe('two');
+        });
+    });
+
+    it('makes the item a project in the store when no project has its name (#1675)', async () => {
+        const addProject = vi.fn();
+        const addTask = vi.fn(async () => ({ success: true }));
+        const updateTask = vi.fn(async () => ({ success: true }));
+        const items: Task[] = [{ ...makeTask('one'), startTime: '2026-08-01', dueDate: '2026-08-05', reviewAt: '2026-08-03' }, makeTask('two')];
+        act(() => useTaskStore.setState({ _allTasks: items, _allProjects: [], _allSections: [], _allAreas: [] }));
+        const { result } = renderController(addTask, updateTask, { tasks: items, projects: [], addProject });
+        await prepareConversion(result, ['Book venue']);
+
+        await act(async () => {
+            await result.current.wizardProps.handleConvertToProject();
+        });
+
+        const created = useTaskStore.getState()._allProjects.find((row) => row.title === 'Plan Launch')!;
+        expect(created).toBeTruthy();
+        expect(created.startDate).toBeUndefined();
+        const actions = useTaskStore.getState()._allTasks.filter((task) => task.projectId === created.id);
+        expect(actions.map((task) => task.title)).toEqual(['Draft launch brief', 'Book venue']);
+        expect(actions[0]).toMatchObject({ startTime: '2026-08-01', dueDate: '2026-08-05', reviewAt: '2026-08-03' });
+        expect(useTaskStore.getState()._tasksById.get('one')?.deletedAt).toBeTruthy();
+        expect(addProject).not.toHaveBeenCalled();
+        expect(addTask).not.toHaveBeenCalled();
+        expect(updateTask).not.toHaveBeenCalled();
+        await waitFor(() => {
+            expect(result.current.wizardProps.processingTask?.id).toBe('two');
+        });
+    });
+
+    it('gives the project the item dates when only its checklist becomes next actions (#1675)', async () => {
+        const items: Task[] = [{ ...makeTask('one'), dueDate: '2026-08-05', reviewAt: '2026-08-03',
+            checklist: [{ id: 'c', title: 'Compare', isCompleted: false }] }];
+        act(() => useTaskStore.setState({ _allTasks: items, _allProjects: [], _allSections: [], _allAreas: [] }));
+        const { result } = renderController(vi.fn(), vi.fn(), { tasks: items, projects: [] });
+        await waitFor(() => expect(result.current.wizardProps.processingTask?.id).toBe('one'));
+        act(() => result.current.wizardProps.setConvertToProject(true));
+
+        await act(async () => {
+            await result.current.wizardProps.handleConvertToProject();
+        });
+
+        const created = useTaskStore.getState()._allProjects[0];
+        expect(created).toMatchObject({ title: 'Task one', dueDate: '2026-08-05', reviewAt: '2026-08-03' });
+        expect(useTaskStore.getState()._allTasks.filter((task) => task.projectId === created.id).map((task) => task.title))
+            .toEqual(['Compare']);
+    });
+
+    it('gives a new fallback project the due date typed for the project (#1675)', async () => {
+        const created = { id: 'created', title: 'Plan Launch', status: 'active' } as Project;
+        const addProject = vi.fn(async () => created);
+        const items: Task[] = [{ ...makeTask('one'), dueDate: '2026-08-05T09:00:00.000Z', dueReminderLeadMinutes: 30 }];
+        act(() => useTaskStore.setState({ _allTasks: items, _allProjects: [], _allSections: [], _allAreas: [] }));
+        const { result } = renderController(vi.fn(async () => ({ success: true })), vi.fn(async () => ({ success: true })),
+            { tasks: items, projects: [], addProject });
+        await prepareConversion(result, ['Book venue']);
+        act(() => {
+            result.current.wizardProps.setNextActionDraft('');
+            result.current.wizardProps.setProjectDueDate('2026-09-01');
+        });
+
+        await act(async () => {
+            await result.current.wizardProps.handleConvertToProject();
+        });
+
+        expect(addProject).toHaveBeenCalledWith('Plan Launch', expect.any(String), { dueDate: '2026-09-01' });
+    });
+
+    it('offers Retry when the project save fails, and Retry finishes the same conversion (#1675)', async () => {
+        const items: Task[] = [makeTask('one'), makeTask('two'), makeTask('three')];
+        act(() => {
+            useTaskStore.setState({ _allTasks: items, _allProjects: [], _allSections: [], _allAreas: [] });
+            useUiStore.setState({ toasts: [] });
+        });
+        const convert = useTaskStore.getState().convertChecklistToProject;
+        const undo = useTaskStore.getState().undoChecklistToProject;
+        const convertSpy = vi.fn(convert).mockImplementationOnce(async (command) => {
+            await convert(command);
+            return { success: false, error: 'task.expandChecklistSaveFailed' };
+        });
+        const undoSpy = vi.fn(undo).mockResolvedValueOnce({ success: false, error: 'task.expandChecklistSaveFailed' });
+        act(() => useTaskStore.setState({ convertChecklistToProject: convertSpy, undoChecklistToProject: undoSpy }));
+        const { result } = renderController(vi.fn(), vi.fn(), { liveTasks: true, projects: [] });
+        await prepareConversion(result, ['Book venue']);
+        const lastToast = () => useUiStore.getState().toasts.slice(-1)[0];
+
+        await act(async () => {
+            await result.current.wizardProps.handleConvertToProject();
+        });
+        expect(lastToast()).toMatchObject({ message: 'task.expandChecklistSaveFailed', tone: 'error', action: { label: 'common.retry' } });
+        await act(async () => { lastToast().action!.onClick(); });
+        await waitFor(() => expect(lastToast()).toMatchObject({ message: 'task.promoteToProjectCreated', action: { label: 'common.undo' } }));
+        expect(convertSpy.mock.calls[1][0]).toBe(convertSpy.mock.calls[0][0]);
+        expect(useTaskStore.getState()._tasksById.get('one')?.deletedAt).toBeTruthy();
+        await waitFor(() => expect(result.current.wizardProps.processingTask?.id).toBe('two'));
+        expect(result.current.wizardProps.extraActionDrafts).toEqual([]);
+        expect(useTaskStore.getState()._allProjects).toHaveLength(1);
+        expect(useTaskStore.getState()._allTasks.filter((task) => task.projectId === useTaskStore.getState()._allProjects[0].id)
+            .map((task) => task.title)).toEqual(['Draft launch brief', 'Book venue']);
+
+        await act(async () => { lastToast().action!.onClick(); });
+        await waitFor(() => expect(lastToast()).toMatchObject({ message: 'task.expandChecklistSaveFailed', action: { label: 'common.retry' } }));
+        await act(async () => { lastToast().action!.onClick(); });
+        await waitFor(() => expect(useTaskStore.getState()._tasksById.get('one')?.deletedAt).toBeUndefined());
+        expect(undoSpy).toHaveBeenCalledTimes(2);
+        act(() => useTaskStore.setState({ convertChecklistToProject: convert, undoChecklistToProject: undo }));
     });
 
     it('retries only uncommitted extra actions and does not advance after a partial failure', async () => {
@@ -1028,5 +1173,143 @@ describe('useInboxProcessingController project section', () => {
             projectId: 'p-work',
             sectionId: 's-design',
         }));
+    });
+
+    it.each([
+        ['next', { projectId: 'p-home' }], ['skip', { projectId: 'p-home' }],
+        ['next', { projectId: undefined, areaId: 'a-home' }], ['skip', { projectId: undefined, areaId: 'a-home' }],
+    ] as const)('saves the picked section with its project and without the other area on %s after another device moved the item to %o', async (choice, destination) => {
+        const at = '2026-07-15T00:00:00.000Z';
+        const row = { createdAt: at, updatedAt: at };
+        const areas = [{ id: 'a-home', name: 'Home', color: '#000', order: 0, ...row }];
+        const projects = ['p-work', 'p-home'].map((id, order) => ({ id, title: id, status: 'active', color: '#000', order, tagIds: [],
+            ...(id === 'p-home' ? { areaId: 'a-home' } : {}), ...row })) as Project[];
+        const sections = [{ id: 's-design', projectId: 'p-work', title: 'Design', order: 0, ...row }];
+        const opened = { ...makeTask('one'), projectId: 'p-work', tags: [], contexts: [] } as Task;
+        useTaskStore.setState({ _allTasks: [opened], tasks: [opened], projects, _allProjects: projects, areas, _allAreas: areas, sections, _allSections: sections } as never);
+        useUiStore.setState({ toasts: [] });
+        const { result } = renderHook(() => {
+            const [isProcessing, setIsProcessing] = useState(true);
+            const store = useTaskStore();
+            return useInboxProcessingController({
+                t: (key) => key,
+                tasks: store.tasks,
+                projects: store.projects,
+                areas: [],
+                settings: {},
+                addProject: store.addProject,
+                addTask: store.addTask,
+                updateTask: store.updateTask,
+                deleteTask: store.deleteTask,
+                allContexts: [],
+                allTags: [],
+                isProcessing,
+                setIsProcessing,
+            });
+        });
+        await waitFor(() => { expect(result.current.wizardProps.processingTask?.id).toBe('one'); });
+        act(() => {
+            result.current.wizardProps.setField('title', 'Typed title');
+            result.current.wizardProps.setField('sectionId', 's-design');
+        });
+        const moved = { ...opened, ...destination, description: 'Other device', updatedAt: '2026-07-16T00:00:00.000Z' };
+        act(() => { useTaskStore.setState({ _allTasks: [moved], tasks: [moved] } as never); });
+        await act(async () => {
+            if (choice === 'next') await result.current.wizardProps.handleSetProject('p-work');
+            else result.current.wizardProps.handleSkip();
+        });
+
+        expect(useUiStore.getState().toasts).toEqual([]);
+        expect(useTaskStore.getState()._tasksById.get('one')).toMatchObject({
+            title: 'Typed title', description: 'Other device', projectId: 'p-work', sectionId: 's-design', status: choice === 'next' ? 'next' : 'inbox',
+        });
+        expect(useTaskStore.getState()._tasksById.get('one')?.areaId).toBeUndefined();
+        await flushPendingSave();
+        useTaskStore.setState({ tasks: [], projects: [], _allProjects: [], areas: [], _allAreas: [] } as never);
+    });
+});
+
+describe('useInboxProcessingController draft across a reload (#1302)', () => {
+    const renderController = (tasks: Task[]) => renderHook(() => {
+        const [isProcessing, setIsProcessing] = useState(false);
+        return useInboxProcessingController({
+            t: (key) => key,
+            tasks,
+            projects: [],
+            areas: [],
+            settings: {},
+            addProject: async () => null,
+            addTask: async () => ({ success: true }),
+            updateTask: async () => ({ success: true }),
+            deleteTask: async () => ({ success: true }),
+            allContexts: [],
+            allTags: [],
+            isProcessing,
+            setIsProcessing,
+        });
+    });
+
+    it('reopens the item that had a half-typed answer, at the same step, and forgets it after a skip', async () => {
+        const tasks = [makeTask('one'), makeTask('two')];
+        const first = renderController(tasks);
+        act(() => first.result.current.startProcessing());
+        act(() => first.result.current.wizardProps.handleSkip());
+        await waitFor(() => expect(first.result.current.wizardProps.processingTask?.id).toBe('two'));
+        act(() => first.result.current.wizardProps.setField('title', 'Ask the landlord about the leak'));
+        act(() => first.result.current.wizardProps.handleRefineNext());
+        act(() => first.result.current.wizardProps.setNextActionDraft('Email the landlord'));
+        const step = first.result.current.wizardProps.processingStep;
+        const typedDraft = first.result.current.wizardProps.draft;
+        expect(step).not.toBe('refine');
+        first.unmount();
+
+        const reloaded = renderController(tasks);
+        act(() => reloaded.result.current.startProcessing());
+        await waitFor(() => expect(reloaded.result.current.wizardProps.processingTask?.id).toBe('two'));
+        expect(reloaded.result.current.wizardProps.draft).toEqual(typedDraft);
+        expect(reloaded.result.current.wizardProps.draft.title).toBe('Ask the landlord about the leak');
+        expect(reloaded.result.current.wizardProps.nextActionDraft).toBe('Email the landlord');
+        expect(reloaded.result.current.wizardProps.processingStep).toBe(step);
+
+        act(() => reloaded.result.current.wizardProps.handleSkip());
+        await waitFor(() => expect(reloaded.result.current.wizardProps.isProcessing).toBe(false));
+        reloaded.unmount();
+
+        const afterSkip = renderController(tasks);
+        act(() => afterSkip.result.current.startProcessing());
+        await waitFor(() => expect(afterSkip.result.current.wizardProps.processingTask?.id).toBe('one'));
+        act(() => afterSkip.result.current.wizardProps.handleSkip());
+        await waitFor(() => expect(afterSkip.result.current.wizardProps.processingTask?.id).toBe('two'));
+        expect(afterSkip.result.current.wizardProps.draft.title).toBe('Task two');
+        expect(afterSkip.result.current.wizardProps.nextActionDraft).toBe('');
+    });
+
+    it('starts at the first item and clears the saved answer when its item changed since (#1302)', async () => {
+        const first = renderController([makeTask('one'), makeTask('two')]);
+        act(() => first.result.current.startProcessing());
+        act(() => first.result.current.wizardProps.handleSkip());
+        await waitFor(() => expect(first.result.current.wizardProps.processingTask?.id).toBe('two'));
+        act(() => first.result.current.wizardProps.setField('title', 'Typed before a sync'));
+        first.unmount();
+
+        const syncedTwo = { ...makeTask('two'), updatedAt: '2026-07-16T00:00:00.000Z' };
+        const reloaded = renderController([makeTask('one'), syncedTwo]);
+        act(() => reloaded.result.current.startProcessing());
+        await waitFor(() => expect(reloaded.result.current.wizardProps.processingTask?.id).toBe('one'));
+        expect(window.sessionStorage.getItem('mindwtr:inbox-processing-draft')).toBeNull();
+    });
+
+    it('drops a saved answer when the item changed after it was typed', async () => {
+        const first = renderController([makeTask('one')]);
+        act(() => first.result.current.startProcessing());
+        await waitFor(() => expect(first.result.current.wizardProps.processingTask?.id).toBe('one'));
+        act(() => first.result.current.wizardProps.setField('title', 'Typed before a sync'));
+        first.unmount();
+
+        const synced = { ...makeTask('one'), title: 'Renamed on another device', updatedAt: '2026-07-16T00:00:00.000Z' };
+        const reloaded = renderController([synced]);
+        act(() => reloaded.result.current.startProcessing());
+        await waitFor(() => expect(reloaded.result.current.wizardProps.processingTask?.id).toBe('one'));
+        expect(reloaded.result.current.wizardProps.draft.title).toBe('Renamed on another device');
     });
 });

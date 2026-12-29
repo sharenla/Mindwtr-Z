@@ -20,7 +20,7 @@ cp "$base/LICENSE" "$out/Contents/Resources/LICENSE"
 python3 - "$out/Contents/Info.plist" <<'PY'
 import sys,plistlib
 info=plistlib.load(open("Info.plist","rb"))
-info.update(CFBundleName="Mindwtr Z Full",CFBundleDisplayName="Mindwtr Z Full",CFBundleExecutable="MindwtrZFull",CFBundleIdentifier="local.zane.mindwtrz.full",CFBundleShortVersionString="1.4.0",CFBundleVersion="1401",CFBundleIconFile="Z.icns",CFBundlePackageType="APPL",NSHighResolutionCapable=True,LSMinimumSystemVersion="13.0",CFBundleURLTypes=[dict(CFBundleURLSchemes=['mindwtr-z-full'],CFBundleURLName='local.zane.mindwtrz.full')])
+info.update(CFBundleName="Mindwtr Z Full",CFBundleDisplayName="Mindwtr Z Full",CFBundleExecutable="MindwtrZFull",CFBundleIdentifier="local.zane.mindwtrz.full",CFBundleShortVersionString="1.4.1",CFBundleVersion="1411",CFBundleIconFile="Z.icns",CFBundlePackageType="APPL",NSHighResolutionCapable=True,LSMinimumSystemVersion="13.0",CFBundleURLTypes=[dict(CFBundleURLSchemes=['mindwtr-z-full'],CFBundleURLName='local.zane.mindwtrz.full')])
 plistlib.dump(info,open(sys.argv[1],"wb"))
 PY
 codesign --force --sign - --timestamp=none "$out"

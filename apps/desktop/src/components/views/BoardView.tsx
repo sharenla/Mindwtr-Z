@@ -40,6 +40,7 @@ import { isTaskVisibleInArea, projectMatchesAreaFilterSelection } from '@mindwtr
 import { useAreaVisibility } from '../../hooks/useVisibleTaskContext';
 import { usePersistedViewState } from '../../hooks/usePersistedViewState';
 import { useTaskListScope } from './list/task-list-scope';
+import { planKeyboardMove } from '../../lib/keyboard-reorder';
 import { LIST_END_GAP, ToolbarButton, VIEW_FILTER_INPUT } from './list/list-toolbar';
 import { resolveNonDoneTaskSortBy } from '@mindwtr/core';
 import { BoardFiltersPanel } from './board/BoardFiltersPanel';
@@ -540,6 +541,22 @@ export function BoardView() {
         getSelectedIndex: () => selectedTaskIndex,
         setSelectedIndex: setSelectedTaskIndex,
         t,
+        moveTasks: (taskIds, direction) => {
+            if (sortBy !== 'default') return 'sorted';
+            const status = openColumnTasks.find((task) => task.id === taskIds[0])?.status;
+            if (!status) return null;
+            const columnIds = getColumnTasks(status).map((task) => task.id);
+            const plan = planKeyboardMove([columnIds], taskIds, direction);
+            if (!plan) return null;
+            const nextIds = plan.groups[0];
+            return {
+                mergeKey: `board:${status}:${taskIds.join(',')}`,
+                position: nextIds.indexOf(taskIds[0]) + 1,
+                count: nextIds.length,
+                commit: () => reorderBoardTasks(status, nextIds),
+                restore: () => reorderBoardTasks(status, columnIds),
+            };
+        },
     });
 
 
@@ -633,7 +650,7 @@ export function BoardView() {
             case 'inbox':
                 return {
                     title: tFallback(t, 'list.inbox', 'Inbox'),
-                    body: resolveText('inbox.emptyAddHint', 'Inbox is clear. Capture something new.'),
+                    body: resolveText('inbox.emptyAddHint', 'New tasks go here until you sort them.'),
                     action: tFallback(t, 'common.add', 'Add'),
                 };
             case 'next':
@@ -645,13 +662,13 @@ export function BoardView() {
             case 'waiting':
                 return {
                     title: resolveText('waiting.empty', tFallback(t, 'list.waiting', 'Waiting')),
-                    body: resolveText('waiting.emptyHint', 'Track delegated or pending items.'),
+                    body: resolveText('waiting.emptyHint', 'For tasks that someone else has to do first.'),
                     action: tFallback(t, 'common.add', 'Add'),
                 };
             case 'someday':
                 return {
                     title: resolveText('someday.empty', tFallback(t, 'list.someday', 'Someday')),
-                    body: resolveText('someday.emptyHint', 'Store ideas for later.'),
+                    body: resolveText('someday.emptyHint', 'For ideas and goals you may start later.'),
                     action: tFallback(t, 'common.add', 'Add'),
                 };
             case 'done':
@@ -675,7 +692,7 @@ export function BoardView() {
                 <div className="shrink-0 px-4 pb-4">
                     <div className="flex items-center justify-between">
                         <div className="flex items-center gap-3">
-                            <h2 className="text-2xl font-bold tracking-tight">{t('board.title')}</h2>
+                            <h2 className="text-3xl font-bold tracking-tight">{t('board.title')}</h2>
                             <span className="text-xs text-muted-foreground">
                                 {formatListItemCount(filteredTasks.length, 'task', t)}
                             </span>

@@ -1,4 +1,5 @@
 use crate::*;
+use std::sync::atomic::AtomicU64;
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
@@ -8,7 +9,7 @@ use windows_sys::Win32::{
 
 const QUIT_WATCHDOG_SECONDS: u64 = 5;
 const QUICK_ADD_WINDOW_WIDTH: f64 = 620.0;
-const QUICK_ADD_WINDOW_HEIGHT: f64 = 420.0;
+const QUICK_ADD_WINDOW_HEIGHT: f64 = 353.0;
 const GNOME_INTERFACE_SCHEMA: &str = "org.gnome.desktop.interface";
 const GNOME_COLOR_SCHEME_KEY: &str = "color-scheme";
 const GNOME_GTK_THEME_KEY: &str = "gtk-theme";
@@ -392,6 +393,59 @@ pub(crate) fn acknowledge_close_request(
         "Close trace: acknowledge_close_request command invoked",
     );
     state.0.store(true, Ordering::SeqCst);
+}
+
+const QUIT_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub(crate) struct QuitRequests {
+    latest: AtomicU64,
+    answered: AtomicU64,
+}
+
+impl QuitRequests {
+    fn begin(&self) -> u64 {
+        self.latest.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn answer(&self, id: u64) {
+        self.answered.fetch_max(id, Ordering::SeqCst);
+    }
+
+    fn is_answered(&self, id: u64) -> bool {
+        self.answered.load(Ordering::SeqCst) >= id
+    }
+}
+
+pub(crate) fn request_quit<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let id = app.state::<QuitRequests>().begin();
+    if let Err(error) = app.emit_to("main", "quit-requested", id) {
+        log::warn!("Could not ask the page before quitting: {error}");
+        app.exit(0);
+        return;
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(QUIT_ANSWER_TIMEOUT);
+        if handle.state::<QuitRequests>().is_answered(id) {
+            return;
+        }
+        log::info!(
+            "Quit request not answered by the page, exiting \
+             extra.releaseCheck=v1.4.1/desktop-quit-asks-page"
+        );
+        handle.exit(0);
+    });
+}
+
+#[tauri::command]
+pub(crate) fn acknowledge_quit_request(state: tauri::State<'_, QuitRequests>, id: u64) {
+    state.answer(id);
+}
+
+#[tauri::command]
+pub(crate) fn show_main_window(app: tauri::AppHandle) {
+    show_main(&app);
 }
 
 fn is_function_key_code(code: tauri_plugin_global_shortcut::Code) -> bool {
@@ -1002,50 +1056,94 @@ pub(crate) fn create_quick_add_window(app: &tauri::AppHandle) -> Result<(), Stri
         .map_err(|error| format!("Failed to create quick add window: {error}"))
 }
 
-fn quick_add_window_physical_size(scale_factor: f64) -> tauri::PhysicalSize<u32> {
-    tauri::LogicalSize::new(QUICK_ADD_WINDOW_WIDTH, QUICK_ADD_WINDOW_HEIGHT)
-        .to_physical(scale_factor)
-}
-
-fn quick_add_window_position(
-    work_area: &tauri::PhysicalRect<i32, u32>,
-    window_size: &tauri::PhysicalSize<u32>,
-) -> tauri::PhysicalPosition<i32> {
-    let x_offset = work_area.size.width.saturating_sub(window_size.width) / 2;
-    let y_offset = work_area.size.height.saturating_sub(window_size.height) / 3;
-    tauri::PhysicalPosition::new(
-        work_area.position.x + x_offset as i32,
-        work_area.position.y + y_offset as i32,
-    )
-}
-
-fn quick_add_target_monitor(
-    app: &tauri::AppHandle,
-    window: &tauri::WebviewWindow,
-) -> Option<tauri::Monitor> {
-    app.cursor_position()
+fn quick_add_window_logical_height(window: &tauri::WebviewWindow) -> f64 {
+    let scale = window
+        .scale_factor()
         .ok()
-        .and_then(|position| {
-            app.monitor_from_point(position.x, position.y)
-                .ok()
-                .flatten()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(1.0);
+    window
+        .inner_size()
+        .ok()
+        .map(|size| size.to_logical::<f64>(scale).height)
+        .filter(|height| {
+            height.is_finite() && *height >= crate::quick_add_placement::QUICK_ADD_MIN_HEIGHT
         })
-        .or_else(|| window.current_monitor().ok().flatten())
-        .or_else(|| app.primary_monitor().ok().flatten())
+        .unwrap_or(QUICK_ADD_WINDOW_HEIGHT)
 }
 
 fn place_quick_add_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
-    let Some(monitor) = quick_add_target_monitor(app, window) else {
+    let available = app.available_monitors().unwrap_or_default();
+    let monitors: Vec<crate::quick_add_placement::MonitorReading> = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .iter()
+        .chain(available.iter())
+        .map(Into::into)
+        .collect();
+    let window_height = quick_add_window_logical_height(window);
+    let Some(placement) = crate::quick_add_placement::quick_add_placement(
+        crate::quick_add_placement::MonitorGeometry::current(),
+        &monitors,
+        app.cursor_position().ok(),
+        (QUICK_ADD_WINDOW_WIDTH, window_height),
+    ) else {
         if let Err(error) = window.center() {
             log::warn!("Failed to center quick add window: {error}");
         }
         return;
     };
-    let window_size = quick_add_window_physical_size(monitor.scale_factor());
-    let position = quick_add_window_position(monitor.work_area(), &window_size);
-    if let Err(error) = window.set_position(position) {
+    log::info!(
+        "Quick add placed extra.releaseCheck=v1.4.1/quick-add-cursor-display display={} displays={} cursor={}",
+        if placement.monitor_index == 0 { "primary" } else { "other" },
+        available.len(),
+        placement.cursor.as_str()
+    );
+    if let Err(error) = window.set_position(placement.position) {
         log::warn!("Failed to position quick add window: {error}");
     }
+}
+
+#[tauri::command]
+pub(crate) fn fit_quick_add_window(app: tauri::AppHandle, height: f64) -> Result<(), String> {
+    let Some(window) = app.get_webview_window(QUICK_ADD_WINDOW_LABEL) else {
+        return Ok(());
+    };
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| app.primary_monitor().ok().flatten())
+        .map(|m| crate::quick_add_placement::MonitorReading::from(&m));
+    let scale_factor = window
+        .scale_factor()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(1.0);
+    let outer_position = window.outer_position().ok();
+    let Some(fit) = crate::quick_add_placement::quick_add_window_fit(
+        crate::quick_add_placement::MonitorGeometry::current(),
+        monitor.as_ref(),
+        outer_position,
+        scale_factor,
+        height,
+    ) else {
+        return Ok(());
+    };
+    if let Err(error) = window.set_size(tauri::LogicalSize::new(
+        QUICK_ADD_WINDOW_WIDTH,
+        fit.logical_height,
+    )) {
+        log::debug!("Could not resize quick add window: {error}");
+        return Ok(());
+    }
+    if let Some(position) = fit.position {
+        if let Err(error) = window.set_position(position) {
+            log::debug!("Could not reposition quick add window after resize: {error}");
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn hide_quick_add_window_for_app(app: &tauri::AppHandle) -> Result<(), String> {
@@ -1137,6 +1235,44 @@ pub(crate) fn show_macos_widget_quick_add_window(app: &tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quit_request_counts_as_answered_only_by_its_own_or_a_later_answer() {
+        let requests = QuitRequests::default();
+        let first = requests.begin();
+        assert!(!requests.is_answered(first));
+        requests.answer(first);
+
+        let second = requests.begin();
+        assert!(requests.is_answered(first));
+        assert!(!requests.is_answered(second));
+
+        requests.answer(second);
+        assert!(requests.is_answered(first) && requests.is_answered(second));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_quit_request_asks_the_page_and_does_not_exit_first() {
+        use tauri::Listener;
+
+        let app = tauri::test::mock_builder()
+            .manage(QuitRequests::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let (asked, received) = std::sync::mpsc::channel();
+        let page = app.handle().clone();
+        app.listen_any("quit-requested", move |event| {
+            let id: u64 = serde_json::from_str(event.payload()).expect("request id");
+            page.state::<QuitRequests>().answer(id);
+            asked.send(id).expect("record request");
+        });
+
+        request_quit(app.handle());
+
+        assert_eq!(received.try_recv(), Ok(1));
+        assert!(app.state::<QuitRequests>().is_answered(1));
+    }
 
     #[test]
     fn macos_hides_title_bar_contents_instead_of_removing_decorations() {
@@ -1265,42 +1401,6 @@ mod tests {
 
         assert_eq!(kde_dark_hint_from_scheme(Some("Breeze")), None);
         assert_eq!(kde_dark_hint_from_scheme(None), None);
-    }
-
-    #[test]
-    fn quick_add_position_sits_in_upper_third_of_monitor_work_area() {
-        let work_area = tauri::PhysicalRect {
-            position: tauri::PhysicalPosition::new(100, -20),
-            size: tauri::PhysicalSize::new(1200, 800),
-        };
-        let window_size = tauri::PhysicalSize::new(620, 420);
-
-        assert_eq!(
-            quick_add_window_position(&work_area, &window_size),
-            tauri::PhysicalPosition::new(390, 106)
-        );
-    }
-
-    #[test]
-    fn quick_add_position_clamps_to_work_area_when_window_is_larger() {
-        let work_area = tauri::PhysicalRect {
-            position: tauri::PhysicalPosition::new(-1280, 0),
-            size: tauri::PhysicalSize::new(500, 300),
-        };
-        let window_size = tauri::PhysicalSize::new(620, 420);
-
-        assert_eq!(
-            quick_add_window_position(&work_area, &window_size),
-            tauri::PhysicalPosition::new(-1280, 0)
-        );
-    }
-
-    #[test]
-    fn quick_add_window_physical_size_uses_monitor_scale_factor() {
-        assert_eq!(
-            quick_add_window_physical_size(2.0),
-            tauri::PhysicalSize::new(1240, 840)
-        );
     }
 
     #[test]
@@ -1480,5 +1580,13 @@ mod tests {
         assert!(should_capture_quick_add_focus(false, false));
         assert!(should_capture_quick_add_focus(true, false));
         assert!(!should_capture_quick_add_focus(true, true));
+    }
+
+    #[test]
+    fn quick_add_initial_height_matches_collapsed_bounds() {
+        assert_eq!(QUICK_ADD_WINDOW_WIDTH, 620.0);
+        assert_eq!(QUICK_ADD_WINDOW_HEIGHT, 353.0);
+        assert!(QUICK_ADD_WINDOW_HEIGHT >= crate::quick_add_placement::QUICK_ADD_MIN_HEIGHT);
+        assert!(QUICK_ADD_WINDOW_HEIGHT <= crate::quick_add_placement::QUICK_ADD_MAX_HEIGHT);
     }
 }

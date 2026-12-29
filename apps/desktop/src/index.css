@@ -871,26 +871,6 @@
     color: hsl(var(--badge-info-fg));
   }
 
-  .metadata-badge--age-fresh {
-    background-color: hsl(var(--success) / 0.05);
-    color: hsl(var(--success));
-  }
-
-  .metadata-badge--age-aging {
-    background-color: hsl(var(--warning) / 0.05);
-    color: hsl(var(--warning));
-  }
-
-  .metadata-badge--age-stale {
-    background-color: hsl(var(--destructive) / 0.08);
-    color: hsl(var(--destructive));
-  }
-
-  .metadata-badge--age-very-stale {
-    background-color: hsl(var(--destructive) / 0.08);
-    color: hsl(var(--destructive));
-  }
-
   .project-workspace [data-project-task-toolbar] { box-shadow: none; }
   .project-workspace [data-view-filter-input] { min-height: 2.75rem; font-size: 0.875rem; }
   .project-workspace--list .project-section-title { font-size: 1.125rem; }
@@ -907,8 +887,10 @@
     color: hsl(var(--primary));
   }
   .project-workspace--list [data-task-complete] svg { display: none; }
+  [data-task-complete] { --task-complete-hover-fill: hsl(var(--primary) / 0.2); }
+  [data-task-complete]:is(:hover, :focus-visible) svg circle { fill: var(--task-complete-hover-fill); }
   .project-workspace--list [data-task-complete]:is(:hover, :focus-visible) {
-    background-color: hsl(var(--primary) / 0.2);
+    background-color: var(--task-complete-hover-fill);
   }
 
   .project-progress {
@@ -1014,8 +996,8 @@
     }
 
     .project-details-header__titleInput {
-      font-size: 1.75rem;
-      line-height: 2.125rem;
+      font-size: 1.5rem;
+      line-height: 2rem;
     }
   }
 }

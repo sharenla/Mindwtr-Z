@@ -27,13 +27,16 @@ import {
     getFossSpeechCorrection,
     getSelectedMobileWhisperModel,
     getSpeechModelListKind,
+    getSpeechConsentPrompt,
     getSpeechProviderPatch,
     getFossAIProviderCorrection,
     normalizeSpeechLanguageInput,
     readAIProviderConsent,
     recordAIProviderConsent,
     resolveAISettingsScreenState,
+    speechConsentFor,
     type AIConsentPrompt,
+    type CloudSpeechProvider,
     type SpeechProviderChoice,
 } from './ai-settings-model';
 import {
@@ -129,7 +132,7 @@ export type AIDeps = {
     requestIdPattern: RegExp;
     host: () => NativeAIHost | null;
 
-    readDraft: (value: unknown) => TaskDraft | null;
+    readDraft: (value: unknown, source?: Task) => TaskDraft | null;
 
     isReadOnly: (task: Task) => boolean;
 
@@ -692,12 +695,13 @@ export function createAIMethods(deps: AIDeps) {
     const planChange = (
         host: NativeAIHost,
         change: NativeAISettingChange,
-    ): { patches: Partial<AISettings>[]; consentFor: AIProviderId | null; extraBodyDraft?: string }
+    ): { patches: Partial<AISettings>[]; consentFor: AIProviderId | null; speechConsentFor?: CloudSpeechProvider | null; extraBodyDraft?: string }
         | { answer: Omit<NativeAISettingResult, 'toasts'> & { toast?: NativeAIToast } }
         | null => {
         const { isFossBuild } = host.platform;
         const state = resolveAISettingsScreenState(settings(), isFossBuild);
         const unchanged = { answer: { changed: false, consent: null, extraBodyDraft: null } };
+        const speechNow = { enabled: state.speechEnabled, provider: state.speechProvider };
         switch (change.type) {
             case 'enabled':
                 return change.value ? { patches: [{ enabled: true }], consentFor: state.aiProvider } : { patches: [{ enabled: false }], consentFor: null };
@@ -741,12 +745,14 @@ export function createAIMethods(deps: AIDeps) {
                 return { patches: [{ openAIExtraBodyParams: parsed.value }], consentFor: null, extraBodyDraft: formatOpenAIExtraBodyParams(parsed.value) };
             }
             case 'speechEnabled':
-                return { patches: [speechPatch({ enabled: change.value })], consentFor: null };
+                return { patches: [speechPatch({ enabled: change.value })], consentFor: null,
+                    speechConsentFor: speechConsentFor(speechNow, { enabled: change.value, provider: state.speechProvider }) };
             case 'speechProvider':
                 if (isFossBuild && change.value !== 'whisper') return null;
 
                 if (change.value === state.speechProvider) return unchanged;
-                return { patches: [speechPatch(getSpeechProviderPatch(change.value, (modelId) => host.whisper?.preferredModelUri(modelId)))], consentFor: null };
+                return { patches: [speechPatch(getSpeechProviderPatch(change.value, (modelId) => host.whisper?.preferredModelUri(modelId)))], consentFor: null,
+                    speechConsentFor: speechConsentFor(speechNow, { enabled: state.speechEnabled, provider: change.value }) };
             case 'speechModel':
                 return {
                     patches: [speechPatch(state.speechProvider === 'whisper'
@@ -792,7 +798,7 @@ export function createAIMethods(deps: AIDeps) {
 
     const editorTask = (input: { id: unknown; draft: unknown }): NativeHostResult<{ task: Task; draft: TaskDraft }> => {
         if (!isObjectRecord(input) || typeof input.id !== 'string' || !input.id.trim()) return fail('INVALID_INPUT', 'Task ID is required');
-        const draft = deps.readDraft(input.draft);
+        const draft = deps.readDraft(input.draft, useTaskStore.getState()._tasksById.get(input.id));
         if (!draft) return fail('INVALID_INPUT', 'draft must hold every task draft field with a valid value');
         const task = useTaskStore.getState()._tasksById.get(input.id);
         if (!task || task.deletedAt) return fail('TASK_NOT_FOUND', 'Task not found');
@@ -912,6 +918,9 @@ export function createAIMethods(deps: AIDeps) {
                 if ('answer' in plan) {
                     const { toast, ...answer } = plan.answer;
                     return { ok: true, value: { ...answer, toasts: toast ? [toast] : [] } };
+                }
+                if (plan.speechConsentFor && !consented) {
+                    return { ok: true, value: { changed: false, consent: getSpeechConsentPrompt(plan.speechConsentFor, translators()), extraBodyDraft: null, toasts: [] } };
                 }
                 if (plan.consentFor) {
                     if (consented) {

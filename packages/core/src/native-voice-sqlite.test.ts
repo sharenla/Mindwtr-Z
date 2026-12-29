@@ -11,6 +11,7 @@ import { getTranslator } from './i18n';
 import type { SqliteClient } from './sqlite-adapter';
 import type { AppData } from './types';
 import * as logger from './logger';
+import savedJournals from './saved-journals-v1.4.0-voice.fixtures.json';
 const require = createRequire(import.meta.url);
 type Database = { exec: (sql: string) => void; prepare: (sql: string) => {
     run: (...params: unknown[]) => unknown; all: (...params: unknown[]) => unknown[]; get: (...params: unknown[]) => unknown }; close: () => void };
@@ -58,7 +59,7 @@ async function open(path: string, seed = false, data = seedData()) {
     expect(await createNativeHostContract().activate({ writeSafetyReady: true })).toMatchObject({ ok: true });
     await flushPendingSave();
     if (seed) db.prepare('UPDATE tasks SET contexts = ?, tags = ?, focusOrder = ? WHERE id = ?').run('[ "@raw" ]', '[ "keep" ]', 9, 'raw');
-    const create = () => createNativeVoiceMethods({ revision: () => "voice-fixture", formatDate: () => () => "fixture date", requestIdPattern: /^[0-9a-f-]{36}$/, readiness: () => ({ ok: true, value: null }),
+    const create = () => createNativeVoiceMethods({ revision: () => "voice-fixture", formatDate: () => () => "10/29/2026, 9:49 PM", requestIdPattern: /^[0-9a-f-]{36}$/, readiness: () => ({ ok: true, value: null }),
         t: () => getTranslator('en'), save: async () => {
             try { await flushPendingSave(); if (useTaskStore.getState().persistenceFailure) throw new Error(); return { ok: true, value: null }; }
             catch { return { ok: false, error: { code: 'SAVE_FAILED', message: 'AI text configuration save failed' } }; }
@@ -85,6 +86,49 @@ const rows = (db: Database) => db.prepare('SELECT * FROM tasks ORDER BY id').all
 const settings = (db: Database) => db.prepare('SELECT data FROM settings WHERE id = 1').get();
 const receipts = (db: Database) => db.prepare('SELECT * FROM native_request_receipts').all();
 
+describe('a voice save journal that v1.4.0 left on the phone', () => {
+    const journals = savedJournals.voice as unknown as { name: string; library: AppData; after: { tasks: unknown[]; projects: unknown[] };
+        capture: { request: NativeVoiceCaptureRequest }; result: { request: NativeVoiceResultRequest; taskAfter: { title: string }; project: { title: string } | null } }[];
+    const envelope = <P extends { request: unknown }>(prepared: P) => JSON.parse(JSON.stringify({ request: prepared.request, prepared }));
+
+    it.each(journals)('is finished with everything that it holds, also a new project: $name', async ({ library, capture, result, after }) => {
+        const logs = vi.spyOn(logger, 'logInfo');
+        const path = newPath(), env = await open(path, true, library);
+        const read = (db: Database) => ({ tasks: db.prepare('SELECT id, title, status, projectId, description, dueDate FROM tasks ORDER BY rowid').all(),
+            projects: db.prepare('SELECT id, title, status, color, areaId FROM projects ORDER BY rowid').all() });
+        command(await env.methods.recoverCapture(envelope(capture)));
+        command(await env.methods.commitCapture(envelope(capture)));
+        command(await env.methods.recoverResult(envelope(result)));
+        expect(env.methods.validateResult(envelope(result))).toMatchObject({ ok: true });
+        command(await env.methods.commitResult(envelope(result)));
+        expect(read(env.db)).toEqual(after);
+        expect(logs).toHaveBeenCalledWith('Save journal from an older version accepted', expect.objectContaining({
+            context: { releaseCheck: 'v1.4.1/ios-save-journal-older-version', outcome: 'accepted' } }));
+        close(env.db);
+        const reopened = await open(path);
+        expect(command(await reopened.methods.recoverResult(envelope(result)))).toMatchObject({ kind: 'saved' });
+        expect(read(reopened.db)).toEqual(after);
+    });
+
+    it.each(journals)('is not made any more by a recording with the same words: $name', async ({ library, capture, result }) => {
+        const env = await open(newPath(), true, library);
+        command(await env.methods.commitCapture(await preparedCapture(env, envelope(capture).request)));
+        const { prepared } = await preparedResult(env, envelope(capture).request, envelope(result).request.result);
+        expect(prepared.project).toBeNull();
+        command(await env.methods.commitResult(envelope(prepared)));
+        expect(env.db.prepare('SELECT id FROM projects').all()).toHaveLength(library.projects.length);
+    });
+
+    it.each(journals)('is still refused when it holds something else: $name', async ({ library, result }) => {
+        const env = await open(newPath(), true, library);
+        const otherTask = envelope(result), otherProject = envelope(result);
+        otherTask.prepared.taskAfter.description = 'Not spoken';
+        otherProject.prepared.project = { ...library.projects[0], ...result.project, title: 'Not spoken' };
+        expect(env.methods.validateResult(otherTask)).toMatchObject({ ok: false });
+        expect(env.methods.validateResult(otherProject)).toMatchObject({ ok: false });
+    });
+});
+
 describe('native voice real SQLite metadata ownership', () => {
     it('keeps a newly admitted audio destination when late speech suggests a project', async () => {
         const logs = vi.spyOn(logger, 'logInfo');
@@ -105,23 +149,50 @@ describe('native voice real SQLite metadata ownership', () => {
             context: { releaseCheck: 'v1.3.9/native-capture-destination', kind: 'audio-transcript', outcome: 'preserved' } });
     });
 
-    it('saves one generated task/audio first, then atomically creates a suggested project and applies late shared metadata', async () => {
+    it('saves one generated task/audio first, then applies late shared metadata and keeps an unknown spoken project as text without creating it', async () => {
         const env = await open(newPath(), true), beforeRaw = rows(env.db), beforeSettings = settings(env.db);
         const audio = await preparedCapture(env);
         expect(JSON.stringify(audio)).not.toContain(sentinel);
         const saved = command(await env.methods.commitCapture(audio));
         expect(saved).toMatchObject({ kind: 'saved', taskId: ID, generated: true });
         expect(saved.taskAtSave.attachments).toEqual([audio.request.attachment]);
-        expect(saved.titleAtSave).toContain('fixture date');
+        expect(saved.titleAtSave).toBe('Audio Note 10/29/2026, 9:49 PM');
+        expect(saved.taskAtSave.dueDate).toBeUndefined();
         expect(rows(env.db).find(row => (row as { id: string }).id === 'raw')).toEqual(beforeRaw[0]);
         const speech = await preparedResult(env, audio.request, { transcript: 'Buy milk tomorrow', title: 'Buy milk', tags: ['errand'], contexts: ['shop'], projectTitle: 'Errands', dueDate: '2026-10-30' });
         expect(command(await env.methods.commitResult(speech))).toEqual({ taskId: ID, outcome: 'applied' });
         const data = await env.adapter.getData({ rawTasks: true }), task = data.tasks.find(row => row.id === ID)!;
-        expect(task).toMatchObject({ title: 'Buy milk', tags: ['#errand'], contexts: ['@shop'], dueDate: '2026-10-30' });
-        expect(data.projects).toHaveLength(1); expect(task.projectId).toBe(data.projects[0].id);
+        expect(task).toMatchObject({ title: 'Buy milk', description: '+Errands', tags: ['#errand'], contexts: ['@shop'], dueDate: '2026-10-30' });
+        expect(data.projects).toHaveLength(0); expect(task.projectId).toBeUndefined();
         expect(receipts(env.db)).toHaveLength(2); expect(JSON.stringify(receipts(env.db))).not.toContain(sentinel);
         expect(JSON.stringify(settings(env.db))).toContain(sentinel); expect(settings(env.db)).not.toEqual(beforeSettings);
         expect(rows(env.db).find(row => (row as { id: string }).id === 'raw')).toEqual(beforeRaw[0]);
+    });
+
+    it.each([
+        ['a spoken due date', '', 'someday', { dueDate: '2026-10-30' }, 'next'],
+        ['a spoken start date', '', 'someday', { startTime: '2026-10-30' }, 'next'],
+        ['no spoken date', '', 'someday', {}, 'someday'],
+        ['a typed Someday', 'Paint /someday', 'someday', { dueDate: '2026-10-30' }, 'someday'],
+        ['a later Someday on a task added as Next', '', 'next', { dueDate: '2026-10-30' }, 'someday'],
+    ] as const)('decides the status of a recorded project task with %s, also after a restart', async (_label, text, status, spoken, expected) => {
+        const data = seedData();
+        data.projects = [{ id: 'paint', title: 'Paint', status: 'active', color: '#123456', order: 0, tagIds: [], createdAt: AT, updatedAt: AT }];
+        const path = newPath(), env = await open(path, true, data);
+        const request = captureRequest({ text });
+        request.options = { ...request.options, projectId: 'paint', status };
+        const saved = command(await env.methods.commitCapture(await preparedCapture(env, request)));
+        expect(saved.taskAtSave).toMatchObject({ projectId: 'paint', status });
+        if (status === 'next') {
+            await useTaskStore.getState().updateTask(ID, { status: 'someday' });
+            await flushPendingSave();
+        }
+        const speech = await preparedResult(env, request, { transcript: 'Buy brushes', title: 'Buy brushes', tags: ['shop'], ...spoken });
+        close(env.db);
+        const cold = await open(path);
+        expect(command(await cold.methods.recoverResult(speech))).toEqual({ kind: 'authorized' });
+        expect(command(await cold.methods.commitResult(speech))).toEqual({ taskId: ID, outcome: 'applied' });
+        expect((await cold.adapter.getData({ rawTasks: true })).tasks.find(task => task.id === ID)).toMatchObject({ status: expected, ...spoken });
     });
 
     it('preserves applied copilot metadata through frozen cold capture recovery and never discards it as generated', async () => {
@@ -246,7 +317,7 @@ describe('native voice real SQLite metadata ownership', () => {
         command(await env.methods.commitCapture(audio)); expect(receipts(env.db)).toHaveLength(1);
         await useTaskStore.getState().updateTask(ID, { title: 'Later' }); await flushPendingSave(); close(env.db);
         const cold = await open(path), saved = rows(cold.db);
-        expect(command(cold.methods.captureOutcome(audio.request))).toMatchObject({ titleAtSave: expect.stringContaining('fixture date') });
+        expect(command(cold.methods.captureOutcome(audio.request))).toMatchObject({ titleAtSave: 'Audio Note 10/29/2026, 9:49 PM' });
         const reordered = JSON.parse(JSON.stringify(audio, (_name, value) => value && typeof value === 'object' && !Array.isArray(value)
             ? Object.fromEntries(Object.entries(value).sort(([left], [right]) => left.localeCompare(right))) : value));
         command(await cold.methods.commitCapture(reordered)); expect(rows(cold.db)).toEqual(saved);
@@ -275,14 +346,15 @@ describe('native voice real SQLite metadata ownership', () => {
         expect(rows(env.db)).toEqual(before); expect(await env.methods.commitResult(speech)).toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } });
     });
 
-    it('keeps a failed late task/project effect atomic, retries its exact snapshot and returns a cold result receipt after later edits', async () => {
+    it('keeps a failed late task effect atomic, makes no spoken project, retries its exact snapshot and returns a cold result receipt after later edits', async () => {
         const path = newPath(), env = await open(path, true), audio = await preparedCapture(env); command(await env.methods.commitCapture(audio));
         const speech = await preparedResult(env, audio.request, { transcript: 'New project', title: 'Parsed', projectTitle: 'Atomic project' });
         const before = rows(env.db); env.fault.commits = 10;
         expect(await env.methods.commitResult(speech)).toMatchObject({ ok: false, error: { code: 'SAVE_FAILED' } });
         expect(rows(env.db)).toEqual(before); expect(env.db.prepare('SELECT * FROM projects').all()).toEqual([]); expect(receipts(env.db)).toHaveLength(1);
         env.fault.commits = 0; command(await env.methods.commitResult(speech));
-        expect(env.db.prepare('SELECT * FROM projects').all()).toHaveLength(1); expect(receipts(env.db)).toHaveLength(2);
+        expect(env.db.prepare('SELECT * FROM projects').all()).toEqual([]); expect(receipts(env.db)).toHaveLength(2);
+        expect(env.db.prepare('SELECT description FROM tasks WHERE id=?').get(ID)).toEqual({ description: '+Atomic project' });
         await useTaskStore.getState().updateTask(ID, { title: 'Later result edit' }); await flushPendingSave(); close(env.db);
         const cold = await open(path), saved = rows(cold.db);
         expect(command(await cold.methods.commitResult(speech))).toEqual({ taskId: ID, outcome: 'applied' }); expect(rows(cold.db)).toEqual(saved);

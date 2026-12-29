@@ -26,6 +26,7 @@ final class NativeFileSyncJobs: @unchecked Sendable {
     private var taken: Data?
     private var takenSlot = false
     private var events: [[String: Any]] = []
+    private var wake: (@Sendable () -> Void)?
     #if DEBUG
     var afterRead: (() -> Void)?
     var afterClose: ((Bool) -> Void)?
@@ -53,6 +54,9 @@ final class NativeFileSyncJobs: @unchecked Sendable {
     }
     private func withLock<T>(_ work: () throws -> T) rethrows -> T {
         condition.lock(); defer { condition.unlock() }; return try work()
+    }
+    func setWake(_ callback: (@Sendable () -> Void)?) {
+        withLock { wake = accepting ? callback : nil }
     }
     private func same(_ lhs: String, _ rhs: String) -> Bool { Data(lhs.utf8) == Data(rhs.utf8) }
     private func child(_ input: Any?) throws -> String {
@@ -99,11 +103,13 @@ final class NativeFileSyncJobs: @unchecked Sendable {
                     do { try await startClosing().value } catch { }
                     encoded = Data(("{\"id\":\"" + id + "\",\"error\":\"FILE_SYNC_PATH_OWNER_TERMINATED\"}").utf8); body = nil
                 }
-                withLock {
+                let callback = withLock { () -> (@Sendable () -> Void)? in
                     replies.append((String(decoding: encoded, as: UTF8.self), body, ownsSlot))
                     active -= 1
                     condition.broadcast()
+                    return wake
                 }
+                callback?()
             }
             tail = task
             return id
@@ -229,6 +235,7 @@ final class NativeFileSyncJobs: @unchecked Sendable {
         _ = startClosing()
         condition.lock(); defer { condition.unlock() }
         while active != 0 || !closeFinished { condition.wait() }
+        wake = nil
         if closeFailed { throw Failure.unavailable }
     }
     func next() -> String? {

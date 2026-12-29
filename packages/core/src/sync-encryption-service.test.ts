@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex } from '@noble/hashes/utils.js';
 
 import { defaultSyncCryptoPrimitives, type SyncCryptoPrimitives } from './sync-crypto';
 import {
@@ -18,6 +20,7 @@ import {
     SYNC_ENCRYPTION_STATE_KEY,
     SYNC_PATH_KEY,
 } from './sync-storage-keys';
+import type { AppData } from './types';
 
 
 const fastCrypto: SyncCryptoPrimitives = {
@@ -118,6 +121,7 @@ const createHarness = (
         dropboxClientId?: string;
         fetch?: typeof fetch;
         fenceOwnerId?: string;
+        readTrustedLocalData?: () => Promise<AppData>;
     } = {},
 ) => {
     const plain = new Map<string, string>(Object.entries(backend));
@@ -176,6 +180,7 @@ const createHarness = (
         webDavRequestOptions: () => ({}),
         getDropboxClientId: async () => options.dropboxClientId ?? '',
         runDropboxAuthorized: (_clientId, operation) => operation('token'),
+        readTrustedLocalData: options.readTrustedLocalData,
         fileSync,
     });
     const transitionLines = () => logs.filter((line) => line.message.includes('transition'));
@@ -351,6 +356,87 @@ describe('sync encryption service', () => {
         expect(fileSync.releaseLease).toHaveBeenCalledTimes(1);
         expect(state.syncEncryptionLocalState.read()).toMatchObject({ state: 'enabled' });
         expect(progress).toContain('documents');
+    });
+
+    it('finishes an interrupted upgrade on an already upgraded folder and logs the resume once', async () => {
+        const remoteLibrary = { tasks: [], projects: [], areas: [], sections: [], people: [], settings: {} };
+        const folder = createMemoryFolder({ 'data.json': encode(remoteLibrary) });
+        const { service, state, transitionLines } = createHarness(
+            { [SYNC_BACKEND_KEY]: 'file', [SYNC_PATH_KEY]: '/sync' },
+            folder.port,
+            {
+                readTrustedLocalData: async () => ({
+                    ...remoteLibrary,
+                    tasks: [{
+                        id: 'desktop-only', title: 'Desktop edit', status: 'inbox', tags: [], contexts: [],
+                        createdAt: '2026-12-13T00:00:00Z', updatedAt: '2026-12-13T00:00:00Z',
+                    }],
+                }),
+            },
+        );
+        await service.enableSyncEncryption('correct horse');
+        const encrypted = folder.files.get('data.json.enc');
+        const resumeLines = () => transitionLines()
+            .filter((line) => line.extra.releaseCheck === 'v1.4.1/encryption-upgrade-resume-finished');
+
+        await service.upgradeSyncEncryption('correct horse');
+        expect(resumeLines()).toEqual([]);
+
+        await state.syncEncryptionLocalState.write({ ...state.syncEncryptionLocalState.read()!, incompleteTransition: 'upgrade' });
+        await state.flushSyncEncryptionLocalState();
+        await service.upgradeSyncEncryption('correct horse');
+
+        expect(folder.files.get('data.json.enc')).toBe(encrypted);
+        expect(state.syncEncryptionLocalState.read()).toMatchObject({ state: 'enabled' });
+        expect(state.syncEncryptionLocalState.read()?.incompleteTransition).toBeUndefined();
+        expect(resumeLines()).toEqual([{
+            level: 'info',
+            message: expect.any(String),
+            extra: expect.objectContaining({ outcome: 'finished-remote-upgraded', hadJournal: 'true' }),
+            force: true,
+        }]);
+    });
+
+    it('logs how many attachments only the replaced remote library uses when publishing this device library', async () => {
+        const phoneBytes = new TextEncoder().encode('added on the phone');
+        const remoteLibrary: AppData = {
+            tasks: [{
+                id: 'phone-task', title: 'Phone task', status: 'inbox', tags: [], contexts: [],
+                createdAt: '2026-12-13T00:00:00Z', updatedAt: '2026-12-13T00:00:00Z',
+                attachments: [{
+                    id: 'phone-file', kind: 'file', title: 'phone.txt', uri: '/phone/phone.txt', cloudKey: 'attachments/phone.txt',
+                    fileHash: bytesToHex(sha256(phoneBytes)), createdAt: '2026-12-13T00:00:00Z', updatedAt: '2026-12-13T00:00:00Z',
+                }],
+            }],
+            projects: [], areas: [], sections: [], people: [], settings: {},
+        };
+        const folder = createMemoryFolder({ 'data.json': encode(remoteLibrary), 'attachments/phone.txt': phoneBytes });
+        const { service, transitionLines } = createHarness(
+            { [SYNC_BACKEND_KEY]: 'file', [SYNC_PATH_KEY]: '/sync' },
+            folder.port,
+            { readTrustedLocalData: async () => ({ ...remoteLibrary, tasks: [] }) },
+        );
+        await service.enableSyncEncryption('correct horse');
+        folder.files.set('data.json.enc.bak', { bytes: encode({ old: 'backup' }), version: 'old-backup' });
+
+        await service.upgradeSyncEncryption('correct horse', { allowTrustedLocalPublish: true });
+
+        expect(folder.files.has('attachments/phone.txt')).toBe(true);
+        expect(folder.files.has('data.json.enc.bak')).toBe(false);
+        expect(transitionLines().filter((line) => line.extra.releaseCheck === 'v1.4.1/encryption-upgrade-keeps-remote-attachments'))
+            .toEqual([{
+                level: 'info',
+                message: expect.any(String),
+                extra: {
+                    releaseCheck: 'v1.4.1/encryption-upgrade-keeps-remote-attachments',
+                    outcome: 'upgraded',
+                    publishMode: 'trusted-local',
+                    remoteOnlyAttachments: '1',
+                    unverifiedAttachments: '0',
+                    unreferencedAttachments: '0',
+                },
+                force: true,
+            }]);
     });
 
     it('releases the lease when the folder cannot be opened', async () => {
@@ -591,5 +677,84 @@ describe('sync encryption service', () => {
         expect(propfinds.length).toBeGreaterThanOrEqual(1);
         expect(propfinds.every((entry) => entry.userAgent === 'Mindwtr')).toBe(true);
         expect(seen.every((entry) => entry.userAgent === 'Mindwtr')).toBe(true);
+    });
+
+    describe('transition reads on a flaky server', () => {
+        const settle = async <T>(operation: Promise<T>): Promise<T> => {
+            const outcome = operation.then((value) => ({ value }), (error: unknown) => ({ error }));
+            await vi.runAllTimersAsync();
+            const result = await outcome;
+            if ('error' in result) throw result.error;
+            return result.value;
+        };
+        const webdavServer = (failures: Array<() => Response | Error>) => {
+            const methods: string[] = [];
+            const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+                methods.push(init?.method ?? 'GET');
+                const failure = failures.shift()?.();
+                if (failure instanceof Error) throw failure;
+                if (failure) return failure;
+                return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { etag: '"doc-1"' } });
+            });
+            vi.stubGlobal('fetch', fetcher);
+            const { service } = createHarness({ [SYNC_BACKEND_KEY]: 'webdav' }, undefined, { webdavUrl: 'https://dav.example.com/mindwtr/data.json' });
+            return { service, methods };
+        };
+        const unavailable = () => new Response(null, { status: 503 });
+        const timedOut = () => Object.assign(new Error('aborted'), { name: 'AbortError' });
+
+        it.each([['a 503', unavailable], ['a timeout', timedOut]])('retries %s on a WebDAV read', async (_label, failure) => {
+            vi.useFakeTimers();
+            try {
+                const { service, methods } = webdavServer([failure]);
+                const port = await service.__testUtils.createWebdavRemotePort(null);
+                await expect(settle(port.read('data.json.enc'))).resolves.toEqual({ bytes: new Uint8Array([1, 2, 3]), version: '"doc-1"' });
+                expect(methods).toEqual(['GET', 'GET']);
+            } finally {
+                vi.useRealTimers();
+                vi.unstubAllGlobals();
+            }
+        });
+
+        it('still fails a WebDAV read after three failures and never retries a write', async () => {
+            vi.useFakeTimers();
+            try {
+                const { service, methods } = webdavServer([unavailable, unavailable, unavailable, unavailable]);
+                const port = await service.__testUtils.createWebdavRemotePort(null);
+                expect(() => port.read('../victim')).toThrow('Invalid sync encryption remote artifact name');
+                expect(methods).toEqual([]);
+                await expect(settle(port.read('data.json.enc'))).rejects.toMatchObject({ status: 503 });
+                expect(methods).toEqual(['GET', 'GET', 'GET']);
+                methods.length = 0;
+                await expect(settle(port.write('data.json.enc', new Uint8Array([4]), '"doc-1"'))).rejects.toMatchObject({ status: 503 });
+                expect(methods).toEqual(['PUT']);
+            } finally {
+                vi.useRealTimers();
+                vi.unstubAllGlobals();
+            }
+        });
+
+        it('retries a Dropbox read once the server recovers', async () => {
+            vi.useFakeTimers();
+            try {
+                const dropbox = createDropboxFolder({ 'data.json.enc': new Uint8Array([7]) });
+                let failures = 1;
+                const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+                    if (failures > 0) {
+                        failures -= 1;
+                        return new Response('{}', { status: 503 });
+                    }
+                    return dropbox.fetcher(input, init);
+                }) as typeof fetch;
+                const { service } = createHarness({ [SYNC_BACKEND_KEY]: 'dropbox' });
+                const port = await service.__testUtils.createDropboxRemotePort(null, {
+                    clientId: 'client', fetcher, runAuthorized: (operation) => operation('token'),
+                });
+                await expect(settle(port.read('data.json.enc'))).resolves.toEqual({ bytes: new Uint8Array([7]), version: 'rev1' });
+                expect(failures).toBe(0);
+            } finally {
+                vi.useRealTimers();
+            }
+        });
     });
 });

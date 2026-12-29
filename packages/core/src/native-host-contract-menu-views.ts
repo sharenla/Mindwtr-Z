@@ -1,6 +1,7 @@
 
 
 
+import { hasTaskEnergyLevel } from './task-metadata-filter-visibility';
 import { isTaskVisibleInArea, resolveAreaFilterSelection } from './area-filter';
 import type { DateFormatter } from './date';
 import type { FilterCriteria } from './types';
@@ -29,6 +30,7 @@ import {
     REFERENCE_LIST_DEFAULT_GROUP_BY,
     selectSomedayTasks,
     selectStatusListTasks,
+    SOMEDAY_ATTRIBUTE_GROUP_PREFIX,
     SOMEDAY_GROUP_OPTIONS,
     TASK_LIST_GROUP_OPTIONS,
     type DeferredProjectsSection,
@@ -74,14 +76,14 @@ import {
     renameSomedaySection,
     type SomedaySectionAssignment,
 } from './someday-sections-model';
-import { normalizeDateRange } from './saved-filters';
+import { COMPLETED_DATE_PRESETS, normalizeCompletedDateRange, normalizeDateRange } from './saved-filters';
 import { isNativeJsonWithinBytes } from './native-host-contract-task-view';
 import { getProjectChoiceState, groupProjectsForPicker, isSelectableProjectForTaskAssignment } from './project-utils';
 import { useTaskStore } from './store';
 import { buildTaskMovePatch, type TaskMoveDestination } from './task-container-rules';
 import { compareAreasByOrder } from './task-utils';
 import { TASK_EDITOR_ENERGY_LEVEL_OPTIONS, TASK_EDITOR_PRIORITY_OPTIONS } from './task-editor-model';
-import type { TaskGroupBy } from './task-group-sections';
+import { taskGroupShows, type TaskGroupBy, type TaskGroupShows } from './task-group-sections';
 import { DONE_TASK_LIST_SORT_OPTIONS, TASK_LIST_SORT_OPTIONS } from './task-list-sort-options';
 import { tFallback } from './i18n';
 import type { MultiValueFilterMatchMode, Task, TaskEnergyLevel, TaskPriority, TaskSortBy, TaskStatus, TimeEstimate, TimeEstimateFilterValue, ViewSectionDefinition } from './types';
@@ -98,7 +100,7 @@ export type MenuViewDeps = {
 
     formatDate: () => DateFormatter;
 
-    rows: (tasks: readonly Task[], now: Date) => NativeTaskRow[];
+    rows: (tasks: readonly Task[], now: Date, groupShows?: readonly (TaskGroupShows | undefined)[]) => NativeTaskRow[];
     requestIdPattern: RegExp;
 };
 
@@ -316,13 +318,20 @@ export const isPreservedFilterCriteria = (value: unknown): value is FilterCriter
     const arrays = ['contexts', 'excludedContexts', 'areas', 'projects', 'excludedProjects', 'tags', 'excludedTags',
         'energy', 'priority', 'statuses', 'assignedTo', 'locations', 'timeEstimates'];
     return arrays.every((key) => value[key] == null || isTextList(value[key]))
-        && ['dueDateRange', 'startDateRange', 'anyDateRange', 'timeEstimateRange'].every((key) => value[key] == null || isObjectRecord(value[key]))
+        && ['dueDateRange', 'startDateRange', 'anyDateRange', 'completedDateRange', 'timeEstimateRange'].every((key) => value[key] == null || isObjectRecord(value[key]))
         && ['hasDescription', 'isStarred'].every((key) => value[key] == null || typeof value[key] === 'boolean')
         && ['contextMatchMode', 'tagMatchMode'].every((key) => value[key] == null || MATCH_MODES.has(value[key] as string));
 };
 
 export const isFilterDateRange = (value: unknown): boolean => {
     const normalized = normalizeDateRange(value);
+    return !!normalized && isObjectRecord(value) && Object.entries(value).every(([key, entry]) => (
+        isText(entry, 500) && key in normalized && normalized[key as keyof typeof normalized] === entry
+    ));
+};
+
+export const isFilterCompletedDateRange = (value: unknown): boolean => {
+    const normalized = normalizeCompletedDateRange(value);
     return !!normalized && isObjectRecord(value) && Object.entries(value).every(([key, entry]) => (
         isText(entry, 500) && key in normalized && normalized[key as keyof typeof normalized] === entry
     ));
@@ -343,6 +352,7 @@ const FILTER_STATE_CHECKS: Record<keyof ListFilterState, (value: unknown) => boo
     contextMatchMode: (value) => MATCH_MODES.has(value as string),
     tagMatchMode: (value) => MATCH_MODES.has(value as string),
     anyDateRange: isFilterDateRange,
+    completedDateRange: isFilterCompletedDateRange,
 };
 
 
@@ -379,6 +389,8 @@ export const isFilterEdit = (edit: unknown): edit is ListFilterEdit => {
             return isText(edit.value, 500);
         case 'setAnyDateRange':
             return edit.value === null || isFilterDateRange(edit.value);
+        case 'setCompletedDateRange':
+            return edit.value === null || isFilterCompletedDateRange(edit.value);
         case 'setMatchMode':
             return (edit.kind === 'context' || edit.kind === 'tag') && MATCH_MODES.has(edit.value as string);
         case 'clear':
@@ -454,12 +466,26 @@ export const buildNativeTaskDateFilter = (state: ListFilterState, t: (key: strin
     ],
 });
 
+export const buildNativeCompletedDateFilter = (state: ListFilterState, t: (key: string) => string): NativeListFilterView['taskDates'] => ({
+    label: tFallback(t, 'filters.completedDate', 'Completed'),
+    options: [
+        { value: '', label: tFallback(t, 'filters.anyTime', 'Any time'), selected: !state.completedDateRange, edit: { type: 'setCompletedDateRange', value: null } },
+        ...COMPLETED_DATE_PRESETS.map((preset) => ({
+            value: preset,
+            label: tFallback(t, `filters.datePreset.${preset}`, preset),
+            selected: state.completedDateRange !== undefined && 'preset' in state.completedDateRange && state.completedDateRange.preset === preset,
+            edit: { type: 'setCompletedDateRange' as const, value: { preset } },
+        })),
+    ],
+});
+
 export const nativeFilterView = (
     resolved: ResolvedListFilter,
     options: ListFilterOptions,
     tokens: TokenOption[],
     projects: ProjectOption[] | null,
     t: (key: string) => string,
+    dateMode: 'task' | 'completed' = 'task',
 ): NativeListFilterView => {
     const { state } = resolved;
     return {
@@ -467,7 +493,9 @@ export const nativeFilterView = (
         activeCount: resolved.activeCount,
         hasActive: resolved.hasActive,
         clearEdit: { type: 'clear' },
-        taskDates: buildNativeTaskDateFilter(state, t),
+        taskDates: dateMode === 'completed'
+            ? buildNativeCompletedDateFilter(state, t)
+            : buildNativeTaskDateFilter(state, t),
         visibility: options.visibility,
         showContextMatchMode: resolved.showContextMatchMode,
         showTagMatchMode: resolved.showTagMatchMode,
@@ -710,7 +738,7 @@ export function createMenuViewMethods(deps: MenuViewDeps) {
                 t,
             });
             const model = buildStatusListModel({
-                kind, tasks, projects: state.projects, areas: state.areas, settings: state.settings,
+                kind, tasks, projects: state.projects, areas: state.areas, settings: state.settings, energyInUse: hasTaskEnergyLevel(state.tasks),
                 groupBy: params.groupBy, viewSortBy: params.viewSortBy,
                 criteria: resolved.criteria, searchQuery: resolved.searchQuery,
                 collapsedGroupIds: new Set(params.collapsedGroupIds), t, now, formatDate: deps.formatDate(),
@@ -758,7 +786,8 @@ export function createMenuViewMethods(deps: MenuViewDeps) {
         const { data, now } = built;
         const { model } = data;
         const windowItems = page(model.items, input as PageInput);
-        const rows = deps.rows(windowItems.flatMap((item) => (item.type === 'task' ? [item.task] : [])), now);
+        const taskItems = windowItems.flatMap((item) => (item.type === 'task' ? [item] : []));
+        const rows = deps.rows(taskItems.map((item) => item.task), now, taskItems.map((item) => taskGroupShows(params.groupBy, item.groupId)));
         let rowIndex = 0;
         return {
             ok: true,
@@ -778,7 +807,7 @@ export function createMenuViewMethods(deps: MenuViewDeps) {
                 collapsedGroupIds: params.collapsedGroupIds,
                 sort: { title: model.sortTitle, label: model.sortByLabel, options: model.sortOptions },
                 group: { title: model.groupTitle, label: model.groupByLabel, options: model.groupOptions },
-                filters: nativeFilterView(data.resolved, data.options, data.tokens, data.projects, deps.t()),
+                filters: nativeFilterView(data.resolved, data.options, data.tokens, data.projects, deps.t(), kind === 'done' ? 'completed' : 'task'),
                 chips: data.chips,
                 filterActiveCount: data.summary.activeCount,
                 hasActiveFilters: data.summary.hasActive,
@@ -882,7 +911,8 @@ export function createMenuViewMethods(deps: MenuViewDeps) {
             const { model, resolved, options } = built.data;
             const { labels } = model;
             const windowItems = page(built.data.items, input);
-            const rows = deps.rows(windowItems.flatMap((item) => (item.type === 'task' ? [item.task] : [])), built.now);
+            const taskItems = windowItems.flatMap((item) => (item.type === 'task' ? [item] : []));
+            const rows = deps.rows(taskItems.map((item) => item.task), built.now, taskItems.map((item) => taskGroupShows(params.groupBy, item.groupId?.slice(SOMEDAY_ATTRIBUTE_GROUP_PREFIX.length))));
             let rowIndex = 0;
             const moveText = getSomedaySectionMoveText(t);
             const { title: _title, ...addTaskText } = getSomedaySectionTaskText(t, '');

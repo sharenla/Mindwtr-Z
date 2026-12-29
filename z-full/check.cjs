@@ -160,7 +160,7 @@ const { seed } = require("../apps/desktop/src/z/seed.ts");
         const click = (t) =>
             p.getByRole("button", { name: t, exact: true }).first().click();
         await p.locator("[data-sidebar-item]").filter({ hasText: "日程" }).first().click();
-        const focus = p.getByTestId("todays-focus-section").locator("[data-focus-row]").first();
+        const focus = p.getByTestId("todays-focus-section").locator(".z-dashboard__rows > *").first();
         const checkFocusFrame = async () => {
             const frame = await focus.evaluate(async (el) => {
                 const row = el.querySelector("[data-task-id]");

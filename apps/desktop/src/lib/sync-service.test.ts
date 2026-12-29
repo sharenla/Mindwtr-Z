@@ -12,6 +12,7 @@ import {
     isNeverUploadedAttachmentRefusedHere,
     recordNeverUploadedAttachmentRefusal,
     CLOUDKIT_WRITE_BASELINE_STORAGE_KEY,
+    loadTranslations,
     type AppData,
     type Attachment,
 } from '@mindwtr/core';
@@ -67,7 +68,8 @@ import {
     markAttachmentPresenceReconciled,
 } from './attachment-presence-scope';
 import { isAttachmentDownloadBackedOff } from './sync-attachment-backends';
-import { SyncService, __syncServiceTestUtils } from './sync-service';
+import { SyncService, __syncServiceTestUtils, externalSyncMergedMessage } from './sync-service';
+import { createLocalDataWatcherController } from './local-data-watcher';
 
 const waitForAssertion = async (assertion: () => void, maxAttempts = 200): Promise<void> => {
     let lastError: unknown = null;
@@ -496,6 +498,7 @@ describe('sync-service test utils', () => {
                 events.push('resolution:read-local');
                 return currentData;
             }
+            if (command === 'is_database_damaged') return false;
             if (command === 'write_sync_file') {
                 expect(args?.leaseToken).toBe('lease-token');
                 events.push('resolution:write-sync-file');
@@ -590,6 +593,7 @@ describe('SyncService testability hooks', () => {
             const method = init?.method ?? 'GET';
             const headers = new Headers(init?.headers);
             methods.push(method);
+            if (method === 'HEAD' && url.endsWith('/data.json.enc')) return new Response(null, { status: 404 });
             if (!url.includes('.mindwtr-etag-probe-')) {
                 if (method !== 'GET') throw new Error(`unexpected document ${method}`);
                 if (documentBody === null) return new Response(null, { status: 404 });
@@ -696,7 +700,7 @@ describe('SyncService testability hooks', () => {
 
             (SyncService as any).finalizeAttachmentWarningState({ hadAttachmentWarning: true }, { success: true });
             expect(showToast).toHaveBeenCalledWith(
-                'Attachment sync is still failing. Files will retry in the background.',
+                'Attachments still do not sync. Mindwtr will try again by itself.',
                 'error',
                 6000,
             );
@@ -3262,6 +3266,34 @@ describe('SyncService testability hooks', () => {
         expect(cleanupError).toEqual(new Error('stop after queue proof'));
     });
 
+    it.each([
+        ['iCloud', 'cloudkit', undefined],
+        ['WebDAV', 'webdav', undefined],
+        ['File Sync', 'file', undefined],
+        ['Dropbox', 'cloud', 'dropbox'],
+        ['a self-hosted server', 'cloud', 'selfhosted'],
+    ])('runs manual cleanup for %s as a full sync, so no file goes before the merge', async (_name, backend, provider) => {
+        __syncServiceTestUtils.setDependenciesForTests({
+            isTauriRuntime: () => true,
+            invoke: vi.fn(async (command: string) => {
+                if (command === 'get_sync_backend') return backend;
+                if (command === 'get_sync_cloud_provider') return provider;
+                throw new Error(`unexpected command: ${command}`);
+            }) as unknown as <T>(command: string, args?: Record<string, unknown>) => Promise<T>,
+        });
+        const performSync = vi.spyOn(SyncService, 'performSync').mockResolvedValue({ success: true, attachmentCleanup: {} });
+
+        try {
+            await SyncService.cleanupAttachmentsNow();
+            expect(performSync).toHaveBeenCalledTimes(1);
+            expect(performSync).toHaveBeenCalledWith({
+                manual: true, ignorePendingRemoteWriteBackoff: true, runAttachmentCleanupNow: true,
+            });
+        } finally {
+            performSync.mockRestore();
+        }
+    });
+
     it('holds the store write gate through manual cleanup\'s save and publication, then refreshes after it', async () => {
         const events: string[] = [];
         const data = { tasks: [], projects: [], sections: [], areas: [], people: [], settings: {} } satisfies AppData;
@@ -3269,9 +3301,7 @@ describe('SyncService testability hooks', () => {
         const canonical = { ...data, settings: { deviceId: 'canonical-device' } } satisfies AppData;
         let command: Promise<unknown> | null = null;
         const invoke = vi.fn(async (command_: string) => {
-            if (command_ === 'get_sync_backend') return 'file';
-            if (command_ === 'acquire_file_sync_lease') return 'cleanup-lease';
-            if (command_ === 'release_file_sync_lease') return undefined;
+            if (command_ === 'get_sync_backend') return 'off';
             if (command_ === 'get_data') return data;
             if (command_ === 'save_data') {
                 events.push('save');
@@ -3309,9 +3339,7 @@ describe('SyncService testability hooks', () => {
         let releaseCommand!: () => void;
         const commandHeld = new Promise<void>((resolve) => { releaseCommand = resolve; });
         const invoke = vi.fn(async (command_: string) => {
-            if (command_ === 'get_sync_backend') return 'file';
-            if (command_ === 'acquire_file_sync_lease') return 'cleanup-lease';
-            if (command_ === 'release_file_sync_lease') return undefined;
+            if (command_ === 'get_sync_backend') return 'off';
             if (command_ === 'get_data') { events.push('read'); return data; }
             if (command_ === 'save_data') { events.push('save'); return data; }
             if (command_ === 'cleanup_attachment_temp_files') return undefined;
@@ -3360,7 +3388,7 @@ describe('SyncService testability hooks', () => {
             password: 'secret',
         });
 
-        expect(fetchSpy).toHaveBeenCalledTimes(10);
+        expect(fetchSpy).toHaveBeenCalledTimes(11);
         const firstCall = fetchSpy.mock.calls[0];
         expect(firstCall).toBeDefined();
         if (!firstCall) {
@@ -3376,13 +3404,13 @@ describe('SyncService testability hooks', () => {
             getTauriFetch: async () => fetchSpy as unknown as typeof fetch,
         });
 
-        await SyncService.testWebDavConnection({
+        await expect(SyncService.testWebDavConnection({
             url: 'https://example.com/remote.php/dav/files/user/mindwtr',
             username: 'alice',
             password: 'secret',
-        });
+        })).resolves.toEqual({ locationIsEmpty: true });
 
-        expect(methods).toEqual(['GET']);
+        expect(methods).toEqual(['GET', 'HEAD']);
         expect(localStorage.getItem(WEBDAV_CAPABILITY_PROOF_STORAGE_KEY)).toBeNull();
     });
 
@@ -3390,7 +3418,7 @@ describe('SyncService testability hooks', () => {
         ['missing', undefined],
         ['weak', 'W/"v1"'],
     ] as const)('accepts legacy plaintext WebDAV setup when data.json has a %s ETag', async (_case, etag) => {
-        const fetchSpy = vi.fn(async () => new Response('{}', {
+        const fetchSpy = vi.fn(async () => new Response('{"tasks":[{"id":"one"}]}', {
             status: 200,
             headers: etag ? { etag } : undefined,
         }));
@@ -3402,7 +3430,7 @@ describe('SyncService testability hooks', () => {
             url: 'https://example.com/remote.php/dav/files/user/mindwtr',
             username: 'alice',
             password: 'secret',
-        })).resolves.toBeUndefined();
+        })).resolves.toEqual({ locationIsEmpty: false });
         expect(fetchSpy).toHaveBeenCalledOnce();
         expect(localStorage.getItem(WEBDAV_CAPABILITY_PROOF_STORAGE_KEY)).toBeNull();
     });
@@ -3781,6 +3809,8 @@ describe('SyncService testability hooks', () => {
         const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
             if (command === 'get_sync_backend') return 'file';
             if (command === 'save_data') return undefined;
+            if (command === 'get_data') return { tasks: [], projects: [], sections: [], areas: [], settings: {} };
+            if (command === 'is_database_damaged') return false;
             if (command === 'acquire_file_sync_lease') return 'lease-token';
             if (command === 'release_file_sync_lease') {
                 expect(args?.token).toBe('lease-token');
@@ -3824,6 +3854,63 @@ describe('SyncService testability hooks', () => {
         getMonotonicNowSpy.mockRestore();
     });
 
+
+    it.each([
+        { reason: 'save-failed', fails: 'flush' },
+        { reason: 'read-failed', fails: 'get_data' },
+        { reason: 'read-failed', fails: 'is_database_damaged' },
+        { reason: 'database-damaged', fails: 'none' },
+    ])('refuses Keep local and leaves the sync file alone when the saved tasks are not safe to use ($reason, $fails)', async ({ reason, fails }) => {
+        const commands: string[] = [];
+        const logInfo = vi.fn(async () => null);
+        const performSync = vi.spyOn(SyncService, 'performSync').mockResolvedValue({ success: true });
+        const answer = (command: string, reply: unknown) => {
+            if (command === fails) throw new Error('file is not a database');
+            return reply;
+        };
+        __syncServiceTestUtils.setDependenciesForTests({
+            flushPendingSave: vi.fn(async () => { answer('flush', undefined); }),
+            getExternalCalendars: vi.fn(async () => []),
+            getStoreState: () => ({
+                lastDataChangeAt: 1,
+                setError: vi.fn(),
+                settings: {},
+                _allTasks: [{ id: 'new-task', title: 'New', status: 'inbox', tags: [], contexts: [], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }],
+                _allProjects: [],
+                _allSections: [],
+                _allAreas: [],
+                _allPeople: [],
+            }) as any,
+            invoke: (async (command: string) => {
+                commands.push(command);
+                if (command === 'get_sync_backend') return 'file';
+                if (command === 'acquire_file_sync_lease') return 'lease-token';
+                if (command === 'get_data') return answer(command, { tasks: [], projects: [], sections: [], areas: [], settings: {} });
+                if (command === 'is_database_damaged') return answer(command, reason === 'database-damaged');
+                return undefined;
+            }) as unknown as <T>(command: string, args?: Record<string, unknown>) => Promise<T>,
+            isTauriRuntime: () => true,
+            logInfo,
+        });
+        setPendingExternalSyncChangeForTests();
+
+        const result = await SyncService.resolveExternalSyncChange('keep-local');
+
+        expect(commands).not.toContain('write_sync_file');
+        expect(performSync).not.toHaveBeenCalled();
+        expect(result).toEqual({
+            success: false,
+            error: 'Keep local refused',
+            localDataUnsafe: true,
+        });
+        expect((SyncService as any).pendingExternalSyncChange).toMatchObject({ incomingHash: 'incoming-hash' });
+        expect(commands).toContain('release_file_sync_lease');
+        expect(logInfo).toHaveBeenCalledWith('Keep local refused', {
+            scope: 'sync',
+            extra: { releaseCheck: 'v1.4.1/desktop-keep-local-refused', reason },
+            force: true,
+        });
+    });
 
     it('retries a transient Dropbox request failure before giving up', async () => {
         const operation = vi.fn()
@@ -4883,5 +4970,280 @@ describe('Dropbox connection status probe reporting', () => {
         failure = 'keyring down';
         await expect(SyncService.isDropboxConnected('app-key')).resolves.toBe(false);
         expect(reportError).toHaveBeenCalledTimes(3);
+    });
+});
+
+describe('desktop carryIdleCycleSnapshot and external DB write invalidation', () => {
+    const makeTask = (id: string, title: string): AppData['tasks'][number] => ({
+        id,
+        title,
+        status: 'inbox',
+        tags: [],
+        contexts: [],
+        createdAt: '2026-07-01T00:00:00.000Z',
+        updatedAt: '2026-07-01T00:00:00.000Z',
+        rev: 1,
+        revBy: 'desktop-a',
+    });
+
+    const createDesktopIdleHarness = async (options: {
+        startWatcher?: boolean;
+        failDataVersion?: boolean;
+        editLockCount?: number;
+    } = {}) => {
+        const initialTask = makeTask('t-1', 'Initial task');
+        let sqliteData: AppData = {
+            tasks: [initialTask],
+            projects: [],
+            sections: [],
+            areas: [],
+            people: [],
+            settings: {},
+        };
+        let remoteData: AppData = JSON.parse(JSON.stringify(sqliteData)) as AppData;
+        let sqliteDataVersion = 7;
+        let getDataCalls = 0;
+        let writeRemoteCalls = 0;
+        let localApiListener: (() => void) | null = null;
+        const infoLogs: Array<{ message: string; extra?: Record<string, unknown> }> = [];
+        const storeState = {
+            lastDataChangeAt: 100,
+            settings: {} as AppData['settings'],
+            _allTasks: [...sqliteData.tasks],
+            _allProjects: [],
+            _allSections: [],
+            _allAreas: [],
+            _allPeople: [],
+            fetchData: vi.fn(async () => undefined),
+            updateSettings: vi.fn(async () => undefined),
+            setError: vi.fn(),
+        };
+
+        const previousTauriInternals = (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+        (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+
+        const watcher = createLocalDataWatcherController({
+            isWindowVisible: () => false,
+            getEditLockCount: () => options.editLockCount ?? 0,
+            watchFile: async () => () => undefined,
+            readDataVersion: async () => sqliteDataVersion,
+            listenLocalApiWrite: async (onWrite) => {
+                localApiListener = onWrite;
+                return () => {
+                    if (localApiListener === onWrite) localApiListener = null;
+                };
+            },
+            startDataVersionPoll: () => () => undefined,
+            logInfo: () => undefined,
+            logWarn: () => undefined,
+            logReleaseCheck: () => undefined,
+        });
+        if (options.startWatcher !== false) {
+            await watcher.start('/tmp/mindwtr-test/data.json', '/tmp/mindwtr-test/mindwtr.db');
+        }
+
+        const setupSpy = vi.spyOn(SyncService as any, 'setupDesktopCycle').mockImplementation(async () => ({
+            kind: 'ready',
+            backend: 'webdav',
+            cloudProvider: 'selfhosted',
+            fastSyncScope: 'desktop-idle-scope',
+            io: {
+                readRemote: vi.fn(async () => JSON.parse(JSON.stringify(remoteData)) as AppData),
+                writeRemote: vi.fn(async (sanitized: AppData) => {
+                    writeRemoteCalls += 1;
+                    remoteData = JSON.parse(JSON.stringify(sanitized)) as AppData;
+                    return { fingerprint: `webdav:v1:etag="v${writeRemoteCalls + 1}"` };
+                }),
+                readRemoteFingerprint: vi.fn(async () => `webdav:v1:etag="v${writeRemoteCalls + 1}"`),
+                getCachedRemoteFingerprint: () => `webdav:v1:etag="v${writeRemoteCalls + 1}"`,
+            },
+        }));
+
+        __syncServiceTestUtils.setDependenciesForTests({
+            isTauriRuntime: () => true,
+            invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
+                if (command === 'get_sqlite_data_version') {
+                    if (options.failDataVersion) throw new Error('sqlite version unavailable');
+                    return sqliteDataVersion;
+                }
+                if (command === 'get_data') {
+                    getDataCalls += 1;
+                    return JSON.parse(JSON.stringify(sqliteData));
+                }
+                if (command === 'save_data') {
+                    sqliteData = JSON.parse(JSON.stringify(args?.data ?? sqliteData)) as AppData;
+                    return JSON.parse(JSON.stringify(sqliteData));
+                }
+                return undefined;
+            }) as any,
+            markLocalWrite: vi.fn(),
+            markLocalSqliteWrite: vi.fn(),
+            applySyncedDataToStore: vi.fn((data: AppData) => {
+                storeState._allTasks = [...data.tasks];
+            }),
+            getExternalCalendars: async () => [],
+            setExternalCalendars: vi.fn(),
+            flushPendingSave: vi.fn(async () => undefined),
+            getStoreState: () => storeState as any,
+            getInMemoryAppDataSnapshot: () => JSON.parse(JSON.stringify({
+                tasks: storeState._allTasks,
+                projects: storeState._allProjects,
+                sections: storeState._allSections,
+                areas: storeState._allAreas,
+                people: storeState._allPeople,
+                settings: storeState.settings,
+            })) as AppData,
+            logInfo: vi.fn(async (message: string, context?: { extra?: Record<string, unknown> }) => {
+                infoLogs.push({ message, extra: context?.extra });
+                return null;
+            }),
+        });
+
+        const primeIdleSnapshot = async () => {
+            expect(await SyncService.performSync({ manual: false })).toMatchObject({ success: true });
+            expect(await SyncService.performSync({ manual: false })).toMatchObject({ success: true, skipped: 'unchanged' });
+        };
+
+        return {
+            watcher,
+            setupSpy,
+            infoLogs,
+            getDataCalls: () => getDataCalls,
+            writeRemoteCalls: () => writeRemoteCalls,
+            getRemoteTasks: () => remoteData.tasks.map((task) => task.title),
+            writeExternalSqlite: (task: AppData['tasks'][number], bumpDataVersion: boolean) => {
+                sqliteData = { ...sqliteData, tasks: [...sqliteData.tasks, task] };
+                if (bumpDataVersion) sqliteDataVersion += 1;
+            },
+            emitLocalApiDataChanged: () => {
+                localApiListener?.();
+            },
+            primeIdleSnapshot,
+            cleanup: () => {
+                watcher.stop();
+                setupSpy.mockRestore();
+                if (previousTauriInternals === undefined) {
+                    delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+                } else {
+                    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = previousTauriInternals;
+                }
+            },
+        };
+    };
+
+    it('reuses the carried idle snapshot on an unchanged automatic sync without calling get_data again', async () => {
+        const h = await createDesktopIdleHarness();
+        try {
+            await h.primeIdleSnapshot();
+            const callsBefore = h.getDataCalls();
+            h.infoLogs.length = 0;
+
+            const result = await SyncService.performSync({ manual: false });
+
+            expect(result).toMatchObject({ success: true, skipped: 'unchanged' });
+            expect(h.getDataCalls()).toBe(callsBefore);
+            expect(h.infoLogs).toContainEqual({
+                message: 'Desktop sync idle snapshot checked',
+                extra: {
+                    releaseCheck: 'v1.4.1/desktop-idle-sync-snapshot',
+                    outcome: 'reused',
+                },
+            });
+        } finally {
+            h.cleanup();
+        }
+    });
+
+    it('drops the carried idle snapshot when an external MCP or CLI write increments SQLite data_version', async () => {
+        const h = await createDesktopIdleHarness();
+        try {
+            await h.primeIdleSnapshot();
+            const callsBefore = h.getDataCalls();
+            h.infoLogs.length = 0;
+
+            h.writeExternalSqlite(makeTask('t-mcp', 'Written by MCP'), true);
+
+            const result = await SyncService.performSync({ manual: false });
+
+            expect(result.success).toBe(true);
+            expect(result.skipped).toBeUndefined();
+            expect(h.getDataCalls()).toBeGreaterThan(callsBefore);
+            expect(h.getRemoteTasks()).toContain('Written by MCP');
+            expect(h.infoLogs).toContainEqual({
+                message: 'Desktop sync idle snapshot checked',
+                extra: {
+                    releaseCheck: 'v1.4.1/desktop-idle-sync-snapshot',
+                    outcome: 'dropped',
+                    reason: 'data-version',
+                },
+            });
+        } finally {
+            h.cleanup();
+        }
+    });
+
+    it('drops the carried idle snapshot immediately on local-api-data-changed even when data_version is unchanged', async () => {
+        const h = await createDesktopIdleHarness({ editLockCount: 1 });
+        try {
+            await h.primeIdleSnapshot();
+            const callsBefore = h.getDataCalls();
+            h.infoLogs.length = 0;
+
+            h.writeExternalSqlite(makeTask('t-api', 'Written by Local API'), false);
+            h.emitLocalApiDataChanged();
+
+            const result = await SyncService.performSync({ manual: false });
+
+            expect(result.success).toBe(true);
+            expect(result.skipped).toBeUndefined();
+            expect(h.getDataCalls()).toBeGreaterThan(callsBefore);
+            expect(h.getRemoteTasks()).toContain('Written by Local API');
+            expect(h.infoLogs).toContainEqual({
+                message: 'Desktop sync idle snapshot checked',
+                extra: {
+                    releaseCheck: 'v1.4.1/desktop-idle-sync-snapshot',
+                    outcome: 'dropped',
+                    reason: 'local-api-event',
+                },
+            });
+        } finally {
+            h.cleanup();
+        }
+    });
+
+    it('fails closed and still reads get_data when the local-api listener is inactive or data_version is unavailable', async () => {
+        const hNoListener = await createDesktopIdleHarness({ startWatcher: false });
+        try {
+            await hNoListener.primeIdleSnapshot();
+            const callsBefore = hNoListener.getDataCalls();
+            await SyncService.performSync({ manual: false });
+            expect(hNoListener.getDataCalls()).toBeGreaterThan(callsBefore);
+        } finally {
+            hNoListener.cleanup();
+        }
+
+        await SyncService.resetForTests();
+        localStorage.clear();
+
+        const hNoVersion = await createDesktopIdleHarness({ failDataVersion: true });
+        try {
+            await hNoVersion.primeIdleSnapshot();
+            const callsBefore = hNoVersion.getDataCalls();
+            await SyncService.performSync({ manual: false });
+            expect(hNoVersion.getDataCalls()).toBeGreaterThan(callsBefore);
+        } finally {
+            hNoVersion.cleanup();
+        }
+    });
+});
+
+describe('external sync change toast', () => {
+    it('uses the app language for the merged-changes toast', async () => {
+        await loadTranslations('de');
+        expect(externalSyncMergedMessage(0, 'de')).toBe('Die Synchronisierung hat externe Änderungen zusammengeführt.');
+        expect(externalSyncMergedMessage(2, 'de')).toBe(
+            'Die Synchronisierung hat externe Änderungen mit 2 gelösten Konflikt(en) zusammengeführt.',
+        );
+        expect(externalSyncMergedMessage(1, 'en')).toBe('Sync merged external changes with 1 conflict(s) resolved.');
     });
 });

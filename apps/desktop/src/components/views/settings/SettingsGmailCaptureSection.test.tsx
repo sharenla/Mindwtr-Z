@@ -17,6 +17,7 @@ vi.mock('../../../lib/gmail-capture', async (original) => ({
 
 import { LanguageProvider } from '../../../contexts/language-context';
 import { SettingsGmailCaptureSection } from './SettingsGmailCaptureSection';
+import { buildDesktopSettingsSearchResults } from './settings-search';
 import type { GmailCaptureConfig } from '../../../lib/gmail-capture';
 
 const disconnected = (): GmailCaptureConfig => ({
@@ -32,7 +33,7 @@ const deferred = <T,>() => {
 };
 const mount = () => {
     const showSaved = vi.fn();
-    const view = render(<LanguageProvider><SettingsGmailCaptureSection isTauri showSaved={showSaved} /></LanguageProvider>);
+    const view = render(<LanguageProvider><SettingsGmailCaptureSection isTauri showSaved={showSaved} released /></LanguageProvider>);
     fireEvent.click(view.getByRole('button', { name: /^Gmail Connect Google/ }));
     return { ...view, showSaved };
 };
@@ -45,12 +46,47 @@ beforeEach(() => {
     gmail.disconnect.mockResolvedValue({ revoked: true });
 });
 
+describe('Gmail capture before Google approves the sign-in', () => {
+    const renderUnreleased = () => {
+        const showSaved = vi.fn();
+        const view = render(<LanguageProvider><SettingsGmailCaptureSection isTauri showSaved={showSaved} /></LanguageProvider>);
+        return { ...view, showSaved };
+    };
+
+    it('shows nothing when this device has no connected Gmail account', async () => {
+        const view = renderUnreleased();
+        await waitFor(() => expect(gmail.getConfig).toHaveBeenCalledOnce());
+        await act(async () => {});
+        expect(view.queryByRole('button', { name: /^Gmail/ })).toBeNull();
+        expect(view.queryByText(/Gmail capture is unavailable/)).toBeNull();
+        expect(view.container).toBeEmptyDOMElement();
+    });
+
+    it('keeps the section for an already connected account through disconnect', async () => {
+        gmail.getConfig.mockResolvedValue({ ...connected(), enabled: true, labelId: 'Label_1' });
+        gmail.disconnect.mockResolvedValue({ revoked: false });
+        const view = renderUnreleased();
+        fireEvent.click(await view.findByRole('button', { name: /^Gmail Connect Google/ }));
+        fireEvent.click(await view.findByRole('button', { name: 'Disconnect Gmail' }));
+        await waitFor(() => expect(view.getByRole('status')).toHaveTextContent(/Google Account permissions/));
+        expect(view.getByRole('button', { name: /^Gmail Connect Google/ })).toBeInTheDocument();
+    });
+
+    it('leaves Gmail out of settings search', () => {
+        const gmailResults = (searchable?: boolean) => buildDesktopSettingsSearchResults((key) => key, searchable)
+            .filter((result) => result.key === 'gmailCapture' || result.sectionKey === 'gmailCapture')
+            .map((result) => result.key);
+        expect(gmailResults()).toEqual([]);
+        expect(gmailResults(true)).toEqual(['gmailCapture', 'gmailCaptureLabel']);
+    });
+});
+
 describe('Gmail capture settings', () => {
     it('shows the whole-mailbox and task-data disclosure before browser connect', async () => {
         const view = mount();
         const connect = view.getByRole('button', { name: 'Connect Gmail' });
         await waitFor(() => expect(connect).toBeEnabled());
-        expect(view.getByText(/Google grants read-only access to your whole mailbox/)).toHaveTextContent(/sync, backups, exports, or optional AI/);
+        expect(view.getByText(/Google gives read access to your whole mailbox/)).toHaveTextContent(/sync, backups, exports and AI features/);
         expect(gmail.connect).not.toHaveBeenCalled();
         gmail.connect.mockResolvedValue(connected());
         fireEvent.click(connect);
@@ -91,7 +127,7 @@ describe('Gmail capture settings', () => {
         const select = await view.findByRole('combobox', { name: 'Gmail label' });
         expect(select).toHaveValue('');
         expect(view.getByRole('button', { name: 'Start capture / save label' })).toBeDisabled();
-        expect(view.getByText(/Create a label in Gmail first/)).toBeInTheDocument();
+        expect(view.getByText(/create a label in Gmail first/)).toBeInTheDocument();
         expect(gmail.configure).not.toHaveBeenCalled();
     });
 
@@ -124,7 +160,7 @@ describe('Gmail capture settings', () => {
         await act(async () => { save.resolve({ ...connected(), enabled: true, labelId: 'Label_1' }); });
         expect(view.queryByText('designated@example.test')).toBeNull();
         expect(view.queryByRole('combobox')).toBeNull();
-        expect(view.getByRole('status')).toHaveTextContent(/Local credentials were removed/);
+        expect(view.getByRole('status')).toHaveTextContent(/Gmail access was removed from this device/);
         expect(view.getByRole('status')).toHaveTextContent(/Google Account permissions/);
         expect(view.showSaved).toHaveBeenCalledOnce();
     });

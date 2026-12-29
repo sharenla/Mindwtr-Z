@@ -10,13 +10,14 @@ import {
     type RefObject,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { Calendar, CalendarClock, Check, ChevronRight, Copy, Flag, Folder, ListChecks, Pencil, Tag, Trash2 } from 'lucide-react';
+import { Bell, Calendar, CalendarCheck, CalendarClock, Check, ChevronRight, Copy, CopyPlus, FileText, Flag, Folder, FolderPlus, Hash, ListChecks, ListPlus, Pencil, Repeat, SkipForward, Tag, Timer, Trash2, XCircle } from 'lucide-react';
 import {
     buildTaskMovePatch,
     formatTaskTokenInput,
     splitTaskTokenInput,
     getAdvancedReviewDate,
     getChecklistMoveTargets,
+    hasTimeComponent,
     isDueForReview,
     normalizeBulkTaskTokenInput,
     safeParseDate,
@@ -32,6 +33,7 @@ import {
 } from '@mindwtr/core';
 import { joinDateTime, splitDateTime } from '@mindwtr/core/date-draft';
 
+import { logInfo, logWarn } from '../../lib/app-log';
 import { reportError } from '../../lib/report-error';
 import { copyTaskDescription, copyTaskDetails, copyTaskReference, copyTaskTitles } from '../../lib/task-clipboard';
 import { cn } from '../../lib/utils';
@@ -71,6 +73,7 @@ export interface TaskQuickActionMenuProps {
     sections?: Section[];
     readOnly: boolean;
     prioritiesEnabled: boolean;
+    timeEstimatesEnabled?: boolean;
     focusAction?: {
         isFocused: boolean;
         canToggle: boolean;
@@ -86,6 +89,8 @@ export interface TaskQuickActionMenuProps {
     onPromoteToProject?: () => void;
 
     onConvertToSection?: () => void;
+    onEditField?: (field: TaskQuickEditField) => void;
+    onSetCompletedAt?: () => void;
     onDuplicate: () => void;
     onDelete: () => void;
     onStatusChange: (status: TaskStatus) => void;
@@ -103,6 +108,13 @@ export interface TaskQuickActionMenuProps {
         onSelect: () => void;
     }>;
 }
+
+export type TaskQuickEditField = 'tags' | 'timeEstimate' | 'recurrence' | 'reminders' | 'description' | 'checklist';
+
+const EXTRA_ACTION_ICONS: Record<string, ReactNode> = {
+    'skip-recurring-occurrence': <SkipForward className="h-4 w-4" />,
+    'cancel-task': <XCircle className="h-4 w-4" />,
+};
 
 const clamp = (value: number, min: number, max: number) => {
     if (max <= min) return min;
@@ -203,6 +215,21 @@ const findLetterIndex = (label: string, targetKey: string): number => {
     return fallbackIndex;
 };
 
+const assignFixedMenuHotkeys = (
+    items: ReadonlyArray<MenuHotkeySpec>,
+    reservedKeys: Iterable<string>,
+): Map<string, MenuHotkeyAssignment> => {
+    const usedKeys = new Set<string>(reservedKeys);
+    const assignments = new Map<string, MenuHotkeyAssignment>();
+    for (const item of items) {
+        const key = item.preferredKey?.toLowerCase();
+        if (item.disabled || !key || usedKeys.has(key)) continue;
+        usedKeys.add(key);
+        assignments.set(item.id, { key, index: findLetterIndex(item.label, key) });
+    }
+    return assignments;
+};
+
 const assignMenuHotkeys = (items: ReadonlyArray<MenuHotkeySpec>): Map<string, MenuHotkeyAssignment> => {
     const assignments = new Map<string, MenuHotkeyAssignment>();
     const usedKeys = new Set<string>();
@@ -257,11 +284,21 @@ const renderMenuLabel = (label: string, hotkeyIndex: number | null): ReactNode =
     );
 };
 
+const DATE_PANEL_FOCUS_RELEASE_CHECK = 'v1.4.1/menu-date-focus';
+
+const describeFocusTarget = (target: EventTarget | null) => (
+    target instanceof HTMLElement
+        ? [target.tagName.toLowerCase(), target.getAttribute('role'), target.closest('[data-task-id]') ? 'in-task-row' : null]
+            .filter(Boolean)
+            .join(':')
+        : 'none'
+);
+
 const focusPanelControl = (panel: HTMLElement | null) => {
     const control = panel?.querySelector<HTMLElement>(
         'input:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])',
     );
-    control?.focus();
+    control?.focus({ preventScroll: true });
     return control;
 };
 
@@ -280,9 +317,13 @@ export function TaskQuickActionMenu({
     sections = [],
     readOnly,
     prioritiesEnabled,
+    timeEstimatesEnabled = false,
     focusAction,
     onClose,
     onRename,
+    onPromoteToProject,
+    onEditField,
+    onSetCompletedAt,
     onDuplicate,
     onDelete,
     onStatusChange,
@@ -294,7 +335,8 @@ export function TaskQuickActionMenu({
 }: TaskQuickActionMenuProps) {
     const menuRef = useRef<HTMLDivElement | null>(null);
     const panelRef = useRef<HTMLDivElement | null>(null);
-    const focusedPanelRef = useRef<QuickPanelId>(null);
+    const panelFocusPendingRef = useRef(false);
+    const panelFocusedAtRef = useRef(0);
     const hoverTimerRef = useRef<number | null>(null);
     const panelOpenedByHoverRef = useRef(false);
     const initialLayoutScrollSettledRef = useRef(false);
@@ -337,7 +379,7 @@ export function TaskQuickActionMenu({
     const dueLabel = tFallback(t, 'taskEdit.dueDateLabel', 'Due Date');
     const reviewLabel = tFallback(t, 'taskEdit.reviewDateLabel', 'Review Date');
     const copyMenuLabel = tFallback(t, 'task.copyMenu', 'Copy…');
-    const copyTitleLabel = tFallback(t, 'task.copyTitle', 'Copy Title');
+    const copyTitleLabel = tFallback(t, 'task.copyTitle', 'Copy title');
     const copyDescriptionLabel = tFallback(t, 'task.copyDescription', 'Copy description');
     const copyDetailsLabel = tFallback(t, 'task.copyDetails', 'Copy task details');
     const copyLinkLabel = tFallback(t, 'task.copyTaskLink', 'Copy Mindwtr link');
@@ -362,6 +404,32 @@ export function TaskQuickActionMenu({
     const renameLabel = tFallback(t, 'task.renameTitle', 'Rename task');
     const duplicateLabel = tFallback(t, 'projects.duplicate', 'Duplicate');
     const deleteLabel = tFallback(t, 'common.delete', 'Delete');
+    const tagsLabel = `${tFallback(t, 'taskEdit.tagsLabel', 'Tags')}…`;
+    const timeEstimateLabel = `${tFallback(t, 'taskEdit.timeEstimateLabel', 'Time Estimate')}…`;
+    const recurrenceLabel = `${tFallback(t, 'taskEdit.recurrenceLabel', 'Recurrence')}…`;
+    const remindersLabel = `${tFallback(t, 'taskEdit.remindersLabel', 'Reminders')}…`;
+    const descriptionLabel = `${tFallback(t, 'taskEdit.descriptionLabel', 'Description')}…`;
+    const createProjectFromTaskLabel = tFallback(t, 'task.createProjectFromTask', 'Create project from task');
+    const completionTimeLabel = `${tFallback(t, 'task.completedAtPromptTitle', 'Completion time')}…`;
+    const isReferenceTask = task.status === 'reference';
+    const checklistLabel = tFallback(t, 'task.addChecklistItem', 'Add checklist item…');
+    const editFieldItems: Array<{ field: TaskQuickEditField; label: string; icon: ReactNode; hotkey: string }> = !readOnly && onEditField
+        ? [
+            { field: 'tags' as const, label: tagsLabel, icon: <Hash className="h-4 w-4" />, hotkey: 'g' },
+            ...(!isReferenceTask && timeEstimatesEnabled
+                ? [{ field: 'timeEstimate' as const, label: timeEstimateLabel, icon: <Timer className="h-4 w-4" />, hotkey: 'i' }]
+                : []),
+            ...(!isReferenceTask
+                ? [{ field: 'recurrence' as const, label: recurrenceLabel, icon: <Repeat className="h-4 w-4" />, hotkey: 'y' }]
+                : []),
+            ...(!isReferenceTask && (task.dueDate || hasTimeComponent(task.startTime))
+                ? [{ field: 'reminders' as const, label: remindersLabel, icon: <Bell className="h-4 w-4" />, hotkey: 'b' }]
+                : []),
+            { field: 'description' as const, label: descriptionLabel, icon: <FileText className="h-4 w-4" />, hotkey: 'h' },
+            { field: 'checklist' as const, label: checklistLabel, icon: <ListPlus className="h-4 w-4" />, hotkey: 'q' },
+        ]
+        : [];
+    const canPromoteToProject = !readOnly && Boolean(onPromoteToProject);
     const markReviewedLabel = tFallback(t, 'review.markReviewed', 'Mark reviewed');
     const advanceReviewLabel = tFallback(t, 'review.advanceWeek', 'Review in 1 week');
     const saveLabel = tFallback(t, 'common.save', 'Save');
@@ -676,22 +744,27 @@ export function TaskQuickActionMenu({
             ));
         };
         updatePosition();
+        if (panelFocusPendingRef.current) {
+            panelFocusPendingRef.current = false;
+            focusPanelControl(panelRef.current);
+            if (isDateEditorPanel(activePanel)) {
+                panelFocusedAtRef.current = Date.now();
+                void logInfo('Task menu date panel opened', {
+                    scope: 'task-menu',
+                    force: true,
+                    extra: {
+                        releaseCheck: DATE_PANEL_FOCUS_RELEASE_CHECK,
+                        panel: activePanel,
+                        focusLanded: Boolean(panelRef.current?.contains(document.activeElement)),
+                    },
+                });
+            }
+        }
         if (typeof ResizeObserver === 'undefined' || !panelRef.current) return;
         const observer = new ResizeObserver(updatePosition);
         observer.observe(panelRef.current);
         return () => observer.disconnect();
     }, [activePanel, menuPosition.left, menuPosition.top]);
-
-    useEffect(() => {
-        if (!activePanel || !panelPosition) {
-            if (!activePanel) focusedPanelRef.current = null;
-            return;
-        }
-        if (focusedPanelRef.current === activePanel) return;
-        focusedPanelRef.current = activePanel;
-        if (panelOpenedByHoverRef.current) return;
-        focusPanelControl(panelRef.current);
-    }, [activePanel, panelPosition]);
 
     if (typeof document === 'undefined') return null;
 
@@ -715,6 +788,7 @@ export function TaskQuickActionMenu({
             return;
         }
         panelOpenedByHoverRef.current = fromHover;
+        panelFocusPendingRef.current = !fromHover;
         setPanelPosition(null);
         if (panelId === 'startTime') {
             const nextStartDraft = splitDateTime(task.startTime);
@@ -966,7 +1040,20 @@ export function TaskQuickActionMenu({
         mainHotkeySpecs.push({ id: `extra:${action.id}`, label: action.label });
     }
     mainHotkeySpecs.push({ id: 'delete', label: deleteLabel, preferredKey: 'e' });
-    const mainHotkeys = assignMenuHotkeys(mainHotkeySpecs);
+    const existingHotkeys = assignMenuHotkeys(mainHotkeySpecs);
+    const addedHotkeySpecs: MenuHotkeySpec[] = [
+        ...editFieldItems.map((item) => ({
+            id: `edit:${item.field}`,
+            label: item.label,
+            preferredKey: item.hotkey,
+        })),
+        ...(canPromoteToProject ? [{ id: 'promoteToProject', label: createProjectFromTaskLabel, preferredKey: 'j' }] : []),
+        ...(onSetCompletedAt ? [{ id: 'completedAt', label: completionTimeLabel, preferredKey: 'l' }] : []),
+    ];
+    const mainHotkeys = new Map([
+        ...existingHotkeys,
+        ...assignFixedMenuHotkeys(addedHotkeySpecs, Array.from(existingHotkeys.values(), (assignment) => assignment.key)),
+    ]);
 
     const copyHotkeySpecs: MenuHotkeySpec[] = [
         { id: 'copy-title', label: copyTitleLabel, preferredKey: 't' },
@@ -1039,6 +1126,9 @@ export function TaskQuickActionMenu({
             <span className="flex-1 truncate">
                 {renderMenuLabel(label, showHotkeys && !disabled ? (hotkey?.index ?? null) : null)}
             </span>
+            {showHotkeys && !disabled && hotkey?.index === -1 ? (
+                <kbd className="shrink-0 font-sans text-xs text-muted-foreground">{hotkey.key.toUpperCase()}</kbd>
+            ) : null}
             {showChevron ? <ChevronRight className="h-4 w-4 text-muted-foreground" /> : null}
         </button>
     );
@@ -1166,6 +1256,25 @@ export function TaskQuickActionMenu({
                     hoverPanel: 'checklist',
                     showChevron: true,
                 })}
+                {editFieldItems.map((item) => renderMenuAction({
+                    key: `edit:${item.field}`,
+                    icon: item.icon,
+                    label: item.label,
+                    hotkey: mainHotkeys.get(`edit:${item.field}`),
+                    onClick: () => {
+                        onClose({ restoreFocus: false });
+                        onEditField?.(item.field);
+                    },
+                }))}
+                {canPromoteToProject && renderMenuAction({
+                    icon: <FolderPlus className="h-4 w-4" />,
+                    label: createProjectFromTaskLabel,
+                    hotkey: mainHotkeys.get('promoteToProject'),
+                    onClick: () => {
+                        onClose();
+                        onPromoteToProject?.();
+                    },
+                })}
                 {!readOnly ? <div className="my-1 h-px bg-border/70" role="separator" /> : null}
                 {renderMenuAction({
                     ref: copyButtonRef,
@@ -1178,7 +1287,7 @@ export function TaskQuickActionMenu({
                     showChevron: true,
                 })}
                 {renderMenuAction({
-                    icon: <Copy className="h-4 w-4" />,
+                    icon: <CopyPlus className="h-4 w-4" />,
                     label: duplicateLabel,
                     hotkey: mainHotkeys.get('duplicate'),
                     onClick: () => {
@@ -1195,8 +1304,18 @@ export function TaskQuickActionMenu({
                         onClose();
                     },
                 })}
+                {onSetCompletedAt && renderMenuAction({
+                    icon: <CalendarCheck className="h-4 w-4" />,
+                    label: completionTimeLabel,
+                    hotkey: mainHotkeys.get('completedAt'),
+                    onClick: () => {
+                        onClose({ restoreFocus: false });
+                        onSetCompletedAt();
+                    },
+                })}
                 {extraActions.map((action) => renderMenuAction({
                     key: action.id,
+                    icon: EXTRA_ACTION_ICONS[action.id],
                     label: action.label,
                     hotkey: mainHotkeys.get(`extra:${action.id}`),
                     onClick: () => {
@@ -1249,10 +1368,24 @@ export function TaskQuickActionMenu({
                     style={{
                         top: panelPosition?.top ?? menuPosition.top,
                         left: panelPosition?.left ?? (menuPosition.left + menuSize.width + PANEL_GAP_PX),
-                        visibility: panelPosition ? 'visible' : 'hidden',
                     }}
                     onContextMenu={(event) => event.preventDefault()}
                     onKeyDown={activePanel === 'copy' ? undefined : handlePanelKeyDown}
+                    onBlur={(event) => {
+                        if (!isDateEditorPanel(activePanel)) return;
+                        const next = event.relatedTarget;
+                        if (next instanceof Node && (panelRef.current?.contains(next) || menuRef.current?.contains(next))) return;
+                        void logWarn('Task menu date panel lost focus', {
+                            scope: 'task-menu',
+                            force: true,
+                            extra: {
+                                releaseCheck: DATE_PANEL_FOCUS_RELEASE_CHECK,
+                                panel: activePanel,
+                                focusTo: describeFocusTarget(next),
+                                afterMs: Date.now() - panelFocusedAtRef.current,
+                            },
+                        });
+                    }}
                     onPointerEnter={cancelHoverOpen}
                 >
                     {activePanel === 'copy' ? (

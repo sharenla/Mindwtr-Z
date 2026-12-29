@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 import { serializeMindwtrCsv } from './mindwtr-csv-export';
 import { MINDWTR_CSV_COLUMNS, MINDWTR_CSV_KNOWN_COLUMNS } from './mindwtr-csv-columns';
 import { applyMindwtrCsvImport, parseMindwtrCsvImportSource } from './mindwtr-csv-import';
+import { normalizeContextName } from './import-source-reader';
+import { createNextRecurringTask } from './recurrence';
 import type { AppData, Project, Recurrence, Section, Task } from './types';
 
 const task = (overrides: Partial<Task> = {}): Task => ({
@@ -111,6 +113,15 @@ describe('serializeMindwtrCsv', () => {
 
         expect(parsed.tasks[0].startTime).toBe('2026-09-01');
         expect(new Date(parsed.tasks[0].dueDate!).toISOString()).toBe('2026-09-05T14:30:00.000Z');
+    });
+
+    it('round-trips the waiting-since date of a waiting task', () => {
+        const waitingSince = '2026-12-01T09:00:00.000Z';
+        const exported = appData({ tasks: [task({ id: 'waiting-task', status: 'waiting', waitingSince })] });
+
+        const parsed = reimport(serializeMindwtrCsv(exported));
+        expect(parsed.tasks[0]).toMatchObject({ sourceId: 'waiting-task', status: 'waiting', waitingSince });
+        expect(applyMindwtrCsvImport(appData(), parsed).data.tasks[0]).toMatchObject({ status: 'waiting', waitingSince });
     });
 
     it('round-trips task cancellation without manufacturing a completion timestamp', () => {
@@ -352,6 +363,12 @@ describe('serializeMindwtrCsv', () => {
             imported: { rule: 'monthly', byDay: ['-1FR'], strategy: 'fluid', rrule: 'FREQ=MONTHLY;BYDAY=-1FR' },
         },
         {
+            name: 'weekly only in chosen months (#1664)',
+            recurrence: { rule: 'weekly', byDay: ['SA'], rrule: 'FREQ=WEEKLY;BYMONTH=1,7;BYDAY=SA' },
+            cell: 'FREQ=WEEKLY;BYMONTH=1,7;BYDAY=SA',
+            imported: { rule: 'weekly', byDay: ['SA'], rrule: 'FREQ=WEEKLY;BYMONTH=1,7;BYDAY=SA' },
+        },
+        {
             name: 'every other year',
             recurrence: { rule: 'yearly', rrule: 'FREQ=YEARLY;INTERVAL=2' },
             cell: 'FREQ=YEARLY;INTERVAL=2',
@@ -399,6 +416,45 @@ describe('serializeMindwtrCsv', () => {
 
         expect(reimport(csv).tasks[0].recurrence).toEqual({ rule: 'weekly', rrule: 'FREQ=WEEKLY' });
     });
+
+    const nextDueDates = (recurrence: Task['recurrence']): string[] => {
+        const dates: string[] = [];
+        let current = task({ recurrence, dueDate: '2026-12-31' });
+        for (let index = 0; index < 12; index += 1) {
+            const next = createNextRecurringTask(current, `${current.dueDate}T12:00:00`, 'next');
+            if (!next?.dueDate) break;
+            dates.push(next.dueDate);
+            current = next;
+        }
+        return dates;
+    };
+
+    const WEEKDAYS = 'BYDAY=FR,MO,TH,TU,WE';
+
+    const MONTHLY_POSITION_RULES: Array<{ name: string; rrule: string; nextDate: string }> = [
+        { name: 'last weekday', rrule: `FREQ=MONTHLY;${WEEKDAYS};BYSETPOS=-1`, nextDate: '2027-01-29' },
+        { name: 'first weekday', rrule: `FREQ=MONTHLY;${WEEKDAYS};BYSETPOS=1`, nextDate: '2027-01-01' },
+        { name: 'second weekday', rrule: `FREQ=MONTHLY;${WEEKDAYS};BYSETPOS=2`, nextDate: '2027-01-04' },
+        { name: 'third weekday', rrule: `FREQ=MONTHLY;${WEEKDAYS};BYSETPOS=3`, nextDate: '2027-01-05' },
+        { name: 'fourth weekday', rrule: `FREQ=MONTHLY;${WEEKDAYS};BYSETPOS=4`, nextDate: '2027-01-06' },
+        { name: 'last named day', rrule: 'FREQ=MONTHLY;BYDAY=-1FR', nextDate: '2027-01-29' },
+        { name: 'last named day by position', rrule: 'FREQ=MONTHLY;BYDAY=FR;BYSETPOS=-1', nextDate: '2027-01-29' },
+        { name: 'last weekday in chosen months', rrule: `FREQ=MONTHLY;BYMONTH=3,6;${WEEKDAYS};BYSETPOS=-1`, nextDate: '2027-03-31' },
+        { name: 'last weekday of every second month', rrule: `FREQ=MONTHLY;INTERVAL=2;${WEEKDAYS};BYSETPOS=-1`, nextDate: '2027-02-26' },
+        { name: 'last of several month days', rrule: 'FREQ=MONTHLY;BYMONTHDAY=10,20;BYSETPOS=-1', nextDate: '2027-01-20' },
+        { name: 'last weekday with an end count', rrule: `FREQ=MONTHLY;${WEEKDAYS};BYSETPOS=-1;COUNT=4`, nextDate: '2027-01-29' },
+    ];
+
+    it.each(MONTHLY_POSITION_RULES.flatMap((rule) => (['strict', 'fluid'] as const).map((strategy) => ({ ...rule, strategy }))))(
+        'keeps the next dates of a $strategy repeat through a file: $name',
+        ({ rrule, nextDate, strategy }) => {
+            const recurrence: Recurrence = { rule: 'monthly', strategy, rrule };
+            const imported = reimport(serializeMindwtrCsv(appData({ tasks: [task({ recurrence })] }))).tasks[0].recurrence;
+
+            expect(nextDueDates(imported)[0]).toBe(nextDate);
+            expect(nextDueDates(imported)).toEqual(nextDueDates(recurrence));
+        },
+    );
 });
 
 
@@ -453,5 +509,111 @@ describe('serializeMindwtrCsv with a task subset', () => {
 
         expect(serializeMindwtrCsv(data, {})).toBe(serializeMindwtrCsv(data));
         expect(titles(serializeMindwtrCsv(data))).toEqual(['Kept', 'Dropped']);
+    });
+});
+
+describe('spreadsheet formula guard', () => {
+    const cellsOf = (csv: string): Record<string, string> => {
+        const [header, row] = csv.split('\n');
+        const columns = header.split('\t');
+        const values = row.split('\t');
+        return Object.fromEntries(columns.map((column, index) => [column, values[index] ?? '']));
+    };
+
+    it('writes a formula-like title behind a leading apostrophe', () => {
+        const csv = serializeMindwtrCsv(appData({ tasks: [task({ title: '=HYPERLINK("http://x","y")' })] }));
+
+        expect(csv.split('\n')[1].startsWith('"\'=HYPERLINK(""http://x"",""y"")"')).toBe(true);
+    });
+
+    it('returns every title unchanged after export and import', () => {
+        const titles = ['=1+1', '-buy milk', '+1 call', '@home', '\'=kept', '\'\'-twice', '\'plain', 'Normal title'];
+        const data = appData({ tasks: titles.map((title, index) => task({ id: `task-${index}`, title })) });
+
+        const parsed = reimport(serializeMindwtrCsv(data));
+
+        expect(parsed.tasks.map((item) => item.title)).toEqual(titles);
+    });
+
+    it('guards description, checklist, contexts, assignee, location, project, section and area cells', () => {
+        const data = appData({
+            areas: [{ id: 'area-1', name: '+Work', createdAt: '2026-08-01T00:00:00.000Z', updatedAt: '2026-08-01T00:00:00.000Z' }] as AppData['areas'],
+            projects: [project({ title: '-Personal', areaId: 'area-1' })],
+            sections: [{ id: 'section-1', projectId: 'project-1', title: '@Later', order: 0, createdAt: '2026-08-01T00:00:00.000Z', updatedAt: '2026-08-01T00:00:00.000Z' }] as Section[],
+            tasks: [task({
+                projectId: 'project-1',
+                sectionId: 'section-1',
+                description: '=SUM(A1:A2)',
+                contexts: ['@phone', '@home'],
+                tags: ['#urgent'],
+                assignedTo: '+Alex',
+                location: '-Office',
+                order: -3,
+                checklist: [
+                    { id: 'c1', title: '=step one', isCompleted: true },
+                    { id: 'c2', title: '-step two', isCompleted: false },
+                ],
+            })],
+        });
+
+        const csv = serializeMindwtrCsv(data, { delimiter: '\t' });
+        const cells = cellsOf(csv);
+
+        expect(cells).toMatchObject({
+            'Description': '\'=SUM(A1:A2)',
+            'Contexts': '@phone, @home',
+            'Tags': '#urgent',
+            'Assigned To': '\'+Alex',
+            'Location': '\'-Office',
+            'Project': '\'-Personal',
+            'Section': '\'@Later',
+            'Area': '\'+Work',
+            'Checklist': '[x] =step one|[ ] -step two',
+            'Order': '-3',
+        });
+
+        const parsed = reimport(csv);
+        expect(parsed.areas).toMatchObject([{ name: '+Work' }]);
+        expect(parsed.projects).toMatchObject([{ name: '-Personal' }]);
+        expect(parsed.sections).toMatchObject([{ name: '@Later' }]);
+        expect(parsed.tasks[0]).toMatchObject({
+            description: '=SUM(A1:A2)',
+            contexts: ['@phone', '@home'],
+            tags: ['#urgent'],
+            assignedTo: '+Alex',
+            location: '-Office',
+            order: -3,
+        });
+        expect(parsed.tasks[0].checklist).toMatchObject([
+            { title: '=step one', isCompleted: true },
+            { title: '-step two', isCompleted: false },
+        ]);
+    });
+
+    it('guards a cell that starts with a tab or carriage return', () => {
+        const csv = serializeMindwtrCsv(appData({ tasks: [task({ title: 'Tabbed', description: '\tindented' })] }));
+
+        expect(csv.split('\n')[1].startsWith('Tabbed,\'\tindented,')).toBe(true);
+        expect(reimport(csv).tasks[0].description).toBe('indented');
+    });
+
+    it('leaves plain contexts and tags unguarded and guards ones that could be a formula', () => {
+        const contextsCell = (contexts: string[], tags: string[] = []): Record<string, string> => cellsOf(
+            serializeMindwtrCsv(appData({ tasks: [task({ contexts, tags })] }), { delimiter: '\t' }),
+        );
+
+        expect(contextsCell(['@home', '@work'], ['#urgent', '#a/b'])).toMatchObject({ 'Contexts': '@home, @work', 'Tags': '#urgent, #a/b' });
+        expect(contextsCell(['@SUM(1+1)'])['Contexts']).toBe('\'@SUM(1+1)');
+        expect(contextsCell(['@cmd|\'/c calc\'!A0'])['Contexts']).toBe('\'@cmd|\'/c calc\'!A0');
+        expect(contextsCell(['@home'], ['-x+1'])['Tags']).toBe('\'-x+1');
+    });
+
+    it('hands the importer the exact context text for plain and guarded cells', () => {
+        const cases = [['@home'], ['\'@home'], ['@SUM(1)'], ['-@x'], ['@home', '@work', '@deep_focus']];
+        const data = appData({ tasks: cases.map((contexts, index) => task({ id: `task-${index}`, title: `Task ${index}`, contexts })) });
+
+        const parsed = reimport(serializeMindwtrCsv(data));
+
+        expect(parsed.tasks.map((item) => item.contexts)).toEqual(cases.map((contexts) => contexts.map(normalizeContextName)));
     });
 });

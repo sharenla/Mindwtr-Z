@@ -1,8 +1,12 @@
 import { useUiStore } from '../store/ui-store';
 import { taskDraftToUpdatePatch } from '@mindwtr/core/task-draft';
 import { TaskProjectConversionDialog } from './TaskProjectConversionDialog';
-import { useState, memo, useEffect, useRef, useCallback, useMemo, type DragEvent, type ReactNode } from 'react';
+import { useState, memo, useContext, useEffect, useRef, useCallback, useMemo, type DragEvent, type ReactNode } from 'react';
 import {
+    applyTaskChecklistEdit,
+    type ChecklistItem,
+    checklistProjectBlockReason,
+    generateUUID,
     prepareChecklistProjectConversion,
     DEFAULT_PROJECT_COLOR,
     Task,
@@ -17,6 +21,7 @@ import {
     normalizeFocusTaskLimit,
     resolveFeatureFlags,
     tFallback,
+    formatI18nTemplate,
     collectFocusEligibilityTasks,
     getFocusStarBlockedText,
     isTaskActionable,
@@ -50,6 +55,7 @@ import { PromptModal } from './PromptModal';
 import { Dialog, DialogBody, DialogFooter, getDialogFocusableElements } from './ui/Dialog';
 import { Button } from './ui/Button';
 import { deleteTaskWithUndo, duplicateTaskAndReveal, TaskQuickActionMenuHost } from './Task/useTaskQuickActionMenuProps';
+import type { TaskQuickEditField } from './Task/TaskQuickActionMenu';
 import {
     getRecurrenceRuleValue,
     getRecurrenceStrategyValue,
@@ -62,15 +68,19 @@ import { useTaskItemEditState } from './Task/useTaskItemEditState';
 import { useTaskItemProjectContext } from './Task/useTaskItemProjectContext';
 import { useTaskItemFieldLayout } from './Task/useTaskItemFieldLayout';
 import { useTaskItemSubmit } from './Task/useTaskItemSubmit';
-import { useInboxCompletion } from '../contexts/inbox-session-context';
-import { formatTaskMarkedDoneMessage, formatTaskMovedMessage } from '@mindwtr/core';
+import { InboxSessionContext, useInboxCompletion } from '../contexts/inbox-session-context';
+import { TaskEditorPaneContext } from './Task/task-editor-pane-context';
+import { TaskEditorConflictNotice, taskEditorFieldIdsWithConflicts } from './Task/TaskEditorConflictNotice';
+import { formatTaskMarkedDoneMessage, formatTaskMovedMessage, moveTaskWithUndo } from '@mindwtr/core';
 import { dispatchNavigateEvent } from '../lib/navigation-events';
 import { usePomodoroStore } from '../store/pomodoro-store';
 import { dispatchContextsTokenSelection } from '../lib/contexts-view-state';
 import { reportError } from '../lib/report-error';
 import { logInfo } from '../lib/app-log';
-import { registerUndoableAction } from '../lib/undo-registry';
-import { undoTaskCompletion } from '../lib/undo-task-completion';
+import { registerUndoableAction, settleUndo, showUndoToast } from '../lib/undo-registry';
+import { reopenTask, undoTaskCompletion } from '../lib/undo-task-completion';
+import { statusMoveRedoPlan, undoTaskStatusMoveOrReport } from '../lib/undo-task-status-move';
+import { undoTaskToSection } from '../lib/undo-task-to-section';
 import { createSomedaySection } from '../lib/someday-section-actions';
 import { resolveNativeDateInputLocale } from '../lib/native-date-input-locale';
 import { getSystemDefaultLocale } from '../lib/system-locale';
@@ -115,6 +125,10 @@ interface TaskItemProps {
     appearsAtLabel?: string;
     projectDeadlineLabel?: string;
     onMoveToSomedaySection?: (taskId: string) => void;
+    recentlyCompletedFrom?: Task;
+    inEditorPane?: boolean;
+    onEditorPaneClosed?: () => void;
+    closeEditorPaneWhenClean?: boolean;
 }
 
 export const TaskItem = memo(function TaskItem({
@@ -143,10 +157,21 @@ export const TaskItem = memo(function TaskItem({
     appearsAtLabel,
     projectDeadlineLabel,
     onMoveToSomedaySection,
+    recentlyCompletedFrom,
+    inEditorPane = false,
+    onEditorPaneClosed,
+    closeEditorPaneWhenClean = false,
 }: TaskItemProps) {
     const trackInboxCompletion = useInboxCompletion();
+    const inboxSession = useContext(InboxSessionContext);
+    const paneRoutesEditor = useContext(TaskEditorPaneContext) && !editorPresentation && !inEditorPane;
+    const isOpenInPane = useUiStore((state) => paneRoutesEditor && state.editorPane?.taskId === task.id);
     const [isEditing, setIsEditing] = useState(false);
     const [autoFocusTitle, setAutoFocusTitle] = useState(false);
+    const [revealedQuickEditField, setRevealedQuickEditField] = useState<TaskQuickEditField | null>(null);
+    const revealedEditorField: TaskEditorFieldId | null = revealedQuickEditField === 'reminders'
+        ? 'dueDate'
+        : revealedQuickEditField;
     const showObsidianNoteAttachment = useObsidianStore((state) => state.config.enabled);
     const [quickActionMenu, setQuickActionMenu] = useState<{
         x: number;
@@ -249,10 +274,14 @@ export const TaskItem = memo(function TaskItem({
     const {
         baselineTask: editBaselineTask,
         draft,
+        conflicts: draftConflicts,
         setField: setDraftField,
         showDescriptionPreview,
         setShowDescriptionPreview,
         resetEditState: resetLocalEditState,
+        adoptSavedTask,
+        rebaseOnto: rebaseDraftOnto,
+        resolveConflict: resolveDraftConflict,
     } = useTaskItemEditState({
         task,
         resetAttachmentState,
@@ -451,6 +480,49 @@ export const TaskItem = memo(function TaskItem({
             };
         });
     }, [effectiveReadOnly, task.checklist, task.id]);
+    const handleAddChecklistItem = useCallback((title: string) => {
+        if (effectiveReadOnly) return;
+        void updateTaskFromLatest(task.id, (latest) => {
+            const edited = applyTaskChecklistEdit(
+                latest.checklist,
+                { kind: 'append', title },
+                { newId: generateUUID },
+            );
+            if (!edited) return null;
+            return { checklist: edited.checklist };
+        });
+    }, [effectiveReadOnly, task.id]);
+    const handleDeleteChecklistItem = useCallback((itemId: string) => {
+        if (effectiveReadOnly) return;
+        const taskId = task.id;
+        let removed: { item: ChecklistItem; index: number } | null = null;
+        const restoreItem = (item: ChecklistItem, index: number) => updateTaskFromLatest(taskId, (latest) => {
+            const checklist = latest.checklist || [];
+            if (checklist.some((entry) => entry.id === item.id)) return null;
+            return { checklist: [...checklist.slice(0, index), item, ...checklist.slice(index)] };
+        });
+        void updateTaskFromLatest(taskId, (latest) => {
+            const checklist = latest.checklist || [];
+            const index = checklist.findIndex((item) => item.id === itemId);
+            if (index < 0) return null;
+            const edited = applyTaskChecklistEdit(
+                checklist,
+                { kind: 'remove', index },
+                { newId: generateUUID },
+            );
+            if (!edited) return null;
+            removed = { item: checklist[index], index };
+            return { checklist: edited.checklist };
+        }).then((result) => {
+            const deleted = removed;
+            if (!result.success || !deleted) return;
+            showUndoToast(
+                tFallback(t, 'task.checklistItemDeleted', 'Checklist item deleted'),
+                () => settleUndo(restoreItem(deleted.item, deleted.index), 'Failed to undo checklist item delete'),
+                t,
+            );
+        }).catch((error) => reportError('Failed to delete checklist item', error));
+    }, [effectiveReadOnly, t, task.id]);
     const recurrence = useTaskItemRecurrence({
         task,
         draft,
@@ -551,18 +623,38 @@ export const TaskItem = memo(function TaskItem({
 
 
     const editSessionOwnerRef = useRef<object>({});
-    const startEditing = useCallback(() => {
+    const startEditingAt = useCallback((field: TaskQuickEditField | null) => {
         if (effectiveReadOnly || isEditing) return;
+        if (paneRoutesEditor) {
+            const ui = useUiStore.getState();
+            if (ui.editorPane?.taskId === task.id) {
+                if (field) ui.setEditorPane({ ...ui.editorPane, field });
+                else document.querySelector<HTMLElement>('[data-task-editor-pane] input, [data-task-editor-pane] textarea')?.focus();
+                return;
+            }
+            runAfterTaskEditExit(() => {
+                if (!taskRootRef.current?.isConnected) return;
+                setTaskExpanded(task.id, false);
+                useUiStore.getState().setEditorPane({ taskId: task.id, inboxSession, field });
+            });
+            return;
+        }
         runAfterTaskEditExit(() => {
             if (!taskRootRef.current?.isConnected) return;
             if (!tryClaimTaskEditSession(task.id, editSessionOwnerRef.current)) return;
             resetEditState();
             setTaskExpanded(task.id, false);
-            setAutoFocusTitle(true);
+            setRevealedQuickEditField(field);
+            setAutoFocusTitle(field === null);
             setIsEditing(true);
             setEditingTaskId(task.id);
         });
-    }, [effectiveReadOnly, isEditing, resetEditState, setEditingTaskId, setTaskExpanded, task.id]);
+    }, [effectiveReadOnly, inboxSession, isEditing, paneRoutesEditor, resetEditState, setEditingTaskId, setTaskExpanded, task.id]);
+    const startEditing = useCallback(() => startEditingAt(null), [startEditingAt]);
+
+    useEffect(() => {
+        if (!isEditing) setRevealedQuickEditField(null);
+    }, [isEditing]);
 
     const handleCreateProject = useCallback(async (title: string) => {
         const trimmed = title.trim();
@@ -643,7 +735,23 @@ export const TaskItem = memo(function TaskItem({
         timeEstimatesEnabled,
         hasProjectSections: selectedProjectHasSections,
         visibleEditAttachmentsLength: visibleEditAttachments.length,
+        revealedField: revealedEditorField,
     });
+    const offersChecklistAdd = [basicFields, schedulingFields, organizationFields, detailsFields]
+        .some((fields) => fields.includes('checklist'));
+    const [checklistAddRequestToken, setChecklistAddRequestToken] = useState(0);
+    const editFieldFromMenu = useCallback((field: TaskQuickEditField) => {
+        if (field !== 'checklist' || !offersChecklistAdd) {
+            startEditingAt(field);
+            return;
+        }
+        if (effectiveReadOnly) return;
+        runAfterTaskEditExit(() => {
+            if (!taskRootRef.current?.isConnected) return;
+            setTaskExpanded(task.id, true);
+            setChecklistAddRequestToken((token) => token + 1);
+        });
+    }, [effectiveReadOnly, offersChecklistAdd, setTaskExpanded, startEditingAt, task.id]);
     const activeProjectId = draft.projectId || task.projectId || '';
     const projectSections = activeProjectId ? (sectionsByProject.get(activeProjectId) ?? []) : [];
     const toggleDescriptionPreview = useCallback(() => {
@@ -660,7 +768,9 @@ export const TaskItem = memo(function TaskItem({
         defaultScheduleTime: normalizeClockTimeInput(settings?.gtd?.defaultScheduleTime) || '',
         timeSpentEnabled,
         showObsidianNoteAttachment,
+        remindersInitiallyExpanded: revealedQuickEditField === 'reminders',
     }), [
+        revealedQuickEditField,
         t,
         language,
         settings?.dateFormat,
@@ -706,7 +816,9 @@ export const TaskItem = memo(function TaskItem({
         toggle: toggleDescriptionPreview,
         editSource: editDescriptionFromPreview,
     }), [showDescriptionPreview, toggleDescriptionPreview, editDescriptionFromPreview]);
-    const canCompleteFromEditor = isTaskActionable(task);
+    const taskPurged = Boolean(task.purgedAt);
+    const canCompleteFromEditor = isTaskActionable(task) && !task.deletedAt;
+    const canConvertFromEditor = !effectiveReadOnly && !task.deletedAt;
     const requestEditorBackdatedComplete = useCallback(() => setCompletedAtPrompt('editor-complete'), []);
     const editorActions = useMemo(() => ({
         openCustomRecurrence,
@@ -721,7 +833,13 @@ export const TaskItem = memo(function TaskItem({
         resetTaskChecklist,
     ]);
 
-    const renderField = (fieldId: TaskEditorFieldId) => (
+    const conflictFieldIds = taskEditorFieldIdsWithConflicts(draftConflicts);
+    const renderField = (fieldId: TaskEditorFieldId) => conflictFieldIds.has(fieldId) ? (
+        <div data-task-editor-conflict={fieldId} className="rounded-sm bg-warning/5 ring-1 ring-inset ring-warning/60">
+            {renderFieldInput(fieldId)}
+        </div>
+    ) : renderFieldInput(fieldId);
+    const renderFieldInput = (fieldId: TaskEditorFieldId) => (
         <TaskItemFieldRenderer
             fieldId={fieldId}
             task={task}
@@ -737,7 +855,7 @@ export const TaskItem = memo(function TaskItem({
     );
 
     useEffect(() => {
-        if (effectiveReadOnly && isEditing) {
+        if (effectiveReadOnly && isEditing && !inEditorPane) {
             setIsEditing(false);
             if (editingTaskId === task.id) {
                 setEditingTaskId(null);
@@ -749,7 +867,7 @@ export const TaskItem = memo(function TaskItem({
             return;
         }
         wasEditingRef.current = true;
-    }, [effectiveReadOnly, isEditing, editingTaskId, setEditingTaskId, task.id]);
+    }, [effectiveReadOnly, inEditorPane, isEditing, editingTaskId, setEditingTaskId, task.id]);
 
     useEffect(() => {
         if (!isEditing) return;
@@ -759,16 +877,57 @@ export const TaskItem = memo(function TaskItem({
     }, [editingTaskId, isEditing, task.id]);
 
     useEffect(() => {
-        if (isEditing) return;
+        if (isEditing || inEditorPane) return;
         if (editingTaskId === task.id && !effectiveReadOnly) {
-
-
+            if (paneRoutesEditor) {
+                const ui = useUiStore.getState();
+                if (ui.editorPane?.taskId !== task.id) ui.setEditorPane({ taskId: task.id, inboxSession });
+                return;
+            }
             if (!tryClaimTaskEditSession(task.id, editSessionOwnerRef.current)) return;
             setTaskExpanded(task.id, false);
             setAutoFocusTitle(true);
             setIsEditing(true);
         }
-    }, [editingTaskId, effectiveReadOnly, isEditing, setTaskExpanded, task.id]);
+    }, [editingTaskId, effectiveReadOnly, inEditorPane, inboxSession, isEditing, paneRoutesEditor, setTaskExpanded, task.id]);
+
+    const [paneOpeningField] = useState(() => (inEditorPane ? useUiStore.getState().editorPane?.field ?? null : null));
+    useEffect(() => {
+        if (!inEditorPane) return;
+        if (effectiveReadOnly || !tryClaimTaskEditSession(task.id, editSessionOwnerRef.current)) {
+            onEditorPaneClosed?.();
+            return;
+        }
+        resetEditState();
+        const ui = useUiStore.getState();
+        const field = paneOpeningField;
+        if (ui.editorPane?.field) ui.setEditorPane({ ...ui.editorPane, field: null });
+        setRevealedQuickEditField(field);
+        setAutoFocusTitle(field === null);
+        setIsEditing(true);
+        setEditingTaskId(task.id);
+    }, []);
+
+    const paneFieldRequest = useUiStore((state) => (inEditorPane ? state.editorPane?.field ?? null : null));
+    const [paneRevealCount, setPaneRevealCount] = useState(0);
+    useEffect(() => {
+        if (!paneFieldRequest || !isEditing) return;
+        setRevealedQuickEditField(paneFieldRequest);
+        setAutoFocusTitle(false);
+        setPaneRevealCount((count) => count + 1);
+        const ui = useUiStore.getState();
+        if (ui.editorPane) ui.setEditorPane({ ...ui.editorPane, field: null });
+    }, [isEditing, paneFieldRequest]);
+
+    const paneWasEditingRef = useRef(false);
+    useEffect(() => {
+        if (!inEditorPane) return;
+        if (isEditing) {
+            paneWasEditingRef.current = true;
+            return;
+        }
+        if (paneWasEditingRef.current) onEditorPaneClosed?.();
+    }, [inEditorPane, isEditing, onEditorPaneClosed]);
 
     useEffect(() => {
         if (!isEditing) return;
@@ -785,10 +944,10 @@ export const TaskItem = memo(function TaskItem({
 
     useEffect(() => {
         if (!isEditing) return;
-        lockEditing();
+        if (!inEditorPane) lockEditing();
         const owner = editSessionOwnerRef.current;
         return () => {
-            unlockEditing();
+            if (!inEditorPane) unlockEditing();
             const released = releaseTaskEditSession(task.id, owner);
             const ui = useUiStore.getState();
             if (released && ui.editingTaskId === task.id) {
@@ -799,7 +958,7 @@ export const TaskItem = memo(function TaskItem({
                 });
             }
         };
-    }, [isEditing, lockEditing, task.id, unlockEditing]);
+    }, [inEditorPane, isEditing, lockEditing, task.id, unlockEditing]);
 
 
     const handleDiscardChanges = useCallback(() => {
@@ -810,6 +969,17 @@ export const TaskItem = memo(function TaskItem({
         }
     }, [editingTaskId, resetEditState, setEditingTaskId, task.id]);
 
+    const [submitInFlight, setSubmitInFlight] = useState(false);
+    const submittedUpdatesRef = useRef<Partial<Task> | null>(null);
+    const recordSubmittedUpdates = useCallback((stored: Partial<Task>) => {
+        submittedUpdatesRef.current = stored;
+    }, []);
+    const importingFilesRef = useRef(isImportingFiles);
+    importingFilesRef.current = isImportingFiles;
+    const adoptSavedDraft = useCallback(
+        (saved: Task) => adoptSavedTask(saved, editAttachments, importingFilesRef.current),
+        [adoptSavedTask, editAttachments],
+    );
     const handleSubmit = useTaskItemSubmit({
         baselineTask: editBaselineTask,
         draft,
@@ -828,7 +998,38 @@ export const TaskItem = memo(function TaskItem({
         beginAttachmentSave,
         cancelAttachmentSaveBeforeStoreUpdate,
         settlePersistedAttachmentSave,
+        onSubmitInFlightChange: setSubmitInFlight,
+        onSubmitWrite: recordSubmittedUpdates,
+        onDraftSaved: adoptSavedDraft,
+        submitBlockedMessage: taskPurged
+            ? tFallback(t, 'taskEdit.purgedWhileEditing', 'This task was deleted permanently. Your changes cannot be saved.')
+            : task.deletedAt && draft.status === 'done' && task.status !== 'done'
+                ? tFallback(t, 'taskEdit.deletedCannotComplete', 'This task was deleted. Restore it from Trash before you mark it done.')
+            : draftConflicts.length > 0
+                ? tFallback(t, 'taskEdit.conflictHint', 'Choose a value for each field, then save.')
+                : null,
     });
+
+    useEffect(() => {
+        if (!isEditing || submitInFlight) return;
+        const outcome = rebaseDraftOnto(task, {
+            editAttachments,
+            submitted: submittedUpdatesRef.current,
+            importingFiles: isImportingFiles,
+        });
+        submittedUpdatesRef.current = null;
+        if (!outcome || (outcome.adoptedFields === 0 && outcome.conflicts === 0)) return;
+        void logInfo('Task editor took in an outside change', {
+            scope: 'ui',
+            extra: {
+                releaseCheck: 'v1.4.1/editor-outside-change',
+                presentation: inEditorPane ? 'pane' : editorPresentation ?? settings?.gtd?.taskEditor?.presentation ?? 'inline',
+                adoptedFields: String(outcome.adoptedFields),
+                conflicts: String(outcome.conflicts),
+                importRunning: String(isImportingFiles),
+            },
+        });
+    }, [editAttachments, editorPresentation, inEditorPane, isEditing, isImportingFiles, rebaseDraftOnto, settings?.gtd?.taskEditor?.presentation, submitInFlight, task]);
 
     const project = currentProject;
     const taskArea = currentTaskArea;
@@ -845,100 +1046,137 @@ export const TaskItem = memo(function TaskItem({
         [t, task],
     );
     const [projectConversionOpen, setProjectConversionOpen] = useState(false);
-    const confirmProjectConversion = useCallback(async (title?: string, expand = false) => {
+    const moveTaskIntoProject = useCallback(async (title?: string) => {
+        const result = await (title ? promoteTaskToProject(task.id, { title }) : promoteTaskToProject(task.id));
+        if (!result.success || !result.id) {
+            showToast(result.error ? t(result.error) : t('task.promoteToProjectFailed'), 'error');
+            return;
+        }
+        showToast(
+            result.reused ? t('task.promoteToProjectMoved') : t('task.promoteToProjectCreated'),
+            'success',
+        );
+        setProjectConversionOpen(false);
+        setHighlightTask(task.id);
+        setSelectedProjectId(result.id);
+        setEditingTaskId(null);
+        setTaskExpanded(task.id, false);
+        dispatchNavigateEvent('projects');
+        if (typeof window !== 'undefined') {
+            window.setTimeout(() => {
+                window.dispatchEvent(new CustomEvent('mindwtr:quick-add', {
+                    detail: {
+                        initialProps: {
+                            projectId: result.id,
+                            status: 'next',
+                        },
+                    },
+                }));
+            }, 80);
+        }
+    }, [promoteTaskToProject, setEditingTaskId, setHighlightTask, setSelectedProjectId, setTaskExpanded, showToast, t, task.id]);
+    const confirmProjectConversion = useCallback(async (title: string, nextActions: string[]) => {
         if (effectiveReadOnly) return;
         try {
             const saveResult = await handleSubmit(undefined, { keepEditing: true });
             if (saveResult && !saveResult.success) return;
-            if (expand) {
-                const state = useTaskStore.getState();
-                const source = state._tasksById.get(task.id);
-                if (!source) return;
-                const prepared = prepareChecklistProjectConversion(state, source, title ?? source.title);
-                if (!prepared.success) { showToast(t(prepared.error), 'error'); return; }
-                const command = prepared.command;
-                const undo = async () => {
-                    const result = await useTaskStore.getState().undoChecklistToProject(command);
-                    if (!result.success) showToast(t(result.error || 'task.expandChecklistConflict'), 'error', 6000,
-                        result.error === 'task.expandChecklistSaveFailed' ? { label: t('common.retry'), onClick: undo } : undefined);
-                    else {
-                        setSelectedProjectId(command.source.projectId ?? null);
-                        setHighlightTask(command.source.id);
-                        dispatchNavigateEvent(command.source.projectId ? 'projects' : command.source.status === 'done' ? 'done' : command.source.status === 'next' ? 'next' : 'inbox');
-                    }
-                };
-                const convert = async () => {
-                    const result = await useTaskStore.getState().convertChecklistToProject(command);
-                    if (!result.success) {
-                        showToast(t(result.error || 'task.expandChecklistSaveFailed'), 'error', 6000,
-                            result.error === 'task.expandChecklistSaveFailed' ? { label: t('common.retry'), onClick: convert } : undefined);
-                        return;
-                    }
-                    showToast(t('task.promoteToProjectCreated'), 'success', 6000, { label: t('common.undo'), onClick: undo });
-                    setProjectConversionOpen(false);
-                    setSelectedProjectId(command.project.id);
-                    setEditingTaskId(null);
-                    setTaskExpanded(task.id, false);
-                    dispatchNavigateEvent('projects');
-                };
-                await convert();
+            const state = useTaskStore.getState();
+            const source = state._tasksById.get(task.id);
+            if (!source) return;
+            const prepared = prepareChecklistProjectConversion(state, source, title, undefined, undefined, undefined,
+                { nextActions: nextActions.map(actionTitle => ({ title: actionTitle })) });
+            if (!prepared.success) {
+                if (prepared.error === 'task.expandChecklistNameExists') await moveTaskIntoProject(title);
+                else showToast(t(prepared.error), 'error');
                 return;
             }
-            const result = await (title ? promoteTaskToProject(task.id, { title }) : promoteTaskToProject(task.id));
-            if (!result.success || !result.id) {
-                showToast(result.error ? t(result.error) : t('task.promoteToProjectFailed'), 'error');
-                return;
-            }
-            showToast(
-                result.reused ? t('task.promoteToProjectMoved') : t('task.promoteToProjectCreated'),
-                'success',
-            );
-            setProjectConversionOpen(false);
-            setHighlightTask(task.id);
-            setSelectedProjectId(result.id);
-            setEditingTaskId(null);
-            setTaskExpanded(task.id, false);
-            dispatchNavigateEvent('projects');
-            if (typeof window !== 'undefined') {
-                window.setTimeout(() => {
-                    window.dispatchEvent(new CustomEvent('mindwtr:quick-add', {
-                        detail: {
-                            initialProps: {
-                                projectId: result.id,
-                                status: 'next',
-                            },
-                        },
-                    }));
-                }, 80);
-            }
+            const command = prepared.command;
+            const undo = async () => {
+                const result = await useTaskStore.getState().undoChecklistToProject(command);
+                if (!result.success) showToast(t(result.error || 'task.expandChecklistConflict'), 'error', 6000,
+                    result.error === 'task.expandChecklistSaveFailed' ? { label: t('common.retry'), onClick: undo } : undefined);
+                else {
+                    setSelectedProjectId(command.source.projectId ?? null);
+                    setHighlightTask(command.source.id);
+                    dispatchNavigateEvent(command.source.projectId ? 'projects' : command.source.status === 'done' ? 'done' : command.source.status === 'next' ? 'next' : 'inbox');
+                }
+            };
+            const convert = async () => {
+                const result = await useTaskStore.getState().convertChecklistToProject(command);
+                if (!result.success) {
+                    showToast(t(result.error || 'task.expandChecklistSaveFailed'), 'error', 6000,
+                        result.error === 'task.expandChecklistSaveFailed' ? { label: t('common.retry'), onClick: convert } : undefined);
+                    return;
+                }
+                showToast(t('task.promoteToProjectCreated'), 'success', 6000, { label: t('common.undo'), onClick: undo });
+                setProjectConversionOpen(false);
+                setSelectedProjectId(command.project.id);
+                setEditingTaskId(null);
+                setTaskExpanded(task.id, false);
+                dispatchNavigateEvent('projects');
+            };
+            await convert();
         } catch (error) {
             reportError('Failed to create project from task', error);
             showToast(t('task.promoteToProjectFailed'), 'error');
         }
-    }, [effectiveReadOnly, handleSubmit, promoteTaskToProject, setEditingTaskId, setHighlightTask, setSelectedProjectId, setTaskExpanded, showToast, t, task.id]);
-    const handlePromoteTaskToProject = useCallback(() => {
+    }, [effectiveReadOnly, handleSubmit, moveTaskIntoProject, setEditingTaskId, setHighlightTask, setSelectedProjectId, setTaskExpanded, showToast, t, task.id]);
+    const handlePromoteTaskToProject = useCallback(async () => {
         if (effectiveReadOnly) return;
-        if (task.checklist?.length) { setProjectConversionOpen(true); }
-        else void confirmProjectConversion();
-    }, [confirmProjectConversion, task.checklist?.length, effectiveReadOnly]);
+        const settings = useTaskStore.getState().settings;
+        const edited = { ...task, ...taskDraftToUpdatePatch(draft, task), checklist: undefined };
+        if (!checklistProjectBlockReason(edited, settings, { nextActions: [{ title: task.title }] })) {
+            setProjectConversionOpen(true);
+            return;
+        }
+        try {
+            const saveResult = await handleSubmit(undefined, { keepEditing: true });
+            if (saveResult && !saveResult.success) return;
+            await moveTaskIntoProject();
+        } catch (error) {
+            reportError('Failed to create project from task', error);
+            showToast(t('task.promoteToProjectFailed'), 'error');
+        }
+    }, [draft, effectiveReadOnly, handleSubmit, moveTaskIntoProject, showToast, t, task]);
     const handleConvertTaskToSection = useCallback(async () => {
         if (effectiveReadOnly) return;
         try {
             const saveResult = await handleSubmit(undefined, { keepEditing: true });
             if (saveResult && !saveResult.success) return;
             const result = await convertTaskToSection(task.id);
-            if (!result.success) {
+            if (!result.success || !result.id) {
                 showToast(result.error || t('task.convertToSectionFailed'), 'error');
                 return;
             }
-            showToast(t('task.convertToSectionCreated'), 'success');
+            const sectionId = result.id;
+            const sourceId = task.id;
+            const state = useTaskStore.getState();
+            const section = state._allSections.find((item) => item.id === sectionId);
+            const projectId = section?.projectId ?? null;
+            const projectTitle = state._allProjects.find((item) => item.id === projectId)?.title ?? '';
+            const createdTaskIds = state._allTasks.filter((item) => item.sectionId === sectionId).map((item) => item.id);
+            const undo = registerUndoableAction(() => {
+                void undoTaskToSection(sourceId, sectionId, createdTaskIds, t)
+                    .catch((error) => reportError('Failed to undo task to section conversion', error));
+            });
+            showToast(
+                formatI18nTemplate(tFallback(t, 'task.convertToSectionCreatedIn', 'Created section "{section}" in {project}'), {
+                    section: section?.title ?? '',
+                    project: projectTitle,
+                }),
+                'success',
+                6000,
+                { label: t('common.undo'), onClick: undo },
+            );
             setEditingTaskId(null);
-            setTaskExpanded(task.id, false);
+            setTaskExpanded(sourceId, false);
+            setProjectView({ selectedProjectId: projectId, revealSectionId: sectionId });
+            dispatchNavigateEvent('projects');
         } catch (error) {
             reportError('Failed to convert task to a section', error);
             showToast(t('task.convertToSectionFailed'), 'error');
         }
-    }, [convertTaskToSection, effectiveReadOnly, handleSubmit, setEditingTaskId, setTaskExpanded, showToast, t, task.id]);
+    }, [convertTaskToSection, effectiveReadOnly, handleSubmit, setEditingTaskId, setProjectView, setTaskExpanded, showToast, t, task.id]);
     const handleOpenContextToken = useCallback((token: string) => {
         setHighlightTask(task.id);
         dispatchContextsTokenSelection(token);
@@ -984,10 +1222,9 @@ export const TaskItem = memo(function TaskItem({
     const closeQuickEditSession = useCallback(() => {
 
 
-        if (isEditing) {
-            resetEditState();
-            setIsEditing(false);
-        }
+        if (!isEditing) return;
+        resetEditState();
+        setIsEditing(false);
         if (editingTaskId === task.id) {
             setEditingTaskId(null);
         }
@@ -996,10 +1233,10 @@ export const TaskItem = memo(function TaskItem({
         deleteTaskWithUndo(task.id, { t, onBeforeDelete: closeQuickEditSession });
     }, [closeQuickEditSession, t, task.id]);
     const handleTaskCompleted = useCallback((previousStatus: TaskStatus, wasFocusedToday: boolean) => {
-        const undo = registerUndoableAction(() => {
-            void undoTaskCompletion(task.id, previousStatus, wasFocusedToday)
-                .catch((error) => reportError('Failed to undo task completion', error));
-        });
+        const undo = registerUndoableAction(
+            () => settleUndo(undoTaskCompletion(task.id, previousStatus, wasFocusedToday), 'Failed to undo task completion'),
+            { taskIds: [task.id], redo: () => trackInboxCompletion([task.id], () => useTaskStore.getState().moveTask(task.id, 'done')) },
+        );
         if (undoNotificationsEnabled) {
             showToast(
                 formatTaskMarkedDoneMessage(t, task.title),
@@ -1017,11 +1254,23 @@ export const TaskItem = memo(function TaskItem({
         t,
         task.id,
         task.title,
+        trackInboxCompletion,
         undoLabel,
         undoNotificationsEnabled,
     ]);
+    const isRecentlyCompleted = Boolean(recentlyCompletedFrom) && task.status === 'done';
+    const restoreRecentlyCompleted = useCallback(() => {
+        if (!recentlyCompletedFrom) return;
+        void undoTaskCompletion(task.id, recentlyCompletedFrom.status, recentlyCompletedFrom.isFocusedToday === true)
+            .catch((error) => reportError('Failed to restore completed task', error));
+    }, [recentlyCompletedFrom, task.id]);
+    const reopenCompleted = useCallback(() => {
+        void reopenTask(task.id).catch((error) => reportError('Failed to reopen completed task', error));
+    }, [task.id]);
     const requestBackdatedComplete = useCallback(() => setCompletedAtPrompt('complete'), []);
     const requestEditCompletedAt = useCallback(() => setCompletedAtPrompt('edit'), []);
+    const canEditCompletedAtFromMenu = task.status === 'done' && Boolean(task.completedAt) && !interactionDisabled;
+    const canBackdateCompleteFromMenu = !effectiveReadOnly && task.status !== 'someday' && isTaskActionable(task);
     const closeCompletedAtPrompt = useCallback(() => setCompletedAtPrompt(null), []);
     const applyCompletedAtPrompt = useCallback((value: string, timeSpentMinutes?: number) => {
         const mode = completedAtPrompt;
@@ -1087,9 +1336,10 @@ export const TaskItem = memo(function TaskItem({
         }
         const previousStatus = task.status;
         const wasFocusedToday = task.isFocusedToday === true;
-        void (nextStatus === 'done'
+        const move: ReturnType<typeof moveTaskWithUndo> = nextStatus === 'done'
             ? trackInboxCompletion([task.id], () => moveTask(task.id, nextStatus))
-            : moveTask(task.id, nextStatus))
+            : moveTaskWithUndo(task.id, nextStatus);
+        void move
             .then((result) => {
                 if (!result.success) {
                     throw new Error(result.error || 'Failed to change task status');
@@ -1099,10 +1349,10 @@ export const TaskItem = memo(function TaskItem({
                 } else if (nextStatus === 'next' && (previousStatus === 'someday' || previousStatus === 'waiting')) {
 
 
-                    const undo = registerUndoableAction(() => {
-                        void moveTask(task.id, previousStatus)
-                            .catch((error) => reportError('Failed to undo task promotion', error));
-                    });
+                    const undo = registerUndoableAction(
+                        () => undoTaskStatusMoveOrReport(task.id, result.undo),
+                        statusMoveRedoPlan(task.id, 'next'),
+                    );
                     if (undoNotificationsEnabled) {
                         showToast(
                             formatTaskMovedMessage(t, task.title, 'next'),
@@ -1144,8 +1394,11 @@ export const TaskItem = memo(function TaskItem({
 
 
     const hasPendingEdits = useCallback(
-        () => isImportingFiles || isTaskDraftDirty(draft, task) || areDraftAttachmentsDirty(editAttachments, task),
-        [draft, editAttachments, isImportingFiles, task],
+        () => isImportingFiles
+            || draftConflicts.length > 0
+            || isTaskDraftDirty(draft, editBaselineTask)
+            || areDraftAttachmentsDirty(editAttachments, editBaselineTask),
+        [draft, draftConflicts.length, editAttachments, editBaselineTask, isImportingFiles],
     );
     const recordExitDecision = useCallback((outcome: 'saved' | 'discarded' | 'stayed') => {
         void logInfo('Task editor exit decided', {
@@ -1187,6 +1440,14 @@ export const TaskItem = memo(function TaskItem({
             if (releaseExitRequestRef.current === release) releaseExitRequestRef.current = null;
         };
     }, [isEditing, requestEditorExit]);
+    useEffect(() => {
+        if (inEditorPane && isEditing && closeEditorPaneWhenClean && !hasPendingEdits()) handleDiscardChanges();
+    }, [closeEditorPaneWhenClean, handleDiscardChanges, hasPendingEdits, inEditorPane, isEditing]);
+    const paneTaskLeftEditableState = inEditorPane && isEditing && !submitInFlight
+        && (effectiveReadOnly || Boolean(task.deletedAt) || taskPurged);
+    useEffect(() => {
+        if (paneTaskLeftEditableState) requestEditorExit(() => {});
+    }, [paneTaskLeftEditableState]);
     const saveAndExitEditor = useCallback(async () => {
         if (isSavingExit) return;
         setIsSavingExit(true);
@@ -1230,10 +1491,13 @@ export const TaskItem = memo(function TaskItem({
         return () => clearTimeout(timer);
     }, [isEditing, isModalEditor]);
     const handleEditorCancel = useCallback(() => requestEditorExit(() => {}), [requestEditorExit]);
+    const submitEditor = useCallback((event?: React.FormEvent) => {
+        void handleSubmit(event, inEditorPane ? { keepEditing: true } : undefined);
+    }, [handleSubmit, inEditorPane]);
 
 
     useEffect(() => {
-        if (!isEditing || isModalEditor) return;
+        if (!isEditing || isModalEditor || inEditorPane) return;
         const handlePointerDown = (event: PointerEvent) => {
             const target = event.target;
             if (!(target instanceof Node)) return;
@@ -1246,7 +1510,7 @@ export const TaskItem = memo(function TaskItem({
         };
         document.addEventListener('pointerdown', handlePointerDown, true);
         return () => document.removeEventListener('pointerdown', handlePointerDown, true);
-    }, [handleDiscardChanges, hasPendingEdits, isEditing, isModalEditor]);
+    }, [handleDiscardChanges, hasPendingEdits, inEditorPane, isEditing, isModalEditor]);
     const handleOpenQuickActionMenu = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
         if (selectionMode || isEditing) return;
         event.preventDefault();
@@ -1409,12 +1673,30 @@ export const TaskItem = memo(function TaskItem({
     }, [handleEditorCancel, isEditing, task.id]);
     const renderEditor = () => (
         <TaskItemEditor
+            key={paneRevealCount}
             isModalEditor={isModalEditor}
+            isPaneEditor={inEditorPane}
+            saveDisabled={taskPurged || draftConflicts.length > 0 || (inEditorPane && !hasPendingEdits())}
+            saveDisabledReason={draftConflicts.length > 0
+                ? tFallback(t, 'taskEdit.conflictHint', 'Choose a value for each field, then save.')
+                : null}
+            conflictNotice={(
+                <TaskEditorConflictNotice
+                    conflicts={draftConflicts}
+                    onResolve={resolveDraftConflict}
+                    base={editBaselineTask}
+                    projects={projects}
+                    sections={sections}
+                    areas={areas}
+                    t={t}
+                />
+            )}
             t={t}
             createdAt={task.createdAt}
             draft={draft}
             setField={setField}
             autoFocusTitle={autoFocusTitle}
+            revealField={revealedEditorField}
             ai={ai}
             timeEstimatesEnabled={timeEstimatesEnabled}
             projects={projects}
@@ -1465,11 +1747,11 @@ export const TaskItem = memo(function TaskItem({
                 };
             })() : undefined}
             onDeleteTask={task.status === 'inbox' ? handleDeleteTask : undefined}
-            onPromoteToProject={!effectiveReadOnly ? handlePromoteTaskToProject : undefined}
-            onConvertToSection={!effectiveReadOnly && Boolean(draft.projectId) ? handleConvertTaskToSection : undefined}
+            onPromoteToProject={canConvertFromEditor ? handlePromoteTaskToProject : undefined}
+            onConvertToSection={canConvertFromEditor && Boolean(draft.projectId) ? handleConvertTaskToSection : undefined}
             onCancel={handleEditorCancel}
             isImportingFiles={isImportingFiles}
-            onSubmit={handleSubmit}
+            onSubmit={submitEditor}
             onFilesDropped={(files) => void addDroppedFileAttachments(files)}
         />
     );
@@ -1514,9 +1796,14 @@ export const TaskItem = memo(function TaskItem({
         onOpenContextToken: handleOpenContextToken,
         openAttachment,
         onToggleChecklistItem: handleToggleChecklistItem,
+        onAddChecklistItem: effectiveReadOnly ? undefined : handleAddChecklistItem,
+        onDeleteChecklistItem: effectiveReadOnly ? undefined : handleDeleteChecklistItem,
         focusToggle: effectiveFocusToggle,
         pomodoroQuickStart,
     }), [
+        effectiveReadOnly,
+        handleAddChecklistItem,
+        handleDeleteChecklistItem,
         handleDeleteTask,
         handleDuplicateTask,
         effectiveFocusToggle,
@@ -1547,9 +1834,20 @@ export const TaskItem = memo(function TaskItem({
 
     return (
         <>
+            {inEditorPane ? (
+                <div
+                    ref={taskRootRef}
+                    data-task-editor-pane-task={task.id}
+                    className="flex h-full min-h-0 flex-col"
+                >
+                    {isEditing && renderEditor()}
+                </div>
+            ) : (
             <div
                 ref={taskRootRef}
                 data-task-id={task.id}
+                data-open-in-editor-pane={isOpenInPane || undefined}
+                data-recently-completed={isRecentlyCompleted || undefined}
                 draggable={canCalendarDrag}
                 tabIndex={-1}
                 onDragStart={handleCalendarDragStart}
@@ -1581,13 +1879,15 @@ export const TaskItem = memo(function TaskItem({
                 }}
                 onContextMenu={interactionDisabled ? undefined : handleOpenQuickActionMenu}
                 className={cn(
-                    "group rounded-lg hover:bg-muted/50 dark:hover:bg-muted/20 transition-colors",
+                    "group rounded-lg hover:bg-muted/50 dark:hover:bg-muted/20 transition-[color,background-color,border-color,opacity]",
+                    isRecentlyCompleted && "opacity-60",
                     !isEditing && !actionsOverlay && (isTaskExpanded ? "task-item--z-expanded" : "task-item--z-row"),
                     isCondensed ? "px-2.5 py-1.5" : isCompact ? "p-2.5" : "px-3 py-3",
                     "focus-within:ring-2 focus-within:ring-inset focus-within:ring-primary/40 focus-within:bg-primary/5",
                     canCalendarDrag && "cursor-grab active:cursor-grabbing",
                     isSelected && "ring-2 ring-inset ring-primary/40 bg-primary/5",
                     isHighlighted && "ring-2 ring-inset ring-primary/70 bg-primary/5",
+                    isOpenInPane && "ring-2 ring-inset ring-primary/60 bg-primary/10",
 
 
                     quickActionMenu !== null && "ring-2 ring-inset ring-primary/40 bg-primary/5"
@@ -1600,7 +1900,7 @@ export const TaskItem = memo(function TaskItem({
                     disabled={isEditing || !!actionsOverlay}
                 />
                 <div className={cn("flex items-start", isCondensed ? "gap-1.5" : isCompact ? "gap-2" : "gap-3")}>
-                    {selectionMode && !interactionDisabled && (
+                    {selectionMode && !interactionDisabled && !isRecentlyCompleted && (
                         <input
                             type="checkbox"
                             data-task-selection-checkbox
@@ -1641,6 +1941,8 @@ export const TaskItem = memo(function TaskItem({
                                 timeSpentEnabled={timeSpentEnabled}
                                 isStagnant={isStagnant}
                                 showQuickDone={showQuickDone}
+                                onRestoreRecentlyCompleted={isRecentlyCompleted && !interactionDisabled ? restoreRecentlyCompleted : undefined}
+                                onReopenCompleted={reopenCompleted}
                                 showStatusSelect={showConfiguredStatusSelect}
                                 showProjectBadgeInActions={showProjectBadgeInActions}
                                 showProjectBadgeInMetadata={showProjectBadgeInMetadata}
@@ -1656,6 +1958,8 @@ export const TaskItem = memo(function TaskItem({
                                 appearsAtLabel={appearsAtLabel}
                                 projectDeadlineLabel={projectDeadlineLabel}
                                 renameRequestToken={renameRequestToken}
+                                checklistAddRequestToken={checklistAddRequestToken}
+                                offersChecklistAdd={offersChecklistAdd}
                                 theme={settings?.theme}
                                 t={t}
                             />
@@ -1664,6 +1968,7 @@ export const TaskItem = memo(function TaskItem({
                     />
                 </div>
             </div>
+            )}
             {quickActionMenu && (
                 <TaskQuickActionMenuHost
                     task={task}
@@ -1677,6 +1982,15 @@ export const TaskItem = memo(function TaskItem({
                         focusAction: quickActionFocus,
                         onBeforeDelete: closeQuickEditSession,
                         onStatusChange: handleStatusChange,
+                        onEditField: editFieldFromMenu,
+                        onPromoteToProject: effectiveReadOnly
+                            ? undefined
+                            : () => runAfterTaskEditExit(() => void handlePromoteTaskToProject()),
+                        onSetCompletedAt: canEditCompletedAtFromMenu
+                            ? requestEditCompletedAt
+                            : canBackdateCompleteFromMenu
+                                ? requestBackdatedComplete
+                                : undefined,
                         extraActions: onMoveToSomedaySection && !effectiveReadOnly
                             ? [{
                                 id: 'move-to-someday-section',
@@ -1718,7 +2032,13 @@ export const TaskItem = memo(function TaskItem({
                     <DialogBody className="px-6 pt-6 pb-4">
                         <h2 className="text-lg font-semibold">{tFallback(t, 'taskEdit.unsavedChanges', 'Unsaved changes')}</h2>
                         <p className="mt-2 text-sm text-muted-foreground">
-                            {tFallback(t, 'taskEdit.saveOrDiscardChanges', 'Save your changes before leaving?')}
+                            {taskPurged
+                                ? tFallback(t, 'taskEdit.purgedWhileEditing', 'This task was deleted permanently. Your changes cannot be saved.')
+                                : task.deletedAt
+                                ? tFallback(t, 'taskEdit.deletedWhileEditing', 'This task was deleted. Save keeps your changes on it in Trash.')
+                                : inEditorPane && task.status === 'done'
+                                    ? tFallback(t, 'taskEdit.completedWhileEditing', 'This task was marked done. Save your changes to it?')
+                                    : tFallback(t, 'taskEdit.saveOrDiscardChanges', 'Save your changes before leaving?')}
                         </p>
                     </DialogBody>
                     <DialogFooter className="flex justify-end gap-2 px-6 pb-6">
@@ -1728,9 +2048,11 @@ export const TaskItem = memo(function TaskItem({
                         <Button variant="destructive-ghost" onClick={() => finishEditorExit('discarded')} disabled={isSavingExit}>
                             {tFallback(t, 'common.discard', 'Discard')}
                         </Button>
-                        <Button onClick={() => void saveAndExitEditor()} loading={isSavingExit}>
-                            {t('common.save')}
-                        </Button>
+                        {!taskPurged && (
+                            <Button onClick={() => void saveAndExitEditor()} loading={isSavingExit} disabled={draftConflicts.length > 0}>
+                                {t('common.save')}
+                            </Button>
+                        )}
                     </DialogFooter>
                 </Dialog>
             )}

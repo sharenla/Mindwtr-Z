@@ -269,6 +269,7 @@ export function WeeklyReviewGuideModal({ onClose }: WeeklyReviewGuideModalProps)
     const openProject = (projectId: string) => runAfterTaskEditExit(() => {
         onClose();
         useUiStore.getState().setProjectView({ selectedProjectId: projectId });
+        useUiStore.getState().setWeeklyReviewReturn({ projectId, reopenRequested: false });
         dispatchNavigateEvent('projects');
     });
     const reactivateDeferredProject = async (projectId: string) => {
@@ -296,8 +297,8 @@ export function WeeklyReviewGuideModal({ onClose }: WeeklyReviewGuideModalProps)
     );
     const reviewSummary = weeklyBuckets.summary;
     const reviewLookBack = weeklyBuckets.lookBack;
-    const estimatedDuration = formatTimeSpentLabel(reviewLookBack.estimatedMinutes);
-    const trackedDuration = formatTimeSpentLabel(reviewLookBack.trackedMinutes);
+    const estimatedDuration = formatTimeSpentLabel(reviewLookBack.estimatedMinutes, t);
+    const trackedDuration = formatTimeSpentLabel(reviewLookBack.trackedMinutes, t);
 
 
     const { pomodoro: pomodoroEnabled, timeEstimates: timeEstimatesEnabled } = resolveFeatureFlags(settings);

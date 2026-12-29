@@ -4,12 +4,14 @@ import {
     executeCaptureTransaction,
     CaptureSessionCoordinator,
     prepareCaptureTask,
+    isSomedayProjectDefault,
     canStarNewCapture,
     shallow,
     useTaskStore,
     buildTaskUpdatesFromSpeechResult,
     flushPendingSave,
     getBareHttpUrl,
+    getProjectSectionsForView,
     runStoreCommand,
     saveTaskDraftOntoLatest,
     isSandboxMode,
@@ -32,6 +34,7 @@ import {
     hasTimeComponent,
     safeFormatDate,
     generateUUID,
+    planQuickAddOneTask,
     splitQuickAddBulkLines,
     DEFAULT_PROJECT_COLOR,
     formatFocusTaskLimitText,
@@ -45,6 +48,7 @@ import {
     type Task,
     updateTaskFromLatest,
 } from '@mindwtr/core';
+import { ChevronDown } from 'lucide-react';
 import { mkdir, remove, writeFile } from '@tauri-apps/plugin-fs';
 import { join } from '@tauri-apps/api/path';
 import { getManagedPath } from '../lib/managed-paths';
@@ -73,6 +77,7 @@ import {
 import { QUICK_ADD_MAIN_WINDOW_LABEL, QUICK_ADD_SAVED_EVENT, type QuickAddSavedEvent } from '../lib/quick-add-saved-event';
 import { enrichDesktopCapturedLinkTitle, getLinkTitleCapture, type LinkTitleCapture } from '../lib/link-title';
 import { consumeQuickAddPending, hideQuickAddWindow } from '../lib/quick-add-window';
+import { useQuickAddWindowFit } from '../lib/quick-add-window-fit';
 import { TaskInput } from './Task/TaskInput';
 import { DestinationSelector } from './ui/DestinationSelector';
 import { QuickAddSyntaxHint } from './ui/QuickAddSyntaxHint';
@@ -102,6 +107,7 @@ const queueRecordingDeviceOperation = <T,>(operation: () => Promise<T>): Promise
 
 type QuickAddOpenDetail = {
     initialProps?: Partial<Task>;
+    statusIsProjectDefault?: boolean;
     initialValue?: string;
     captureMode?: 'text' | 'audio';
 };
@@ -110,6 +116,9 @@ type ParsedQuickAddTask = {
     input: string;
     parsed: QuickAddResult;
 };
+
+const withOneTaskNote = (parsed: QuickAddResult, note: string): QuickAddResult =>
+    note ? { ...parsed, props: { ...parsed.props, description: note } } : parsed;
 
 const IS_MAC_PLATFORM = typeof navigator !== 'undefined' && /mac/i.test(navigator.userAgent);
 const SAVE_AND_EDIT_SHORTCUT_HINT = IS_MAC_PLATFORM ? '⌘Enter' : 'Ctrl+Enter';
@@ -182,6 +191,7 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
     const [selectedAreaId, setSelectedAreaId] = useState('');
     const [destinationOverride, setDestinationOverride] = useState<CaptureDestination>();
     const [initialProps, setInitialProps] = useState<Partial<Task> | null>(null);
+    const [statusIsProjectDefault, setStatusIsProjectDefault] = useState(false);
     const [focusNewTask, setFocusNewTask] = useState(false);
     const [forcedCaptureMode, setForcedCaptureMode] = useState<'text' | 'audio' | null>(null);
     const [captureMode, setCaptureMode] = useState<'text' | 'audio'>(
@@ -194,10 +204,6 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
     const [pastedImageAttachments, setPastedImageAttachments] = useState<PastedImageAttachment[]>([]);
 
     const [canPasteImages, setCanPasteImages] = useState(isTauriRuntime);
-    const handleSyntaxHelpToggle = useCallback((event: SyntheticEvent<HTMLDetailsElement>) => {
-        if (isTauriRuntime() || !event.currentTarget.open) return;
-        void getWebAttachmentUploadTarget().then(() => setCanPasteImages(true), () => setCanPasteImages(false));
-    }, []);
     const [pastedImageError, setPastedImageError] = useState<string | null>(null);
     const webDraftRef = useRef(createWebAttachmentDraft());
     const admittedTaskRef = useRef<{ id: string; baseline: Task; attachments: Attachment[] } | null>(null);
@@ -205,10 +211,29 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
     latestValueRef.current = value;
     const [pastingImageCount, setPastingImageCount] = useState(0);
     const [bulkQuickAddLines, setBulkQuickAddLines] = useState<string[] | null>(null);
+    const [bulkQuickAddText, setBulkQuickAddText] = useState('');
     const [bulkQuickAddError, setBulkQuickAddError] = useState<string | null>(null);
     const [isSubmitting, setIsSubmitting] = useState(false);
     const lastActiveElementRef = useRef<HTMLElement | null>(null);
     const modalRef = useRef<HTMLDivElement | null>(null);
+    const headerRef = useRef<HTMLDivElement | null>(null);
+    const bodyRef = useRef<HTMLDivElement | null>(null);
+    const bodyContentRef = useRef<HTMLDivElement | null>(null);
+    const footerRef = useRef<HTMLDivElement | null>(null);
+    const { scheduleFit } = useQuickAddWindowFit({
+        enabled: standaloneWindow && isOpen && isTauriRuntime(),
+        panelRef: modalRef,
+        headerRef,
+        bodyRef,
+        bodyContentRef,
+        footerRef,
+        rebindKey: captureMode,
+    });
+    const handleSyntaxHelpToggle = useCallback((event: SyntheticEvent<HTMLDetailsElement>) => {
+        scheduleFit();
+        if (isTauriRuntime() || !event.currentTarget.open) return;
+        void getWebAttachmentUploadTarget().then(() => setCanPasteImages(true), () => setCanPasteImages(false));
+    }, [scheduleFit]);
     const fileInputRef = useRef<HTMLInputElement | null>(null);
     const captureSessionRef = useRef<AudioCaptureSession | null>(null);
     const submissionCoordinatorRef = useRef(new CaptureSessionCoordinator());
@@ -263,8 +288,9 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
     const resolvedDestination = resolveCaptureDestination({ parsed: parsedInput, projects, areas, sections,
         initialProps: initialProps ?? undefined, selectedAreaId, destination: destinationOverride });
     const effectiveDestination = resolvedDestination.destination;
-    const selectedSection = effectiveDestination.kind === 'project' && effectiveDestination.sectionId
-        ? sections.find((section) => section.id === effectiveDestination.sectionId && !section.deletedAt) : undefined;
+    const destinationProject = effectiveDestination.kind === 'project'
+        ? projects.find((project) => project.id === effectiveDestination.id) : undefined;
+    const destinationSections = getProjectSectionsForView(destinationProject, sections);
     const isPastingImage = pastingImageCount > 0;
     const pastedAttachments = useMemo(
         () => pastedImageAttachments.map((item) => item.attachment),
@@ -353,6 +379,7 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
             setRecordingBusy(false);
             setIsRecording(false);
             setInitialProps(detail?.initialProps ?? null);
+            setStatusIsProjectDefault(detail?.statusIsProjectDefault === true);
             setSelectedAreaId(detail?.initialProps?.areaId ?? (detail?.initialProps?.projectId ? '' : defaultAreaId));
             setDestinationOverride(undefined);
             setAudioRecoveryPending(false);
@@ -435,19 +462,18 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
     }, [forcedCaptureMode, isOpen, settings?.gtd?.defaultCaptureMethod]);
 
 
-    const applySpeechResult = useCallback(async (taskId: string, result: SpeechToTextResult): Promise<boolean> => {
+    const applySpeechResult = useCallback(async (taskId: string, result: SpeechToTextResult, somedayIsProjectDefault: boolean): Promise<boolean> => {
         const {
             tasks: currentTasks,
+            projects: currentProjects,
             updateTask: updateTaskNow,
             settings: currentSettings,
         } = useTaskStore.getState();
         const existing = currentTasks.find((task) => task.id === taskId);
         if (!existing) return false;
 
-        const { updates } = buildTaskUpdatesFromSpeechResult(existing, result, currentSettings);
-        delete updates.projectId;
-        delete updates.areaId;
-        delete updates.sectionId;
+        const { updates } = buildTaskUpdatesFromSpeechResult(existing, result, currentSettings,
+            { projects: currentProjects, keepDestination: true, somedayIsProjectDefault });
         if (!Object.keys(updates).length) return false;
         const applied = await updateTaskNow(taskId, updates);
         return applied?.success !== false;
@@ -603,6 +629,10 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
             return;
         }
         event.preventDefault();
+        const input = event.currentTarget;
+        const start = input.selectionStart ?? input.value.length;
+        const end = input.selectionEnd ?? start;
+        setBulkQuickAddText(`${input.value.slice(0, start)}${pastedText}${input.value.slice(end)}`);
         setBulkQuickAddLines(lines);
         setBulkQuickAddError(null);
     }, [attachImagesFromAsyncClipboard, attachPastedImageFiles]);
@@ -611,6 +641,7 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
         const lines = splitQuickAddBulkLines(text);
         setBulkQuickAddError(null);
         if (lines.length > 1) {
+            setBulkQuickAddText(text);
             setBulkQuickAddLines(lines);
         } else if (lines.length === 1) {
             setValue(lines[0]);
@@ -796,18 +827,20 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
             }
             if (!isSubmissionCurrent()) return;
             const current = useTaskStore.getState();
-            const prepared = await prepareCaptureTask({
+            const captureInput = {
                 parsed: { ...parsedInput, title: displayTitle }, rawInput: value, projects: current.projects,
                 areas: current.areas, sections: current.sections, initialProps: initialProps ?? undefined,
-                extraProps: { attachments }, selectedAreaId,
+                statusIsProjectDefault, extraProps: { attachments }, selectedAreaId,
                 destination: resolvedDestination.projectToCreate && isCaptureDestinationAvailable(admittedDestination, current)
                     ? undefined : admittedDestination,
-            }, { addProject });
+            };
+            const prepared = await prepareCaptureTask(captureInput, { addProject });
             if (!prepared.success) {
                 retainAudio();
                 showToast(tFallback(t, 'task.addFailed', 'Failed to add task'), 'error');
                 return;
             }
+            const somedayIsProjectDefault = isSomedayProjectDefault(captureInput, prepared.props.status);
             recoveryDestination = prepared.props.projectId
                 ? { kind: 'project', id: prepared.props.projectId, ...(prepared.props.sectionId ? { sectionId: prepared.props.sectionId } : {}) }
                 : prepared.props.areaId ? { kind: 'area', id: prepared.props.areaId } : { kind: 'none' };
@@ -877,7 +910,7 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
                     }
                 )
                     .then(async (result) => {
-                        if (await applySpeechResult(taskId, result)) {
+                        if (await applySpeechResult(taskId, result, somedayIsProjectDefault)) {
                             discardCapture();
                             return;
                         }
@@ -943,6 +976,7 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
         notifyStandaloneTaskSaved,
         showToast,
         standaloneWindow,
+        statusIsProjectDefault,
         settings.ai,
         settings.gtd?.saveAudioAttachments,
         t,
@@ -1007,11 +1041,12 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
             sections: useTaskStore.getState().sections,
             destination: destination.projectToCreate && destination.available ? undefined : destination.destination,
             initialProps: initialProps ?? undefined,
+            statusIsProjectDefault,
             extraProps: mergedAttachments ? { attachments: mergedAttachments } : undefined,
             selectedAreaId,
             starNewTask: focusNewTask && canFocusNewTask,
         };
-    }, [areas, canFocusNewTask, destinationOverride, focusNewTask, initialProps, projects, sections, selectedAreaId, t]);
+    }, [areas, canFocusNewTask, destinationOverride, focusNewTask, initialProps, projects, sections, selectedAreaId, statusIsProjectDefault, t]);
 
     const createTaskFromParsedQuickAdd = useCallback(async ({
         currentAreas,
@@ -1207,14 +1242,14 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
         }
     };
 
-    const confirmBulkQuickAdd = async () => {
+    const confirmBulkQuickAdd = async ({ asOneTask = false }: { asOneTask?: boolean } = {}) => {
         if (!bulkQuickAddLines || bulkQuickAddLines.length === 0 || isPastingImage) return;
         const session = activeSubmissionSessionRef.current;
         if (session === null || !submissionCoordinatorRef.current.tryBeginSubmission(session)) return;
         setIsSubmitting(true);
         try {
             try {
-                if (!isSandboxMode()) await createDesktopRecoverySnapshot();
+                if (!asOneTask && !isSandboxMode()) await createDesktopRecoverySnapshot();
             } catch (error) {
                 reportError('Failed to create a recovery snapshot before bulk quick add', error);
                 setBulkQuickAddError(tFallback(t, 'quickAdd.bulkCreateError', 'Could not create all tasks.'));
@@ -1230,10 +1265,11 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
                 currentProjects = currentState.projects;
                 currentAreas = currentState.areas;
             }
-            const parsedItems: ParsedQuickAddTask[] = bulkQuickAddLines.map((line) => ({
-                input: line,
-                parsed: parseQuickAdd(line, currentProjects, new Date(), currentAreas, quickAddParseOptions),
-            }));
+            const parseLine = (line: string) => parseQuickAdd(line, currentProjects, new Date(), currentAreas, quickAddParseOptions);
+            const oneTask = asOneTask ? planQuickAddOneTask(bulkQuickAddText) : null;
+            const parsedItems: ParsedQuickAddTask[] = oneTask
+                ? [{ input: oneTask.text, parsed: withOneTaskNote(parseLine(oneTask.text), oneTask.note) }]
+                : bulkQuickAddLines.map((line) => ({ input: line, parsed: parseLine(line) }));
             const invalid = parsedItems.find((item) => item.parsed.invalidDateCommands?.length);
             if (invalid?.parsed.invalidDateCommands?.length) {
                 setBulkQuickAddError(
@@ -1320,6 +1356,73 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
 
     if (!isOpen) return null;
 
+    const sharedCaptureControls = (
+        <>
+            <div className="px-4 pt-3 space-y-1">
+                <span className="text-xs text-muted-foreground">{t('task.destination')}</span>
+                <DestinationSelector projects={projects} areas={areas} value={effectiveDestination}
+                    onChange={setDestinationOverride} disabled={isSubmitting || recordingBusy}
+                    destinationLabel={t('task.destination')} projectsLabel={t('nav.projects')}
+                    areasLabel={t('taskEdit.areaLabel')} deferredLabel={t('projects.deferredSection')}
+                    noneLabel={t('common.none')} searchPlaceholder={t('common.search')}
+                    noMatchesLabel={t('common.noMatches')} createProjectLabel={t('projects.new')} createAreaLabel={t('areas.new')} />
+                {resolvedDestination.projectToCreate ? <p className="text-xs">{t('projects.new')}: {resolvedDestination.projectToCreate.title}</p> : null}
+                {effectiveDestination.kind === 'project' && destinationSections.length > 0 ? (
+                    <label className="block space-y-1 pt-1">
+                        <span className="text-xs text-muted-foreground">{t('taskEdit.sectionLabel')}</span>
+                        <span className="relative block">
+                            <select
+                                value={effectiveDestination.sectionId ?? ''}
+                                onChange={(event) => {
+                                    const sectionId = event.currentTarget.value;
+                                    setDestinationOverride({ kind: 'project', id: effectiveDestination.id, ...(sectionId ? { sectionId } : {}) });
+                                }}
+                                disabled={isSubmitting || recordingBusy}
+                                className="w-full appearance-none rounded border border-border bg-muted/50 py-1 pl-2 pr-7 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40 disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                                <option value="">{t('taskEdit.noSectionOption')}</option>
+                                {destinationSections.map((section) => (
+                                    <option key={section.id} value={section.id}>{section.title}</option>
+                                ))}
+                            </select>
+                            <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 opacity-70" aria-hidden="true" />
+                        </span>
+                    </label>
+                ) : null}
+                {!resolvedDestination.available ? <p role="alert" className="text-xs text-destructive">{tFallback(t, 'quickAdd.destinationUnavailable', 'Destination unavailable. Choose another destination.')}</p> : null}
+            </div>
+            <div className="px-4 pt-4">
+                <div className="inline-flex rounded-lg border border-border bg-muted/40 p-1">
+                    <button
+                        type="button"
+                        onClick={() => setCaptureMode('text')}
+                        disabled={captureModeLocked}
+                        className={cn(
+                            'px-3 py-1 text-xs rounded-md transition-colors',
+                            captureMode === 'text' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground',
+                            captureModeLocked && 'cursor-not-allowed opacity-50',
+                        )}
+                    >
+                        {t('settings.captureDefaultText')}
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => setCaptureMode('audio')}
+                        disabled={isSandboxMode() || captureModeLocked}
+                        title={isSandboxMode() ? t('sandbox.unavailable') : undefined}
+                        className={cn(
+                            'px-3 py-1 text-xs rounded-md transition-colors',
+                            captureMode === 'audio' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground',
+                            captureModeLocked && 'cursor-not-allowed opacity-50',
+                        )}
+                    >
+                        {t('settings.captureDefaultAudio')}
+                    </button>
+                </div>
+            </div>
+        </>
+    );
+
     return (
         <>
         <Dialog
@@ -1329,16 +1432,21 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
 
             closeOnEscape={false}
             placement="top"
-            overlayClassName={cn(standaloneWindow ? 'bg-popover' : 'pt-[20vh]')}
+            overlayClassName={cn(standaloneWindow ? 'bg-popover' : 'pt-[20vh] pb-6')}
 
 
             panelClassName={cn(
-                'overflow-visible max-h-[none]',
-                standaloneWindow ? 'max-w-none rounded-none border-0 shadow-none' : 'max-w-lg',
+                standaloneWindow
+                    ? 'h-full max-h-none max-w-none rounded-none border-0 shadow-none'
+                    : 'max-w-lg max-h-[calc(100vh-20vh-1.5rem)]',
             )}
             panelRef={modalRef}
         >
-                <div className="px-4 py-3 border-b flex items-center justify-between">
+                <div
+                    ref={headerRef}
+                    data-testid="quick-add-header"
+                    className="shrink-0 px-4 py-3 border-b flex items-center justify-between"
+                >
                     <h3 id={titleId} className="font-semibold">{t('nav.addTask')}</h3>
                     <button
                         onClick={handleClose}
@@ -1350,181 +1458,143 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
                         Esc
                     </button>
                 </div>
-                <div className="px-4 pt-3 space-y-1">
-                    <span className="text-xs text-muted-foreground">{t('task.destination')}</span>
-                    <DestinationSelector projects={projects} areas={areas} value={effectiveDestination}
-                        onChange={setDestinationOverride} disabled={isSubmitting || recordingBusy}
-                        destinationLabel={t('task.destination')} projectsLabel={t('nav.projects')}
-                        areasLabel={t('taskEdit.areaLabel')} deferredLabel={t('projects.deferredSection')}
-                        noneLabel={t('common.none')} searchPlaceholder={t('common.search')}
-                        noMatchesLabel={t('common.noMatches')} createProjectLabel={t('projects.new')} createAreaLabel={t('areas.new')} />
-                    {resolvedDestination.projectToCreate ? <p className="text-xs">{t('projects.new')}: {resolvedDestination.projectToCreate.title}</p> : null}
-                    {selectedSection ? <p className="text-xs text-muted-foreground">{selectedSection.title}</p> : null}
-                    {!resolvedDestination.available ? <p role="alert" className="text-xs text-destructive">{tFallback(t, 'quickAdd.destinationUnavailable', 'Destination unavailable. Choose another destination.')}</p> : null}
-                </div>
-                <div className="px-4 pt-4">
-                    <div className="inline-flex rounded-lg border border-border bg-muted/40 p-1">
-                        <button
-                            type="button"
-                            onClick={() => setCaptureMode('text')}
-                            disabled={captureModeLocked}
-                            className={cn(
-                                'px-3 py-1 text-xs rounded-md transition-colors',
-                                captureMode === 'text' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground',
-                                captureModeLocked && 'cursor-not-allowed opacity-50',
-                            )}
-                        >
-                            {t('settings.captureDefaultText')}
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setCaptureMode('audio')}
-                            disabled={isSandboxMode() || captureModeLocked}
-                            title={isSandboxMode() ? t('sandbox.unavailable') : undefined}
-                            className={cn(
-                                'px-3 py-1 text-xs rounded-md transition-colors',
-                                captureMode === 'audio' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground',
-                                captureModeLocked && 'cursor-not-allowed opacity-50',
-                            )}
-                        >
-                            {t('settings.captureDefaultAudio')}
-                        </button>
-                    </div>
-                </div>
                 {captureMode === 'text' ? (
-                    <form onSubmit={handleSubmit} className="p-4 space-y-2" aria-busy={isSubmitting}>
-                        <div className="relative">
-                            <TaskInput
-                                value={value}
-                                autoFocus={captureMode === 'text'}
-                                projects={projects}
-                                contexts={suggestionTokens}
-                                contextHistory={contextHistory}
-                                areas={areas}
-                                people={quickAddParseOptions.knownPeople}
-                                onCreateProject={async (title) => {
-                                    const created = await addProject(
-                                        title,
-                                        DEFAULT_PROJECT_COLOR,
-                                        getQuickAddProjectInitialProps({}, effectiveDestination.kind === 'area' ? effectiveDestination.id : undefined)
-                                    );
-                                    return created?.id ?? null;
-                                }}
-                                onAcceptSuggestion={(suggestion) => {
-                                    if (suggestion.kind === 'command') return 'insert';
-                                    if (suggestion.kind === 'project' || suggestion.kind === 'createProject') {
-                                        if (!suggestion.projectId) return false;
-                                        setDestinationOverride({ kind: 'project', id: suggestion.projectId });
-                                        return true;
-                                    }
-                                    if (suggestion.kind === 'area') {
-                                        setDestinationOverride({ kind: 'area', id: suggestion.areaId });
-                                        return true;
-                                    }
-                                    return false;
-                                }}
-                                onChange={(next) => setValue(next)}
-                                onPaste={handleQuickAddPaste}
-                                onKeyDown={(e) => {
-                                    if (e.key === 'Escape') {
-                                        e.preventDefault();
-                                        handleClose();
-                                        return;
-                                    }
-                                    if (e.key !== 'Enter' || e.altKey) return;
-                                    if ((e.ctrlKey || e.metaKey) && !e.shiftKey) {
-                                        e.preventDefault();
-                                        if (!standaloneWindow) void saveTask({ openAfterSave: true });
-                                        return;
-                                    }
-                                    if (e.shiftKey && !e.ctrlKey && !e.metaKey) {
-                                        e.preventDefault();
-                                        void saveTask({ addAnother: true });
-                                    }
-                                }}
-                                placeholder={t('nav.addTask')}
-                                className={cn(
-                                    "w-full rounded-lg border border-border bg-card py-3 pl-4 pr-12 shadow-sm transition-colors focus:border-transparent focus:ring-2 focus:ring-primary",
-                                )}
-                            />
-                            {
-
-
-                                                                                          }
-                            <button
-                                type="button"
-                                onClick={() => {
-                                    if (focusDisabled) {
-                                        showToast(focusLimitLabel, 'info');
-                                        return;
-                                    }
-                                    setFocusNewTask((current) => !current);
-                                }}
-                                className={cn(
-                                    'absolute right-2 top-1/2 -translate-y-1/2 flex h-8 w-8 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                                    focusNewTask
-                                        ? 'text-warning hover:bg-warning/15'
-                                        : 'text-muted-foreground/70 hover:text-warning hover:bg-muted/60',
-                                )}
-                                aria-label={focusLabel}
-                                aria-pressed={focusNewTask}
-                                title={focusLabel}
-                            >
-                                <FocusStarIcon filled={focusNewTask} className="h-[18px] w-[18px]" />
-                            </button>
-                        </div>
-                        <QuickAddPreview entries={previewEntries} />
-                        {audioRecoveryPending ? <p role="status" className="text-xs text-muted-foreground">
-                            {t('quickAdd.audioReady')}
-                        </p> : null}
-                        {isPastingImage ? (
-                            <p className="text-xs text-muted-foreground">
-                                {tFallback(t, 'quickAdd.pastedImageSaving', 'Attaching image...')}
-                            </p>
-                        ) : null}
-                        {pastedImageAttachments.length > 0 ? (
-                            <div className="space-y-1 text-xs text-muted-foreground">
-                                <p>{pastedImageLabel}</p>
-                                {pastedImageAttachments.map((item) => (
-                                    <div key={item.attachment.id} className="flex items-center justify-between gap-2">
-                                        <span className="truncate">{item.attachment.title}</span>
-                                        <button type="button" disabled={isSubmitting} onClick={() => {
-                                            cleanupPastedImageAttachments([item]);
-                                            const next = pastedImageAttachmentsRef.current.filter((candidate) => candidate !== item);
-                                            pastedImageAttachmentsRef.current = next;
-                                            setPastedImageAttachments(next);
-                                            setPastedImageError(null);
-                                        }} className="text-primary underline">{t('attachments.remove')}</button>
+                    <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col" aria-busy={isSubmitting}>
+                        <div ref={bodyRef} data-testid="quick-add-body" className="min-h-0 flex-1 overflow-y-auto">
+                            <div ref={bodyContentRef} data-testid="quick-add-body-content" className="flow-root">
+                                {sharedCaptureControls}
+                                <div className="px-4 pt-4 pb-2 space-y-2">
+                                    <div className="relative">
+                                        <TaskInput
+                                            value={value}
+                                            autoFocus={captureMode === 'text'}
+                                            projects={projects}
+                                            contexts={suggestionTokens}
+                                            contextHistory={contextHistory}
+                                            areas={areas}
+                                            people={quickAddParseOptions.knownPeople}
+                                            onCreateProject={async (title) => {
+                                                const created = await addProject(
+                                                    title,
+                                                    DEFAULT_PROJECT_COLOR,
+                                                    getQuickAddProjectInitialProps({}, effectiveDestination.kind === 'area' ? effectiveDestination.id : undefined)
+                                                );
+                                                return created?.id ?? null;
+                                            }}
+                                            onAcceptSuggestion={(suggestion) => {
+                                                if (suggestion.kind === 'command') return 'insert';
+                                                if (suggestion.kind === 'project' || suggestion.kind === 'createProject') {
+                                                    if (!suggestion.projectId) return false;
+                                                    setDestinationOverride({ kind: 'project', id: suggestion.projectId });
+                                                    return true;
+                                                }
+                                                if (suggestion.kind === 'area') {
+                                                    setDestinationOverride({ kind: 'area', id: suggestion.areaId });
+                                                    return true;
+                                                }
+                                                return false;
+                                            }}
+                                            onChange={(next) => setValue(next)}
+                                            onPaste={handleQuickAddPaste}
+                                            onKeyDown={(e) => {
+                                                if (e.key === 'Escape') {
+                                                    e.preventDefault();
+                                                    handleClose();
+                                                    return;
+                                                }
+                                                if (e.key !== 'Enter' || e.altKey) return;
+                                                if ((e.ctrlKey || e.metaKey) && !e.shiftKey) {
+                                                    e.preventDefault();
+                                                    if (!standaloneWindow) void saveTask({ openAfterSave: true });
+                                                    return;
+                                                }
+                                                if (e.shiftKey && !e.ctrlKey && !e.metaKey) {
+                                                    e.preventDefault();
+                                                    void saveTask({ addAnother: true });
+                                                }
+                                            }}
+                                            placeholder={t('nav.addTask')}
+                                            className={cn(
+                                                "w-full rounded-lg border border-border bg-card py-3 pl-4 pr-12 shadow-sm transition-colors focus:border-transparent focus:ring-2 focus:ring-primary",
+                                            )}
+                                        />
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                if (focusDisabled) {
+                                                    showToast(focusLimitLabel, 'info');
+                                                    return;
+                                                }
+                                                setFocusNewTask((current) => !current);
+                                            }}
+                                            className={cn(
+                                                'absolute right-2 top-1/2 -translate-y-1/2 flex h-8 w-8 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                                                focusNewTask
+                                                    ? 'text-warning hover:bg-warning/15'
+                                                    : 'text-muted-foreground/70 hover:text-warning hover:bg-muted/60',
+                                            )}
+                                            aria-label={focusLabel}
+                                            aria-pressed={focusNewTask}
+                                            title={focusLabel}
+                                        >
+                                            <FocusStarIcon filled={focusNewTask} className="h-[18px] w-[18px]" />
+                                        </button>
                                     </div>
-                                ))}
+                                    <QuickAddPreview entries={previewEntries} />
+                                    {audioRecoveryPending ? <p role="status" className="text-xs text-muted-foreground">
+                                        {t('quickAdd.audioReady')}
+                                    </p> : null}
+                                    {isPastingImage ? (
+                                        <p className="text-xs text-muted-foreground">
+                                            {tFallback(t, 'quickAdd.pastedImageSaving', 'Attaching image...')}
+                                        </p>
+                                    ) : null}
+                                    {pastedImageAttachments.length > 0 ? (
+                                        <div className="space-y-1 text-xs text-muted-foreground">
+                                            <p>{pastedImageLabel}</p>
+                                            {pastedImageAttachments.map((item) => (
+                                                <div key={item.attachment.id} className="flex items-center justify-between gap-2">
+                                                    <span className="truncate">{item.attachment.title}</span>
+                                                    <button type="button" disabled={isSubmitting} onClick={() => {
+                                                        cleanupPastedImageAttachments([item]);
+                                                        const next = pastedImageAttachmentsRef.current.filter((candidate) => candidate !== item);
+                                                        pastedImageAttachmentsRef.current = next;
+                                                        setPastedImageAttachments(next);
+                                                        setPastedImageError(null);
+                                                    }} className="text-primary underline">{t('attachments.remove')}</button>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    ) : null}
+                                    {pastedImageError ? (
+                                        <p className="text-xs text-destructive">{pastedImageError}</p>
+                                    ) : null}
+                                    {bulkQuickAddError && !bulkQuickAddLines ? (
+                                        <p className="text-xs text-destructive">{bulkQuickAddError}</p>
+                                    ) : null}
+                                    <p className="text-xs text-muted-foreground">{t('quickAdd.example')}</p>
+                                    <details className="text-xs text-muted-foreground" onToggle={handleSyntaxHelpToggle}>
+                                        <summary className="w-fit cursor-pointer whitespace-nowrap rounded-sm font-medium text-foreground/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40">
+                                            {t('quickAdd.syntaxHelp')}
+                                        </summary>
+                                        <p className="mt-2 leading-5">
+                                            <QuickAddSyntaxHint text={t('quickAdd.help')} matrixHelp={t('quickAdd.matrixHelp')} />
+                                        </p>
+                                        {canPasteImages && (
+                                            <p className="mt-1 leading-5">
+                                                {t('quickAdd.pasteImagesHint').replace('{{shortcut}}', isMacRuntime() ? '⌘V' : 'Ctrl+V')}
+                                            </p>
+                                        )}
+                                    </details>
+                                    {scheduledLabel && (
+                                        <p className="text-xs text-muted-foreground">
+                                            {scheduledLabel}
+                                        </p>
+                                    )}
+                                </div>
                             </div>
-                        ) : null}
-                        {pastedImageError ? (
-                            <p className="text-xs text-destructive">{pastedImageError}</p>
-                        ) : null}
-                        {bulkQuickAddError && !bulkQuickAddLines ? (
-                            <p className="text-xs text-destructive">{bulkQuickAddError}</p>
-                        ) : null}
-                        <p className="text-xs text-muted-foreground">{t('quickAdd.example')}</p>
-                        <details className="text-xs text-muted-foreground" onToggle={handleSyntaxHelpToggle}>
-                            <summary className="w-fit cursor-pointer whitespace-nowrap rounded-sm font-medium text-foreground/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40">
-                                {t('quickAdd.syntaxHelp')}
-                            </summary>
-                            <p className="mt-2 leading-5">
-                                <QuickAddSyntaxHint text={t('quickAdd.help')} />
-                            </p>
-                            {canPasteImages && (
-                                <p className="mt-1 leading-5">
-                                    {t('quickAdd.pasteImagesHint').replace('{{shortcut}}', isMacRuntime() ? '⌘V' : 'Ctrl+V')}
-                                </p>
-                            )}
-                        </details>
-                        {scheduledLabel && (
-                            <p className="text-xs text-muted-foreground">
-                                {scheduledLabel}
-                            </p>
-                        )}
-                        <div className="flex justify-end gap-2 pt-1">
+                        </div>
+                        <div ref={footerRef} data-testid="quick-add-footer" className="shrink-0 flex justify-end gap-2 px-4 pt-2 pb-4">
                             <input
                                 ref={fileInputRef}
                                 aria-label={tFallback(t, 'quickAdd.bulkImportTextFileLabel', 'Import text file')}
@@ -1592,44 +1662,49 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
                         </div>
                     </form>
                 ) : (
-                    <div className="p-4 space-y-4">
-                        <div className="flex flex-col items-center justify-center gap-3">
-                            <button
-                                type="button"
-                                onClick={() => {
-                                    if (recordingBusy) return;
-                                    if (isRecording) {
-                                        void stopRecording({ saveTask: true });
-                                    } else {
-                                        void startRecording();
-                                    }
-                                }}
-                                className={cn(
-                                    'h-16 w-16 rounded-full flex items-center justify-center text-sm font-medium transition-colors',
-                                    isRecording ? 'bg-destructive text-destructive-foreground' : 'bg-primary text-primary-foreground',
-                                    recordingBusy ? 'opacity-70 cursor-not-allowed' : 'hover:opacity-90'
-                                )}
-                                aria-label={audioButtonLabel}
-                                autoFocus
-
-
-                                aria-disabled={recordingBusy}
-                            >
-                                {audioButtonLabel}
-                            </button>
-                            <div className="text-xs text-muted-foreground" aria-live="polite">
-                                {audioStatusLabel}
-                            </div>
-                            {recordingBusy ? (
-                                <div className="text-xs text-muted-foreground text-center" aria-live="polite">
-                                    {tFallback(t, 'quickAdd.audioSavingSpeechToText', 'Saving the recording and applying speech-to-text.')}
+                    <div className="flex min-h-0 flex-1 flex-col">
+                        <div ref={bodyRef} data-testid="quick-add-body" className="min-h-0 flex-1 overflow-y-auto">
+                            <div ref={bodyContentRef} data-testid="quick-add-body-content" className="flow-root">
+                                {sharedCaptureControls}
+                                <div className="px-4 py-4 space-y-4">
+                                    <div className="flex flex-col items-center justify-center gap-3">
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                if (recordingBusy) return;
+                                                if (isRecording) {
+                                                    void stopRecording({ saveTask: true });
+                                                } else {
+                                                    void startRecording();
+                                                }
+                                            }}
+                                            className={cn(
+                                                'h-16 w-16 rounded-full flex items-center justify-center text-sm font-medium transition-colors',
+                                                isRecording ? 'bg-destructive text-destructive-foreground' : 'bg-primary text-primary-foreground',
+                                                recordingBusy ? 'opacity-70 cursor-not-allowed' : 'hover:opacity-90'
+                                            )}
+                                            aria-label={audioButtonLabel}
+                                            autoFocus
+                                            aria-disabled={recordingBusy}
+                                        >
+                                            {audioButtonLabel}
+                                        </button>
+                                        <div className="text-xs text-muted-foreground" aria-live="polite">
+                                            {audioStatusLabel}
+                                        </div>
+                                        {recordingBusy ? (
+                                            <div className="text-xs text-muted-foreground text-center" aria-live="polite">
+                                                {tFallback(t, 'quickAdd.audioSavingSpeechToText', 'Saving the recording and applying speech-to-text.')}
+                                            </div>
+                                        ) : null}
+                                        {recordingError ? (
+                                            <div className="text-xs text-destructive text-center">{recordingError}</div>
+                                        ) : null}
+                                    </div>
                                 </div>
-                            ) : null}
-                            {recordingError ? (
-                                <div className="text-xs text-destructive text-center">{recordingError}</div>
-                            ) : null}
+                            </div>
                         </div>
-                        <div className="flex justify-end gap-2 pt-1">
+                        <div ref={footerRef} data-testid="quick-add-footer" className="shrink-0 flex justify-end gap-2 px-4 pt-1 pb-4">
                             <button
                                 type="button"
                                 onClick={handleClose}
@@ -1695,6 +1770,19 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
                             )}
                         >
                             {t('common.cancel')}
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => {
+                                void confirmBulkQuickAdd({ asOneTask: true });
+                            }}
+                            disabled={isSubmitting}
+                            className={cn(
+                                'px-3 py-1.5 rounded-md text-sm bg-muted hover:bg-muted/80',
+                                isSubmitting && 'opacity-50 cursor-not-allowed',
+                            )}
+                        >
+                            {tFallback(t, 'quickAdd.bulkConfirmOneTask', 'Create as one task')}
                         </button>
                         <button
                             type="button"

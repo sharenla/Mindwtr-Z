@@ -93,23 +93,36 @@ Or let an MCP client launch it through npx:
 }
 ```
 
-The npm package is read-only by default. Add `--write` only when you explicitly want add/update/complete/delete tools enabled.
+The npm package is read-only by default. Add `--write` (or set `MINDWTR_MCP_WRITE=true`) only when you explicitly want add/update/complete/delete tools enabled. The `--write` flag wins when both are set.
+
+#### Inbox-only writes
+
+Use `--write=inbox` (or `MINDWTR_MCP_WRITE=inbox`) when an assistant should only capture tasks for you to process later. In this scope:
+
+- The server lists the read tools and `mindwtr_add_task` only. Every other write tool is not listed, and a call to it is refused.
+- `mindwtr_add_task` takes a `title` and these fields: `dueDate`, `startTime`, `reviewAt`, `recurrence`, `contexts`, `tags`, `description`, `priority`, `energyLevel`, `assignedTo`, `timeEstimate`, `attachments`, `taskMode`, `relativeStartOffset`, `checklist`, `textDirection`, `location`, and the reminder fields. In Local API mode it also takes `idempotencyKey`.
+- A call that passes `status`, `projectId`, `sectionId`, `areaId`, `viewSectionIds`, `cancelledAt`, `isFocusedToday` or `quickAdd` is rejected, and nothing is written. Quick-add text is refused because it can create a project or set a status.
+- The task is always created with status `inbox`.
+
+The scope works the same in direct database, Local API and Cloud mode, because the server enforces it before it calls the backend. The backend's own token still has full write access, so keep it private. `--readonly` turns the scope off. The startup log shows `writeScope: "inbox"`.
 
 ### Container (Cloud/API only)
 
-Use `ghcr.io/dongdongbh/mindwtr-mcp:1.1.16`. Image tags follow the **MCP helper version**, not the desktop version. The image supports Linux amd64 and arm64, runs as a non-root user, and needs no writable volume. It omits the optional SQLite addon: direct database mode is unsupported. Connect to Cloud through its API; never mount the Cloud data directory into this container.
+Use `ghcr.io/dongdongbh/mindwtr-mcp:1.1.17`. Image tags follow the **MCP helper version**, not the desktop version. The image supports Linux amd64 and arm64, runs as a non-root user, and needs no writable volume. It omits the optional SQLite addon: direct database mode is unsupported. Connect to Cloud through its API; never mount the Cloud data directory into this container.
+
+MCP helper releases after 1.1.16 also move `ghcr.io/dongdongbh/mindwtr-mcp:latest` to the newest stable image. Pin the version tag when you need a fixed version.
 
 Set `MINDWTR_MCP_CLOUD_URL` and `MINDWTR_MCP_CLOUD_TOKEN` in the launching environment, then let your MCP client run:
 
 ```bash
 docker run --rm -i --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   -e MINDWTR_MCP_CLOUD_URL -e MINDWTR_MCP_CLOUD_TOKEN \
-  ghcr.io/dongdongbh/mindwtr-mcp:1.1.16
+  ghcr.io/dongdongbh/mindwtr-mcp:1.1.17
 ```
 
 Podman accepts the same arguments. Keep stdin open with `-i`; do not allocate a TTY (`-t`). Stdio needs no published port. Add `--write` after the image name only to enable mutations. HTTPS is the default; trusted private HTTP Cloud deployments must explicitly add `--cloud-allow-insecure-http=true`. Backend errors never switch to a local database. Local API mode retains its loopback-only URL restriction, so a separate container network cannot reach a desktop API through an arbitrary service hostname.
 
-For ToolHive on Kubernetes, start with [`docker/mcp/toolhive.yaml`](../../docker/mcp/toolhive.yaml). Install the [ToolHive operator](https://docs.stacklok.com/toolhive/guides-k8s/quickstart), create a Kubernetes Secret named `mindwtr-cloud` with a `token` entry in the same namespace, and replace the example HTTPS Cloud URL before applying the manifest. ToolHive attaches to stdio; no MCP HTTP listener is needed. Use `spec.args: ["--write"]` only when writes are intended, and allow outbound access to the Cloud endpoint in your network policy. No shared task volume is required.
+For ToolHive on Kubernetes, start with [`docker/mcp/toolhive.yaml`](../../docker/mcp/toolhive.yaml). Install the [ToolHive operator](https://docs.stacklok.com/toolhive/guides-k8s/quickstart), create a Kubernetes Secret named `mindwtr-cloud` with a `token` entry in the same namespace, and replace the example HTTPS Cloud URL before applying the manifest. ToolHive attaches to stdio; no MCP HTTP listener is needed. Use `spec.args: ["--write"]` or the environment variable `MINDWTR_MCP_WRITE=true` only when writes are intended, and allow outbound access to the Cloud endpoint in your network policy. No shared task volume is required.
 
 For direct Streamable HTTP, use a separate randomly generated `MINDWTR_MCP_HTTP_TOKEN` of at least 16 characters:
 
@@ -118,7 +131,7 @@ docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   -p 127.0.0.1:8722:8722 \
   -e MINDWTR_MCP_CLOUD_URL -e MINDWTR_MCP_CLOUD_TOKEN \
   -e MINDWTR_MCP_HTTP_TOKEN \
-  ghcr.io/dongdongbh/mindwtr-mcp:1.1.16 --http --http-host 0.0.0.0
+  ghcr.io/dongdongbh/mindwtr-mcp:1.1.17 --http --http-host 0.0.0.0
 ```
 
 Clients connect to `/mcp` with the HTTP token. The Cloud token authenticates outgoing requests; the HTTP token authenticates incoming MCP clients. Keep them distinct. Use a TLS reverse proxy for remote access. The host port above is published only on loopback.
@@ -245,6 +258,14 @@ bun run mindwtr:mcp -- --db "/path/to/mindwtr.db" --write
 
 Stop:
 - Press `Ctrl+C` in the terminal.
+
+### Logs and troubleshooting
+
+The server writes its logs to stderr and never to stdout, which carries the MCP protocol. Read them with `docker logs <container>` or `kubectl logs <pod>`. At startup it logs its version, backend, transport, whether writes are on, and for Cloud and Local API modes only the URL origin (scheme, host and port).
+
+In Cloud mode, the first successful read logs how many tasks, projects and areas the server returned. If all three are zero, the server logs a warning. Each token opens one account, and the Cloud server keeps each account's data apart. Use a token for the same account your apps sync with.
+
+Add `--debug` or set `MINDWTR_MCP_DEBUG=1` to also log each Cloud or Local API request (method, path, HTTP status or error type, duration) and each tool call (tool name, `ok` or the error code, duration). Logs never contain tokens, task text or tool arguments.
 
 ### Keep-alive behavior (why it sometimes exits)
 
@@ -527,7 +548,16 @@ Any MCP-compatible client can work as long as it can launch a **stdio** server w
   - Input: `{ id, includeDeleted? }`
 - `mindwtr_get_task`
   - Input: `{ id, includeDeleted? }`
-- `mindwtr_add_task` **(requires `--write`)**
+- `mindwtr_get_review_summary` — a weekly review digest. Read-only; works in every backend and write scope.
+  - Input: `{ limit? }` (most items per list, 1 to 1000, default 200)
+  - Returns five lists. Each list has `count` (every match) and `items` (capped by `limit`). Each item has `id`, `title` and the date that explains why it is listed.
+  - `completedThisWeek`: tasks completed since `since`, the start of this week by the app's **Week starts on** setting (the Weekly Review recap rule). Items carry `completedAt`.
+  - `overdue`: open tasks due before today (the Daily Review rule). Items carry `dueDate`.
+  - `staleWaiting`: Waiting For tasks not changed for more than 14 days (the Weekly Review stale rule). Items carry `daysStale` and `updatedAt`, the last change the rule measures from.
+  - `projectsWithoutNextAction`: active projects with no available next action and no waiting task (the Weekly Review project rule).
+  - `upcoming`: due dates and start dates from the start of today through the next 6 days (the Weekly Review calendar rule). Items carry `kind` (`due` or `start`) and `date`.
+  - Deleted tasks, projects and sections are left out. Day boundaries use the server's local time zone. Desktop Local API mode cannot read settings, so there `completedThisWeek` starts on the server's system week start (the app default) and the result has a `notes` line that says so.
+- `mindwtr_add_task` **(requires `--write` or `--write=inbox`; see [Inbox-only writes](#inbox-only-writes) for the inbox field list)**
   - Input: `{ title? | quickAdd?, status?, projectId?, sectionId?, viewSectionIds?, areaId?, dueDate?, startTime?, cancelledAt?, reviewAt?, recurrence?, contexts?, tags?, description?, priority?, energyLevel?, assignedTo?, timeEstimate?, taskMode?, relativeStartOffset?, showFutureRecurrence?, pushCount?, checklist?, textDirection?, location?, isFocusedToday?, timeSpentMinutes?, suppressMindwtrReminders?, reminderPolicy?, repeatReminderMinutes?, dueReminderLeadMinutes?, startReminderLeadMinutes?, attachments? }`
 - `mindwtr_update_task` **(requires `--write`)**
   - Input: `{ id, title?, status?, projectId?, sectionId?, viewSectionIds?, areaId?, dueDate?, startTime?, cancelledAt?, reviewAt?, recurrence?, contexts?, tags?, description?, priority?, energyLevel?, assignedTo?, timeEstimate?, taskMode?, relativeStartOffset?, showFutureRecurrence?, pushCount?, checklist?, textDirection?, location?, isFocusedToday?, timeSpentMinutes?, suppressMindwtrReminders?, reminderPolicy?, repeatReminderMinutes?, dueReminderLeadMinutes?, startReminderLeadMinutes?, order?, boardOrder?, focusOrder?, attachments? }`
@@ -536,6 +566,7 @@ Any MCP-compatible client can work as long as it can launch a **stdio** server w
   - `recurrence` accepts a recurrence object or an RFC 5545 RRULE string. Pass `null` to clear it.
   - `attachments` holds link attachments only (`{ id?, title?, uri }`, e.g. `obsidian://`, `file://` or `https://`). The list you pass is the complete set of links: links you leave out are removed, file attachments are never touched, and `null` clears every link.
   - `cancelledAt` is an ISO timestamp with timezone. Setting it closes the task as cancelled (`archived`) without counting it as completed or generating its next recurrence. Moving it to an active status or completing it clears cancellation. Update every syncing client before using cancellation; older writers can discard the marker.
+  - `waitingSince` is read-only. Mindwtr sets it to the current time when a task's status becomes `waiting`. Moving the task to another active status removes it. A completed or cancelled task keeps it, so reopening the task to `waiting` continues the same wait. Tasks read back from these tools include it.
 - `mindwtr_complete_task` **(requires `--write`)**
   - Input: `{ id }`
 - `mindwtr_reopen_task` **(requires `--write`, Local API and built-in desktop MCP)**
@@ -562,6 +593,7 @@ Any MCP-compatible client can work as long as it can launch a **stdio** server w
   - Input: `{ name, color?, icon? }`
 - `mindwtr_update_area` **(requires `--write`)**
   - Input: `{ id, name?, color?, icon? }`
+  - A name that another live area already has is refused (`validation_error`) and nothing changes. Capitals and spaces around the name do not count. Areas are never merged.
 - `mindwtr_delete_area` **(requires `--write`)**
   - Input: `{ id }`
 - `mindwtr_add_person` **(requires `--write`)**
@@ -651,7 +683,7 @@ The SQLite details below apply to direct database mode. Local API mode uses the 
 
 - The server uses **SQLite WAL mode**. Read-only tools can run while the desktop app is open.
 - Write tools fail fast on SQLite writer locks, then retry the whole Mindwtr write operation. Each retry reloads current data before applying the requested change, so a delayed MCP write does not keep working from a stale pre-lock snapshot.
-- Writes are **disabled by default**. Use `--write` to enable edits.
+- Writes are **disabled by default**. Use `--write` to enable edits, or `--write=inbox` to allow only new Inbox tasks.
 - Write operations go through the shared **@mindwtr/core** store to enforce business rules (both Bun and Node).
 - SQL is reserved for read-heavy paths (list/search) where performance matters.
 - Do not point a separate container/server deployment at the same local storage or sync data while the desktop app is also writing. That creates independent writers outside the local SQLite coordination path and is unsupported.

@@ -1,4 +1,4 @@
-import type { AiSettings, AppData, GtdSettings, SavedFilter, SettingsSyncGroup, SettingsSyncPreferences, SupportPromptSettings, TaskEditorFieldId } from './types';
+import type { AiSettings, AppData, GtdSettings, SavedFilter, SortField, SettingsSyncGroup, SettingsSyncPreferences, SupportPromptSettings, TaskEditorFieldId } from './types';
 import { mergeTaxonomyCatalog } from './taxonomy-catalog';
 import {
     AI_PROVIDER_VALUE_SET,
@@ -8,6 +8,7 @@ import {
     GTD_SYNCED_FIELD_KEYS,
     GTD_SYNCED_INBOX_PROCESSING_FIELD_KEYS,
     SETTINGS_DEFAULT_PROJECT_FLOW_MODE_VALUE_SET,
+    SETTINGS_DEFAULT_PROJECT_TASK_STATUS_VALUE_SET,
     SETTINGS_DEFAULT_TASK_AREA_MODE_VALUE_SET,
     SETTINGS_DENSITY_VALUE_SET,
     SETTINGS_FOCUS_GROUP_BY_VALUE_SET,
@@ -32,6 +33,7 @@ import { keepSavedFilters, normalizeSavedFilter, normalizeSavedFilters } from '.
 import { chooseDeterministicWinner } from './sync-signatures';
 import { DELETE_VS_LIVE_AMBIGUOUS_WINDOW_MS } from './sync-types';
 import { normalizeExternalCalendarColor } from './external-calendar-colors';
+import { FOCUS_SORT_OPTIONS } from './task-list-sort-options';
 import { AI_REQUEST_TIMEOUT_OPTIONS } from './ai-config';
 import { isDefaultTaskEditorHiddenList } from './task-editor-layout';
 import { logInfo } from './logger';
@@ -83,6 +85,7 @@ const legacySavedFilterProjection = (filter: SavedFilter, inventedAt: string | u
     const criteria = isObjectRecord(value.criteria) ? { ...value.criteria } : {};
 
     delete criteria.anyDateRange;
+    delete criteria.completedDateRange;
     delete criteria.excludedProjects;
     if (Array.isArray(criteria.timeEstimates)) {
         criteria.timeEstimates = criteria.timeEstimates.filter((estimate) => estimate !== 'none');
@@ -947,6 +950,24 @@ export const sanitizeMergedSettingsForSync = (
             }
         }
 
+        if (typeof next.gtd.focusSortBy === 'string' && !FOCUS_SORT_OPTIONS.includes(next.gtd.focusSortBy as SortField)
+            && next.gtd.focusSortBy !== localSettings.gtd?.focusSortBy) {
+            logInfo('Sync kept a Focus sort that this app version does not know', {
+                scope: 'sync',
+                context: { releaseCheck: 'v1.4.1/focus-sort-kept' },
+            });
+        }
+
+        if (next.gtd.focusSortBy !== undefined && typeof next.gtd.focusSortBy !== 'string') {
+            next.gtd = {
+                ...next.gtd,
+                focusSortBy: localSettings.gtd?.focusSortBy,
+            };
+            if (next.gtd.focusSortBy === undefined) {
+                delete next.gtd.focusSortBy;
+            }
+        }
+
         if (
             next.gtd.defaultAreaMode !== undefined
             && !setContainsValue(SETTINGS_DEFAULT_TASK_AREA_MODE_VALUE_SET, next.gtd.defaultAreaMode)
@@ -1015,6 +1036,19 @@ export const sanitizeMergedSettingsForSync = (
             };
             if (next.gtd.defaultProjectFlowMode === undefined) {
                 delete next.gtd.defaultProjectFlowMode;
+            }
+        }
+
+        if (
+            next.gtd.defaultProjectTaskStatus !== undefined
+            && !setContainsValue(SETTINGS_DEFAULT_PROJECT_TASK_STATUS_VALUE_SET, next.gtd.defaultProjectTaskStatus)
+        ) {
+            next.gtd = {
+                ...next.gtd,
+                defaultProjectTaskStatus: localSettings.gtd?.defaultProjectTaskStatus,
+            };
+            if (next.gtd.defaultProjectTaskStatus === undefined) {
+                delete next.gtd.defaultProjectTaskStatus;
             }
         }
     }
@@ -1171,6 +1205,20 @@ export const mergeSettingsForSync = (
                     context: { releaseCheck: 'v1.3.0/task-editor-upgrade-sync', reason },
                 });
             }
+        }
+        const localGroupBy = localValue.gtd?.focusGroupBy;
+        const incomingGroupBy = incomingValue.gtd?.focusGroupBy;
+        const localKnowsMatrix = localValue.features?.matrix !== undefined;
+        const incomingKnowsMatrix = incomingValue.features?.matrix !== undefined;
+        const matrixSide = localGroupBy === 'matrix' && localKnowsMatrix && !incomingKnowsMatrix
+            ? 'local'
+            : incomingGroupBy === 'matrix' && incomingKnowsMatrix && !localKnowsMatrix ? 'incoming' : null;
+        if (localSettings.syncPreferences?.gtd !== false && matrixSide && mergedGtd.focusGroupBy !== 'matrix') {
+            mergedGtd.focusGroupBy = 'matrix';
+            logInfo('Focus matrix grouping kept over a settings write from an older app version', {
+                scope: 'sync',
+                context: { releaseCheck: 'v1.4.1/focus-matrix-old-client', side: matrixSide },
+            });
         }
         const mergedInboxProcessing = mergeRecordFields(
             (localValue.gtd?.inboxProcessing ?? {}) as Record<string, unknown>,

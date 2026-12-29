@@ -30,6 +30,7 @@ export type CloudFailureContext = {
 
 
     failureErrno?: string;
+    reason?: string;
     requestId?: string;
 };
 
@@ -44,6 +45,7 @@ export const CLOUD_LOG_MESSAGES = [
     'Cloud task Focus write policy applied',
     'Cloud task reopened archived project',
     'Cloud search tolerated malformed assignee text',
+    'Cloud skipped an empty write',
     'Failed to clone cloud app data cache entry',
     'Failed to start server',
     'Legacy Cloud attachment data repaired',
@@ -55,6 +57,7 @@ export const CLOUD_LOG_MESSAGES = [
     'Stored cloud data failed validation',
     'Stored cloud data failed validation before attachment GC',
     'cloud data directory is not writable',
+    'cloud data directory identity',
     'cloud data directory ready',
     'cloud server listening',
     'failed to prune some orphaned calendar feed sidecars',
@@ -70,7 +73,9 @@ export const CLOUD_LOG_MESSAGES = [
 
 type CloudLogMessage = typeof CLOUD_LOG_MESSAGES[number];
 type CloudOperationalLogContext = Partial<Record<
+    | 'accounts'
     | 'allowedTokens'
+    | 'birthTime'
     | 'bodyKind'
     | 'bytes'
     | 'count'

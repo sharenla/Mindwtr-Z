@@ -29,6 +29,7 @@ import {
 
 const coreMocks = vi.hoisted(() => ({
     computeSha256Hex: vi.fn(),
+    validateAttachmentForUpload: vi.fn(),
     webdavFileExists: vi.fn(),
     webdavHeadFile: vi.fn(),
     webdavMakeDirectory: vi.fn(),
@@ -94,6 +95,7 @@ const installerMocks = vi.hoisted(() => ({
 vi.mock('@mindwtr/core', async (importOriginal) => {
     const actual = await importOriginal<typeof import('@mindwtr/core')>();
     coreMocks.computeSha256Hex.mockImplementation(actual.computeSha256Hex);
+    coreMocks.validateAttachmentForUpload.mockImplementation(actual.validateAttachmentForUpload);
     return {
         ...actual,
 
@@ -101,6 +103,7 @@ vi.mock('@mindwtr/core', async (importOriginal) => {
         MAX_DOWNLOAD_BYTES: 16,
         MAX_FILE_SYNC_BUFFERED_PLAINTEXT_BYTES: 15,
         computeSha256Hex: coreMocks.computeSha256Hex,
+        validateAttachmentForUpload: coreMocks.validateAttachmentForUpload,
         webdavFileExists: coreMocks.webdavFileExists,
         webdavHeadFile: coreMocks.webdavHeadFile,
         webdavMakeDirectory: coreMocks.webdavMakeDirectory,
@@ -283,6 +286,7 @@ describe('desktop sync attachment backends', () => {
         backend: DownloadBackend,
         appData: AppData,
         deps: AttachmentBackendDeps,
+        helpers?: ReturnType<typeof activationHelpers>,
     ): Promise<AppData | false | null> => {
         switch (backend) {
             case 'webdav':
@@ -291,6 +295,7 @@ describe('desktop sync attachment backends', () => {
                     { url: 'https://dav.example/mindwtr', username: 'alice' },
                     'https://dav.example/mindwtr',
                     deps,
+                    helpers,
                 );
             case 'cloud':
                 return syncCloudAttachments(
@@ -298,15 +303,57 @@ describe('desktop sync attachment backends', () => {
                     { url: 'https://cloud.example/v1/data', token: 'token' },
                     'https://cloud.example/v1',
                     deps,
+                    helpers,
                 );
             case 'dropbox':
-                return syncDropboxAttachments(appData, async () => 'dropbox-token', deps);
+                return syncDropboxAttachments(appData, async () => 'dropbox-token', deps, helpers);
             case 'cloudkit':
-                return syncCloudKitAttachments(appData, deps);
+                return syncCloudKitAttachments(appData, deps, helpers);
             case 'file':
-                return syncFileAttachments(appData, '/sync-root', deps);
+                return syncFileAttachments(appData, '/sync-root', deps, helpers);
         }
     };
+
+    it.each<DownloadBackend>(['webdav', 'cloud', 'dropbox', 'cloudkit', 'file'])(
+        'lets a %s activation probe recheck an attachment held on this device without counting its own validation refusals',
+        async (backend) => {
+            const { validateAttachmentForUpload: realValidation } = await vi.importActual<typeof import('@mindwtr/core')>('@mindwtr/core');
+            coreMocks.validateAttachmentForUpload.mockResolvedValue({ valid: false, error: 'file_too_large' });
+            try {
+                const logSyncWarning = vi.fn();
+                const deps: AttachmentBackendDeps = {
+                    getTauriFetch: async () => vi.fn(async () => errorResponse(503, 'Unavailable')) as unknown as typeof fetch,
+                    isTauriRuntimeEnv: () => true,
+                    logSyncInfo: vi.fn(),
+                    logSyncWarning,
+                    resolveWebdavPassword: vi.fn(async () => 'secret'),
+                };
+                const appData = createCandidateAttachmentData();
+                appData.tasks[0].attachments![0].cloudKey = undefined;
+                fsMocks.exists.mockResolvedValue(true);
+                fsMocks.readFile.mockResolvedValue(new Uint8Array([1, 2, 3]));
+                const terminalLogs = () => JSON.stringify(logSyncWarning.mock.calls)
+                    .split('v1.4.0/attachment-upload-refused-terminal').length - 1;
+
+                for (let cycle = 0; cycle < 3; cycle += 1) await runDownload(backend, appData, deps);
+                expect(coreMocks.validateAttachmentForUpload).toHaveBeenCalledTimes(3);
+                expect(terminalLogs()).toBe(1);
+                const warningsBeforeProbes = logSyncWarning.mock.calls.length;
+
+                for (let probe = 0; probe < 3; probe += 1) {
+                    await runDownload(backend, appData, deps, activationHelpers());
+                }
+                expect(coreMocks.validateAttachmentForUpload).toHaveBeenCalledTimes(6);
+                expect(logSyncWarning.mock.calls.slice(warningsBeforeProbes)).toEqual([]);
+                expect(appData.tasks[0].attachments?.[0]?.localStatus).toBe('available');
+
+                await runDownload(backend, appData, deps);
+                expect(coreMocks.validateAttachmentForUpload).toHaveBeenCalledTimes(6);
+            } finally {
+                coreMocks.validateAttachmentForUpload.mockImplementation(realValidation);
+            }
+        },
+    );
 
     it.each<DownloadBackend>(['cloud', 'dropbox', 'cloudkit'])(
         'asks %s nothing on the next pass for a file that answered not-found, until its backoff ends',
@@ -335,6 +382,70 @@ describe('desktop sync attachment backends', () => {
             await runDownload(backend, appData, deps);
 
             expect(asked()).toBe(first);
+        },
+    );
+
+    const failingDownload = (backend: DownloadBackend) => {
+        const fetcher = vi.fn(async () => errorResponse(403, 'Forbidden'));
+        const logSyncInfo = vi.fn();
+        const deps: AttachmentBackendDeps = {
+            getTauriFetch: async () => fetcher as unknown as typeof fetch,
+            isTauriRuntimeEnv: () => true,
+            logSyncInfo,
+            logSyncWarning: vi.fn(),
+            resolveWebdavPassword: vi.fn(async () => 'secret'),
+        };
+        dropboxMocks.downloadDropboxFile.mockRejectedValue(Object.assign(new Error('forbidden'), { status: 403 }));
+        cloudKitMocks.fetchCloudKitAttachmentAsset.mockRejectedValue(new Error('asset fetch failed'));
+        syncFsMocks.exists.mockResolvedValue(true);
+        fsMocks.readFile.mockRejectedValue(new Error('sync folder read failed'));
+        const asked = () => {
+            if (backend === 'cloud') {
+                return fetcher.mock.calls.filter((call) => String((call as unknown[])[0]).endsWith('attachments/attachment-1.txt')).length;
+            }
+            if (backend === 'dropbox') return dropboxMocks.downloadDropboxFile.mock.calls.length;
+            if (backend === 'file') return fsMocks.readFile.mock.calls.length;
+            return cloudKitMocks.fetchCloudKitAttachmentAsset.mock.calls.length;
+        };
+        return { deps, asked, logSyncInfo };
+    };
+
+    it.each<DownloadBackend>(['cloud', 'dropbox', 'cloudkit', 'file'])(
+        'asks %s nothing on the next pass for a file whose download failed, until its backoff ends',
+        async (backend) => {
+            vi.useFakeTimers({ toFake: ['Date'] });
+            vi.setSystemTime(new Date('2026-12-18T12:00:00.000Z'));
+            const { deps, asked, logSyncInfo } = failingDownload(backend);
+            const appData = createDownloadData(backend);
+
+            await runDownload(backend, appData, deps);
+            const first = asked();
+            expect(first).toBeGreaterThan(0);
+            expect(logSyncInfo).toHaveBeenCalledWith('Attachment download paused after an error', {
+                releaseCheck: 'v1.4.1/desktop-download-error-backoff',
+                backend,
+            });
+            await runDownload(backend, appData, deps);
+            await runDownload(backend, appData, deps);
+            expect(asked()).toBe(first);
+
+            vi.setSystemTime(new Date('2026-12-18T12:02:01.000Z'));
+            await runDownload(backend, appData, deps);
+            expect(asked()).toBeGreaterThan(first);
+        },
+    );
+
+    it.each<DownloadBackend>(['cloud', 'dropbox', 'cloudkit', 'file'])(
+        'never lets a failed %s download in an activation probe set the backoff',
+        async (backend) => {
+            const { deps, asked } = failingDownload(backend);
+            const appData = createDownloadData(backend);
+
+            await runDownload(backend, appData, deps, activationHelpers());
+            const first = asked();
+            expect(first).toBeGreaterThan(0);
+            await runDownload(backend, appData, deps);
+            expect(asked()).toBeGreaterThan(first);
         },
     );
 
@@ -2818,7 +2929,7 @@ describe('desktop sync attachment backends', () => {
         });
     });
 
-    it('uploads local attachments to CloudKit and flushes CloudKit pending deletes', async () => {
+    it('uploads local attachments to CloudKit and leaves pending deletes to the cleanup step', async () => {
         const bytes = new Uint8Array([1, 2, 3]);
         const logSyncWarning = vi.fn();
         const appData: AppData = {
@@ -2847,14 +2958,7 @@ describe('desktop sync attachment backends', () => {
             projects: [],
             sections: [],
             areas: [],
-            settings: {
-                attachments: {
-                    pendingRemoteDeletes: [
-                        { cloudKey: 'cloudkit:old-attachment' },
-                        { cloudKey: 'attachments/legacy-file.jpg' },
-                    ],
-                },
-            },
+            settings: { attachments: { pendingRemoteDeletes: [{ cloudKey: 'cloudkit:old-attachment' }] } },
         };
         const deps: AttachmentBackendDeps = {
             getTauriFetch: vi.fn(),
@@ -2869,7 +2973,6 @@ describe('desktop sync attachment backends', () => {
         fsMocks.mkdir.mockResolvedValue(undefined);
         fsMocks.exists.mockResolvedValue(true);
         fsMocks.readFile.mockResolvedValue(bytes);
-        cloudKitMocks.deleteCloudKitAttachmentAssets.mockResolvedValue(undefined);
         cloudKitMocks.saveCloudKitAttachmentAsset.mockResolvedValue({
             recordName: 'attachment-1',
             attachmentId: 'attachment-1',
@@ -2883,7 +2986,7 @@ describe('desktop sync attachment backends', () => {
         const result = expectFoldedData(await syncCloudKitAttachments(appData, deps));
 
         const attachment = result.tasks[0].attachments?.[0];
-        expect(cloudKitMocks.deleteCloudKitAttachmentAssets).toHaveBeenCalledWith(['old-attachment']);
+        expect(cloudKitMocks.deleteCloudKitAttachmentAssets).not.toHaveBeenCalled();
         expect(cloudKitMocks.saveCloudKitAttachmentAsset).toHaveBeenCalledWith(
             'attachment-1',
             expect.stringMatching(/^\/app-data\/mindwtr\/attachments\/\.upload-attachment-1-/),
@@ -2902,11 +3005,7 @@ describe('desktop sync attachment backends', () => {
         expect(attachment?.cloudKey).toBe('cloudkit:attachment-1');
         expect(attachment?.localStatus).toBe('available');
         expect(attachment?.size).toBe(3);
-        expect(result.settings.attachments?.pendingRemoteDeletes).toEqual([
-            { cloudKey: 'attachments/legacy-file.jpg' },
-        ]);
-
-        expect(appData.settings.attachments?.pendingRemoteDeletes).toHaveLength(2);
+        expect(result.settings).toBe(appData.settings);
         expect(appData.tasks[0].attachments?.[0]?.cloudKey).toBeUndefined();
         expect(logSyncWarning).not.toHaveBeenCalled();
     });
@@ -2937,8 +3036,7 @@ describe('desktop sync attachment backends', () => {
             fsMocks.stat.mockResolvedValue({ mtime: new Date(1000), size: 3 });
             syncFsMocks.exists.mockResolvedValue(false);
             coreMocks.webdavFileExists.mockResolvedValue(false);
-            cloudKitMocks.deleteCloudKitAttachmentAssets.mockResolvedValue(undefined);
-            cloudKitMocks.saveCloudKitAttachmentAsset.mockResolvedValue({
+                cloudKitMocks.saveCloudKitAttachmentAsset.mockResolvedValue({
                 recordName: 'attachment-1',
                 attachmentId: 'attachment-1',
                 ownerType: 'task',
@@ -3002,13 +3100,13 @@ describe('desktop sync attachment backends', () => {
             expect(appData.tasks[0].attachments?.[0]?.cloudKey).toBeUndefined();
         });
 
-        it('cloudkit, including the pending-remote-delete flush', async () => {
+        it('cloudkit, without touching pending remote deletes', async () => {
             const appData = frozenData();
             const result = expectFoldedData(await syncCloudKitAttachments(appData, frozenDeps(), postMergeHelpers()));
             expect(result.tasks[0].attachments?.[0]?.cloudKey).toBe('cloudkit:attachment-1');
-            expect(result.settings.attachments?.pendingRemoteDeletes).toEqual([]);
+            expect(cloudKitMocks.deleteCloudKitAttachmentAssets).not.toHaveBeenCalled();
+            expect(result.settings).toBe(appData.settings);
             expect(appData.tasks[0].attachments?.[0]?.cloudKey).toBeUndefined();
-            expect(appData.settings.attachments?.pendingRemoteDeletes).toHaveLength(1);
         });
     });
 

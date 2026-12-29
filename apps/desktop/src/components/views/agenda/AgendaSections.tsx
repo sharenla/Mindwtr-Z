@@ -47,6 +47,7 @@ export function AgendaCollapsibleSection({
                     onClick={onToggle}
                     aria-expanded={expanded}
                     aria-controls={controlsId}
+                    data-fold-toggle={controlsId}
                     className="z-dashboard__section-toggle"
                 >
                     <span className="z-dashboard__icon"><Icon aria-hidden="true" /></span>
@@ -55,7 +56,7 @@ export function AgendaCollapsibleSection({
                     <ChevronDown className="z-dashboard__chevron" aria-hidden="true" />
                 </button>
             </h3>
-            {expanded ? <div id={controlsId}>{children}</div> : null}
+            {expanded ? <div id={controlsId} data-fold-member={controlsId}>{children}</div> : null}
         </section>
     );
 }
@@ -83,7 +84,7 @@ export function AgendaDaySection({ addLabel, children, count, emptyText, icon: I
                 <Plus aria-hidden="true" />
                 {addLabel}
             </button>
-            {count > 0 ? children : <p className="z-dashboard__empty">{emptyText}</p>}
+            {count > 0 || children ? children : <p className="z-dashboard__empty">{emptyText}</p>}
         </section>
     );
 }

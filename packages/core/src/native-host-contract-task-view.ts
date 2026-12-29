@@ -82,12 +82,14 @@ type TaskViewDeps = {
     readiness: () => NativeHostResult<null>;
     save: () => Promise<NativeHostResult<null>>;
     t: () => (key: string) => string;
+    plainT: () => (key: string) => string;
     dateFormatting: () => DateFormattingConfig;
     revision: () => string;
+    language: () => string;
 
     isReadOnly: (task: Task) => boolean;
 
-    readDraft: (value: unknown) => TaskDraft | null;
+    readDraft: (value: unknown, source?: Task) => TaskDraft | null;
 };
 
 const CHECKLIST_LIMIT = 1_000;
@@ -170,7 +172,7 @@ export function createTaskViewMethods(deps: TaskViewDeps) {
             || typeof input.taskRevision !== 'string' || !input.taskRevision || input.taskRevision.length > 200) {
             return fail('INVALID_INPUT', 'A bounded task, revision, draft, and checklist are required');
         }
-        const draft = deps.readDraft(input.draft);
+        const draft = deps.readDraft(input.draft, useTaskStore.getState()._tasksById.get(input.id));
         const checklist = readChecklist(input.checklist, true);
         if (!draft || !checklist) return fail('INVALID_INPUT', 'A whole draft and checklist are required');
         const task = useTaskStore.getState()._tasksById.get(input.id);
@@ -192,7 +194,7 @@ export function createTaskViewMethods(deps: TaskViewDeps) {
             const notSet = t('common.notSet');
             const flags = resolveFeatureFlags(state.settings);
             const content = buildTaskShare({ task, mergedTask: shown, rawTitle: draft.title,
-                prioritiesEnabled: flags.priorities, timeEstimatesEnabled: flags.timeEstimates, t,
+                prioritiesEnabled: flags.priorities, timeEstimatesEnabled: flags.timeEstimates, t: deps.plainT(),
                 formatDate: (value) => formatTaskEditorDate(value, format, notSet),
                 formatDueDate: (value) => formatTaskEditorDate(value, format, notSet, { due: true }),
                 formatTimeEstimateLabel: (value) => formatTimeEstimateLabel(value, { t }),
@@ -224,7 +226,7 @@ export function createTaskViewMethods(deps: TaskViewDeps) {
             if (!ready.ok) return ready;
             if (!isRecord(input) || !isNativeJsonWithinBytes(input)) return fail('INVALID_INPUT', 'A bounded task view request is required');
             const window = { offset: input.offset ?? 0, limit: input.limit ?? NATIVE_HOST_MAX_WINDOW, revision: input.revision };
-            const draftInput = input.draft === undefined ? undefined : deps.readDraft(input.draft);
+            const draftInput = input.draft === undefined ? undefined : deps.readDraft(input.draft, useTaskStore.getState()._tasksById.get(input.id));
             const checklistInput = input.checklist === undefined ? undefined : readChecklist(input.checklist, true);
             const attachmentsInput = input.attachments === undefined ? undefined : readNativeAttachments(input.attachments);
             if (!isPaging(window) || draftInput === null || checklistInput === null || attachmentsInput === null) {
@@ -249,7 +251,7 @@ export function createTaskViewMethods(deps: TaskViewDeps) {
             const attachments = (readOnly ? attachmentsBase : attachmentsInput ?? attachmentsBase)
                 .filter((attachment) => !attachment.deletedAt);
             const flags = resolveFeatureFlags(state.settings);
-            const { showStatusField } = getTaskEditorFieldLayout({
+            const { showStatusField, sections: editorSections } = getTaskEditorFieldLayout({
                 task,
                 draft,
                 checklist,
@@ -276,18 +278,20 @@ export function createTaskViewMethods(deps: TaskViewDeps) {
                 prioritiesEnabled: flags.priorities,
                 timeEstimatesEnabled: flags.timeEstimates,
                 showStatusField,
+                showChecklistField: Object.values(editorSections).some((fields) => fields.includes('checklist')),
                 readOnly,
                 t,
                 formatDate: (value) => formatTaskEditorDate(value, format, notSet),
                 formatDueDate: (value) => formatTaskEditorDate(value, format, notSet, { due: true }),
                 formatTimeEstimateLabel: (value) => formatTimeEstimateLabel(value, { t }),
                 now,
+                language: deps.language(),
             });
             const revision = `${deps.revision()}:${paramsKey(readOnly ? null : [draft, checklist ?? null, attachmentsInput ?? null])}`;
             if (window.revision !== undefined && window.revision !== revision) {
                 return fail('STALE_REVISION', 'The task or the draft changed; read the view again from offset zero');
             }
-            const lookup = createMarkdownLinkLookup(state._allTasks, state._allProjects);
+            const lookup = createMarkdownLinkLookup(state._allTasks, state._allProjects, attachments);
             return {
                 ok: true,
                 value: {
@@ -425,7 +429,7 @@ export function createTaskViewMethods(deps: TaskViewDeps) {
             const ready = deps.readiness();
             if (!ready.ok) return ready;
             if (!isRecord(input) || !isNativeJsonWithinBytes(input)) return fail('INVALID_INPUT', 'A bounded checklist edit is required');
-            const draft = deps.readDraft(input.draft);
+            const draft = deps.readDraft(input.draft, useTaskStore.getState()._tasksById.get(input.id));
             const checklist = readChecklist(input.checklist, true);
             const edit = checklist && input.edit !== undefined ? readEdit(input.edit, checklist.length) : undefined;
             if (!draft || !checklist || edit === null) {

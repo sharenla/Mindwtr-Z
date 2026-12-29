@@ -22,6 +22,7 @@ import {
     planFocusFilterDelete,
     planFocusFilterSave,
     planFocusGroupChange,
+    planFocusSortChange,
     reconcileFocusReorderOrder,
     type FocusControlEdit,
     type FocusControlsModel,
@@ -61,6 +62,9 @@ type Translate = (key: string) => string;
 const writeLog: unknown[] = [];
 
 export const focusControlsWrites = (): unknown[] => writeLog;
+export const syncFocusSort = (sortBy: SortField): void => useTaskStore.setState((state) => ({
+    settings: { ...state.settings, gtd: { ...(state.settings.gtd ?? {}), focusSortBy: sortBy } },
+}));
 let knownIds = new Set<string>();
 const normalize = (value: unknown): unknown => JSON.parse(JSON.stringify(value, (_key, entry) => (
     entry === undefined ? '<undefined>' : entry
@@ -304,8 +308,8 @@ export function createCoreFocusDriver(t: Translate, now: () => Date) {
                 },
             },
             view: {
-                sort: getFocusSortOptions(current.prioritiesEnabled).map((value) => ({ label: getFocusSortByLabel(value, t), selected: perspective.effectiveSortBy === value })),
-                group: getFocusGroupByOptions(current.prioritiesEnabled).map((value) => ({ label: getFocusGroupByLabel(value, t), selected: perspective.effectiveGroupBy === value })),
+                sort: getFocusSortOptions(current.prioritiesEnabled, current.options.visibility.energyLevel).map((value) => ({ label: getFocusSortByLabel(value, t), selected: perspective.effectiveSortBy === value })),
+                group: getFocusGroupByOptions(current.prioritiesEnabled, false, current.options.visibility.energyLevel).map((value) => ({ label: getFocusGroupByLabel(value, t), selected: perspective.effectiveGroupBy === value })),
                 details: { label: tf('list.showDetails', 'Show details'), selected: false },
             },
             reorderToggle: current.canReorder ? tf('projects.reorderTasks', 'Reorder') : null,
@@ -343,9 +347,17 @@ export function createCoreFocusDriver(t: Translate, now: () => Date) {
             case 'all':
                 edit(current, { type: 'filter', edit: { type: 'clear' } });
                 break;
-            case 'sort':
-                edit(current, { type: 'sort', sortBy: args[0] as SortField });
+            case 'sort': {
+                const plan = planFocusSortChange(args[0] as SortField, {
+                    effectiveSortBy: current.perspective.effectiveSortBy,
+                    hasActiveSavedFilter: current.filter.activeSavedFilter !== null,
+                    settings: settings(),
+                });
+                if (!plan) break;
+                state = { ...current.filter.state, savedFilterId: null, sortBy: plan.sortBy };
+                await useTaskStore.getState().updateSettings(plan.settingsUpdate);
                 break;
+            }
             case 'group': {
                 const plan = planFocusGroupChange(args[0] as FocusGroupBy, {
                     effectiveGroupBy: current.perspective.effectiveGroupBy,
@@ -569,7 +581,7 @@ export function createContractFocusDriver(host: Host, t: Translate) {
                 read(controls.savedFilters!.chips.items.find((chip) => chip.id === args[0])!.edit);
                 break;
             case 'sort':
-                read(controls.view.sort.options.find((option) => option.value === args[0])!.edit);
+                state = unwrap(await host.setFocusSortBy({ ...commandInput(), sortBy: args[0] as SortField })).controls;
                 break;
             case 'group':
                 state = unwrap(await host.setFocusGroupBy({ ...commandInput(), groupBy: args[0] as FocusGroupBy })).controls;

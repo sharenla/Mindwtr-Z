@@ -19,7 +19,7 @@ import { listViewSectionsSchema, viewSectionIdsSchema } from './view-sections.js
 import { createCloudService } from './cloud-service.js';
 import { createLocalApiService, localApiIdempotencyKeySchema, localApiTaskVersionSchema, validateLocalApiUrl, type LocalApiTask } from './local-api-service.js';
 import { getMindwtrToolErrorCode, ReadOnlyError, ValidationError } from './errors.js';
-import { parseArgs, parseBooleanFlag, readStringFlag, type FlagEnv, type FlagMap } from './flags.js';
+import { parseArgs, parseBooleanFlag, readStringFlag, type FlagEnv, type FlagMap, type FlagValue } from './flags.js';
 import {
   createMindwtrHttpServer,
   resolveHttpConfig,
@@ -48,7 +48,7 @@ import {
   normalizeOptionalTaskTokens,
   taskRecurrenceInputSchema,
 } from './input-validation.js';
-import { createService, type MindwtrService } from './service.js';
+import { createService, type BackendOptionalTool, type MindwtrService } from './service.js';
 import type {
   AddTaskInput,
   TaskGeneratedCreateFields,
@@ -57,6 +57,7 @@ import type {
   UpdateTaskInput,
 } from './queries.js';
 import { linkAttachmentsCreateSchema, linkAttachmentsUpdateSchema } from './link-attachments.js';
+import { buildReviewSummary } from './review-summary.js';
 import { buildTaskCreateFieldsShape, buildTaskUpdateFieldsShape, nullableOptional } from './task-field-schemas.js';
 
 export { parseArgs, parseBooleanFlag } from './flags.js';
@@ -75,7 +76,7 @@ const resolvePackageVersion = (): string => {
   return '0.0.0';
 };
 
-type LogLevel = 'info' | 'warn' | 'error';
+type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 type LogEntry = {
   ts: string;
   level: LogLevel;
@@ -115,22 +116,78 @@ export const logError = (message: string, error?: unknown) => {
   });
 };
 
-const logInfo = (message: string, context?: Record<string, unknown>) => {
+const writeMcpLog = (level: LogLevel, message: string, context?: Record<string, unknown>) => {
   writeLog({
     ts: new Date().toISOString(),
-    level: 'info',
+    level,
     scope: 'mcp',
     message,
     context,
   });
 };
 
+const logInfo = (message: string, context?: Record<string, unknown>) => writeMcpLog('info', message, context);
+const logWarn = (message: string, context?: Record<string, unknown>) => writeMcpLog('warn', message, context);
+const logDebug = (message: string, context?: Record<string, unknown>) => writeMcpLog('debug', message, context);
+
+const describeErrorKind = (error: unknown): string => {
+  const { code } = Object(error) as { code?: unknown };
+  if (typeof code === 'string' && /^[A-Z][A-Z0-9_]+$/.test(code)) return code;
+  const text = error instanceof Error ? error.message : String(error);
+  return /\bSQLITE_[A-Z_]+/.exec(text)?.[0] ?? (error instanceof Error ? error.name : 'unknown');
+};
+
+const logErrorKind = (message: string, error: unknown) => writeMcpLog('error', message, { error: describeErrorKind(error) });
+
+const withoutRowIds = (context: Record<string, unknown> = {}): Record<string, unknown> => (
+  Object.fromEntries(Object.entries(context).filter(([name]) => name !== 'id' && !name.endsWith('Id')))
+);
+
+const elapsedMs = (startedAt: number): number => Math.round(performance.now() - startedAt);
+
+const requestPath = (input: Parameters<typeof fetch>[0]): string => {
+  const raw = input instanceof Request ? input.url : String(input);
+  try {
+    return new URL(raw).pathname.replace(/\/(tasks|projects|sections|areas|people)\/[^/]+(\/[a-z]+)?$/, '/$1/:id$2');
+  } catch {
+    return 'invalid-url';
+  }
+};
+
+const createRequestLoggingFetch = (fetcher: typeof fetch = fetch): typeof fetch => {
+  const loggingFetch = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+    const path = requestPath(input);
+    const startedAt = performance.now();
+    try {
+      const response = await fetcher(input, init);
+      logDebug('Backend request', { method, path, status: response.status, durationMs: elapsedMs(startedAt) });
+      return response;
+    } catch (error) {
+      logDebug('Backend request', {
+        method,
+        path,
+        failure: error instanceof Error ? error.name : 'unknown',
+        durationMs: elapsedMs(startedAt),
+      });
+      throw error;
+    }
+  };
+  return loggingFetch as typeof fetch;
+};
+
+type ToolCallLogger = (tool: string, outcome: string, durationMs: number) => void;
+
+const logToolCall: ToolCallLogger = (tool, outcome, durationMs) => {
+  logDebug('Tool call', { tool, outcome, durationMs });
+};
+
 const installCoreLoggerBridge = () => {
   let forwardingProofWritten = false;
   setLogger((event: LogPayload) => {
     const context = sanitizeLogContext({
-      ...event.context,
-      ...(event.error !== undefined ? { error: event.error } : {}),
+      ...withoutRowIds(event.context),
+      ...(event.error !== undefined ? { error: describeErrorKind(event.error) } : {}),
     });
     writeLog({
       ts: new Date().toISOString(),
@@ -169,36 +226,62 @@ const createMcpErrorResponse = (error: unknown): McpToolResponse => {
   };
 };
 
-const withMcpErrorHandling = <TInput>(
+const createToolErrorHandling = (onToolCall?: ToolCallLogger) => <TInput>(
   scope: string,
   handler: (input: TInput) => Promise<McpToolResponse>,
 ) => async (input: TInput): Promise<McpToolResponse> => {
+  const startedAt = performance.now();
   try {
-    return await handler(input);
+    const response = await handler(input);
+    onToolCall?.(scope, 'ok', elapsedMs(startedAt));
+    return response;
   } catch (error) {
-    logError(`Tool execution failed: ${scope}`, error);
+    const code = getMindwtrToolErrorCode(error);
+    writeMcpLog('error', `Tool execution failed: ${scope}`, {
+      code,
+      ...(code === 'internal_error' ? { error: describeErrorKind(error) } : {}),
+    });
+    onToolCall?.(scope, code, elapsedMs(startedAt));
     return createMcpErrorResponse(error);
   }
 };
 
-export const resolveServerModeFlags = (flags: FlagMap) => {
-  const allowWrite = parseBooleanFlag(flags.write, 'write') ?? false;
+const INBOX_WRITE_SCOPE = 'inbox';
+
+const isInboxWriteScope = (value: FlagValue | undefined): boolean => (
+  typeof value === 'string' && value.trim().toLowerCase() === INBOX_WRITE_SCOPE
+);
+
+export const resolveServerModeFlags = (flags: FlagMap, env: FlagEnv = process.env) => {
+  const writeValue = flags.write !== undefined ? flags.write : env.MINDWTR_MCP_WRITE;
+  const writeFlagName = flags.write !== undefined ? 'write' : 'write/MINDWTR_MCP_WRITE';
+  const inboxScope = isInboxWriteScope(writeValue);
+  const allowWrite = !inboxScope && (parseBooleanFlag(writeValue, writeFlagName) ?? false);
   const explicitReadonly = parseBooleanFlag(flags.readonly, 'readonly');
   const keepAlive = !(
     (parseBooleanFlag(flags.nowait, 'nowait') ?? false)
     || (parseBooleanFlag(flags.noWait, 'nowait') ?? false)
   );
+  const readonly = explicitReadonly === true || !(allowWrite || inboxScope);
   return {
     allowWrite,
-    readonly: explicitReadonly ?? !allowWrite,
+    readonly,
+    ...(inboxScope && !readonly ? { inboxOnly: true } : {}),
     keepAlive,
   };
 };
+
+export const resolveDebugMode = (flags: FlagMap, env: FlagEnv = process.env): boolean => (
+  flags.debug !== undefined
+    ? parseBooleanFlag(flags.debug, 'debug')
+    : parseBooleanFlag(env.MINDWTR_MCP_DEBUG, 'debug/MINDWTR_MCP_DEBUG')
+) ?? false;
 
 type LocalServerConfig = {
   backend: 'local';
   dbPath?: string;
   readonly: boolean;
+  inboxOnly?: boolean;
   keepAlive: boolean;
   http?: HttpServerConfig;
 };
@@ -209,6 +292,7 @@ type CloudServerConfig = {
   cloudToken: string;
   allowInsecureHttp: boolean;
   readonly: boolean;
+  inboxOnly?: boolean;
   keepAlive: boolean;
   http?: HttpServerConfig;
 };
@@ -218,17 +302,42 @@ type LocalApiServerConfig = {
   apiUrl: string;
   apiToken: string;
   readonly: boolean;
+  inboxOnly?: boolean;
   keepAlive: boolean;
   http?: HttpServerConfig;
 };
 
 export type ServerConfig = LocalServerConfig | CloudServerConfig | LocalApiServerConfig;
 
+const backendOrigin = (config: ServerConfig): string | undefined => {
+  const url = config.backend === 'cloud' ? config.cloudUrl : config.backend === 'api' ? config.apiUrl : undefined;
+  if (url === undefined) return undefined;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return 'invalid-url';
+  }
+};
+
+export const logServerStartup = (config: ServerConfig, debug: boolean) => {
+  const origin = backendOrigin(config);
+  logInfo('MCP server starting', {
+    version: resolvePackageVersion(),
+    backend: config.backend === 'local' ? 'sqlite' : config.backend === 'api' ? 'local-api' : 'cloud',
+    transport: config.http ? 'http' : 'stdio',
+    write: !config.readonly,
+    ...(config.inboxOnly ? { writeScope: INBOX_WRITE_SCOPE, releaseCheck: 'v1.4.1/mcp-inbox-write-scope' } : {}),
+    debug,
+    ...(origin ? { origin } : {}),
+  });
+};
+
 export const resolveServerConfig = (
   flags: FlagMap,
   env: FlagEnv = process.env,
 ): ServerConfig => {
-  const { readonly, keepAlive } = resolveServerModeFlags(flags);
+  const { readonly, inboxOnly, keepAlive } = resolveServerModeFlags(flags, env);
+  const writeScope = inboxOnly ? { inboxOnly } : {};
   const cloudUrl = readStringFlag(flags, 'cloud-url', 'cloudUrl') ?? env.MINDWTR_MCP_CLOUD_URL;
   const cloudToken = readStringFlag(flags, 'cloud-token', 'cloudToken') ?? env.MINDWTR_MCP_CLOUD_TOKEN;
   const http = resolveHttpConfig(flags, env);
@@ -247,6 +356,7 @@ export const resolveServerConfig = (
       apiUrl: validateLocalApiUrl(apiUrl),
       apiToken,
       readonly,
+      ...writeScope,
       keepAlive,
       ...(http ? { http } : {}),
     };
@@ -266,6 +376,7 @@ export const resolveServerConfig = (
         'cloud-allow-insecure-http'
       ) ?? false,
       readonly,
+      ...writeScope,
       keepAlive,
       ...(http ? { http } : {}),
     };
@@ -275,6 +386,7 @@ export const resolveServerConfig = (
     backend: 'local',
     dbPath: readStringFlag(flags, 'db'),
     readonly,
+    ...writeScope,
     keepAlive,
     ...(http ? { http } : {}),
   };
@@ -372,12 +484,50 @@ const normalizeAddTaskInput = (data: z.infer<typeof addTaskSchema>) => {
   };
 };
 
+const INBOX_ADD_TASK_FIELDS = {
+  title: true,
+  dueDate: true,
+  startTime: true,
+  recurrence: true,
+  contexts: true,
+  tags: true,
+  description: true,
+  priority: true,
+  energyLevel: true,
+  assignedTo: true,
+  timeEstimate: true,
+  attachments: true,
+  taskMode: true,
+  relativeStartOffset: true,
+  checklist: true,
+  textDirection: true,
+  location: true,
+  reviewAt: true,
+  suppressMindwtrReminders: true,
+  reminderPolicy: true,
+  repeatReminderMinutes: true,
+  dueReminderLeadMinutes: true,
+  startReminderLeadMinutes: true,
+} as const;
+
+const inboxAddTaskSchema = addTaskSchema
+  .pick(INBOX_ADD_TASK_FIELDS as { [Field in keyof typeof addTaskSchema.shape]?: true })
+  .extend({ title: z.string().trim().min(1).max(MAX_TASK_TITLE_LENGTH).describe('Task title') });
+
+const toInboxAddTaskInput = (input: Record<string, unknown>) => {
+  const outOfScope = Object.keys(input).filter((field) => !Object.hasOwn(INBOX_ADD_TASK_FIELDS, field) && field !== 'idempotencyKey');
+  if (outOfScope.length > 0) {
+    throw new ValidationError(`This server only adds tasks to the Inbox; remove: ${outOfScope.join(', ')}`);
+  }
+  return { ...input, status: 'inbox' as const };
+};
+
 const completeTaskSchema = z.object({
   id: z.string(),
 });
 export const updateTaskSchema = z.object({
   id: z.string(),
-  title: z.string().max(MAX_TASK_TITLE_LENGTH).optional(),
+  title: z.string().trim().min(1, 'Task title is required').max(MAX_TASK_TITLE_LENGTH).optional(),
   status: taskStatusSchema.optional(),
   projectId: z.string().nullable().optional(),
   sectionId: z.string().nullable().optional(),
@@ -424,6 +574,10 @@ const getTaskSchema = z.object({
 
 const restoreTaskSchema = z.object({
   id: z.string(),
+});
+
+const reviewSummarySchema = z.object({
+  limit: z.number().int().min(1).max(MAX_TASK_LIST_LIMIT).optional().describe('Most items returned in each list; each count still reports every match'),
 });
 
 const listProjectsSchema = z.object({});
@@ -544,8 +698,11 @@ export const registerMindwtrTools = (
   server: McpServer,
   service: MindwtrService,
   readonly: boolean,
-  options: { readonlyMessage?: string; localApi?: boolean } = {},
+  options: { readonlyMessage?: string; localApi?: boolean; inboxOnly?: boolean; logToolCall?: ToolCallLogger } = {},
 ) => {
+  const withMcpErrorHandling = createToolErrorHandling(options.logToolCall);
+  const editToolServer = options.inboxOnly ? undefined : server;
+  const supports = (tool: BackendOptionalTool): boolean => !service.unsupportedTools?.has(tool);
   const withReadonlyMcpErrorHandling = <TInput>(
     scope: string,
     handler: (input: TInput) => Promise<McpToolResponse>,
@@ -602,7 +759,7 @@ export const registerMindwtrTools = (
     }),
   );
 
-  if (!options.localApi) {
+  if (supports('mindwtr_list_view_sections')) {
     server.registerTool(
       'mindwtr_list_view_sections',
       { description: 'List view section IDs, titles and order for Someday, Waiting or Focus. These are separate from project sections. Read-only; create or rename view sections in the app.', inputSchema: listViewSectionsSchema },
@@ -621,7 +778,7 @@ export const registerMindwtrTools = (
     }),
   );
 
-  if (!options.localApi) {
+  if (supports('mindwtr_get_section')) {
     server.registerTool(
       'mindwtr_get_section',
       {
@@ -659,7 +816,7 @@ export const registerMindwtrTools = (
     }),
   );
 
-  if (!options.localApi) {
+  if (supports('mindwtr_get_person')) {
     server.registerTool(
       'mindwtr_get_person',
       {
@@ -676,11 +833,15 @@ export const registerMindwtrTools = (
   server.registerTool(
     'mindwtr_add_task',
     {
-      description: options.localApi ? 'Add a task through the desktop Local API. Provide a title and explicit fields; quickAdd is unavailable. Set idempotencyKey to retry the same creation safely with identical input.' : 'Add a task to the configured Mindwtr backend.',
-      inputSchema: options.localApi ? addTaskSchema.omit({ quickAdd: true }).extend({ title: z.string().trim().min(1).max(MAX_TASK_TITLE_LENGTH), idempotencyKey: localApiIdempotencyKeySchema.optional() }).strict() : addTaskSchema.strict(),
+      description: options.inboxOnly
+        ? 'Add a task to the Inbox. This server only captures: it cannot set a status, file the task into a project, section or area, or change existing items.'
+        : options.localApi ? 'Add a task through the desktop Local API. Provide a title and explicit fields; quickAdd is unavailable. Set idempotencyKey to retry the same creation safely with identical input.' : 'Add a task to the configured Mindwtr backend.',
+      inputSchema: options.inboxOnly
+        ? (options.localApi ? inboxAddTaskSchema.extend({ idempotencyKey: localApiIdempotencyKeySchema.optional() }) : inboxAddTaskSchema).strict()
+        : options.localApi ? addTaskSchema.omit({ quickAdd: true }).extend({ title: z.string().trim().min(1).max(MAX_TASK_TITLE_LENGTH), idempotencyKey: localApiIdempotencyKeySchema.optional() }).strict() : addTaskSchema.strict(),
     },
     withReadonlyMcpErrorHandling('mindwtr_add_task', async (input) => {
-      const normalizedInput = normalizeAddTaskInput(input);
+      const normalizedInput = normalizeAddTaskInput(options.inboxOnly ? toInboxAddTaskInput(input) : input);
 
 
       const task = await service.addTask({
@@ -690,7 +851,7 @@ export const registerMindwtrTools = (
     }),
   );
 
-  server.registerTool(
+  editToolServer?.registerTool(
     'mindwtr_update_task',
     {
       description: options.localApi ? 'Update a task through the desktop Local API. Set expectedVersion from get_task to reject stale edits. Attachment replacement is unavailable; use the complete tool for completion. Unsupported lifecycle changes are rejected.' : 'Update a task in the configured Mindwtr backend.',
@@ -705,7 +866,7 @@ export const registerMindwtrTools = (
     }),
   );
 
-  server.registerTool(
+  editToolServer?.registerTool(
     'mindwtr_complete_task',
     {
       description: options.localApi ? 'Mark a task done through the desktop Local API. Set expectedVersion from a task read to reject concurrent edits.' : 'Mark a task as done in the configured Mindwtr backend.',
@@ -719,7 +880,7 @@ export const registerMindwtrTools = (
   );
 
   if (options.localApi) {
-    server.registerTool('mindwtr_reopen_task', {
+    editToolServer?.registerTool('mindwtr_reopen_task', {
       description: 'Reopen an ordinary done or archived task through the desktop Local API. Recurring history requires the app. Set expectedVersion to reject concurrent edits.',
       inputSchema: z.object({ id: z.string().min(1), status: z.enum(['inbox', 'next', 'waiting', 'someday']).optional(), expectedVersion: localApiTaskVersionSchema.optional() }).strict(),
     }, withReadonlyMcpErrorHandling('mindwtr_reopen_task', async (input) => {
@@ -728,7 +889,7 @@ export const registerMindwtrTools = (
     }));
   }
 
-  server.registerTool(
+  editToolServer?.registerTool(
     'mindwtr_delete_task',
     {
       description: 'Soft-delete a task in the configured Mindwtr backend.',
@@ -753,18 +914,31 @@ export const registerMindwtrTools = (
   );
 
   server.registerTool(
-    'mindwtr_restore_task',
+    'mindwtr_get_review_summary',
     {
-      description: 'Restore a soft-deleted task in the configured Mindwtr backend.',
-      inputSchema: restoreTaskSchema,
+      description: "Weekly review digest using the app's Weekly and Daily Review rules: tasks completed since the start of this week (the Week starts on setting), overdue open tasks, Waiting For tasks unchanged for more than 14 days, active projects with no next or waiting step, and due or start dates from today through the next 6 days. Read-only; dates use the server's local time zone.",
+      inputSchema: options.localApi ? reviewSummarySchema.strict() : reviewSummarySchema,
     },
-    withReadonlyMcpErrorHandling('mindwtr_restore_task', async (input) => {
-      const task = await service.restoreTask(input.id);
-      return taskResponse(task);
-    }),
+    withMcpErrorHandling('mindwtr_get_review_summary', async (input) => (
+      createMcpTextResponse(buildReviewSummary(await service.getReviewSnapshot(), { limit: input.limit }))
+    )),
   );
 
-  server.registerTool(
+  if (supports('mindwtr_restore_task')) {
+    editToolServer?.registerTool(
+      'mindwtr_restore_task',
+      {
+        description: 'Restore a soft-deleted task in the configured Mindwtr backend.',
+        inputSchema: restoreTaskSchema,
+      },
+      withReadonlyMcpErrorHandling('mindwtr_restore_task', async (input) => {
+        const task = await service.restoreTask(input.id);
+        return taskResponse(task);
+      }),
+    );
+  }
+
+  editToolServer?.registerTool(
     'mindwtr_add_project',
     {
       description: options.localApi ? 'Add a project through the desktop Local API with title, color, status, areaId and isSequential.' : 'Add a project to the configured Mindwtr backend.',
@@ -776,7 +950,7 @@ export const registerMindwtrTools = (
     }),
   );
 
-  server.registerTool(
+  editToolServer?.registerTool(
     'mindwtr_update_project',
     {
       description: options.localApi
@@ -790,7 +964,7 @@ export const registerMindwtrTools = (
     }),
   );
 
-  server.registerTool(
+  editToolServer?.registerTool(
     'mindwtr_delete_project',
     {
       description: 'Soft-delete a project in the configured Mindwtr backend.',
@@ -802,8 +976,8 @@ export const registerMindwtrTools = (
     }),
   );
 
-  if (!options.localApi) {
-    server.registerTool(
+  if (supports('mindwtr_add_section')) {
+    editToolServer?.registerTool(
       'mindwtr_add_section',
       {
         description: 'Add a project-scoped section to the configured Mindwtr backend.',
@@ -816,8 +990,8 @@ export const registerMindwtrTools = (
     );
   }
 
-  if (!options.localApi) {
-    server.registerTool(
+  if (supports('mindwtr_update_section')) {
+    editToolServer?.registerTool(
       'mindwtr_update_section',
       {
         description: 'Update a project section in the configured Mindwtr backend.',
@@ -830,8 +1004,8 @@ export const registerMindwtrTools = (
     );
   }
 
-  if (!options.localApi) {
-    server.registerTool(
+  if (supports('mindwtr_delete_section')) {
+    editToolServer?.registerTool(
       'mindwtr_delete_section',
       {
         description: 'Soft-delete a project section in the configured Mindwtr backend. Tasks in the section are kept and moved to no section by core.',
@@ -844,7 +1018,7 @@ export const registerMindwtrTools = (
     );
   }
 
-  server.registerTool(
+  editToolServer?.registerTool(
     'mindwtr_add_area',
     {
       description: 'Add an area to the configured Mindwtr backend. On the local backend, a name a live area already has (any case) creates nothing: the result is that area, unchanged, with existing: true.',
@@ -856,8 +1030,8 @@ export const registerMindwtrTools = (
     }),
   );
 
-  if (!options.localApi) {
-    server.registerTool(
+  if (supports('mindwtr_update_area')) {
+    editToolServer?.registerTool(
       'mindwtr_update_area',
       {
         description: 'Update an area in the configured Mindwtr backend.',
@@ -870,8 +1044,8 @@ export const registerMindwtrTools = (
     );
   }
 
-  if (!options.localApi) {
-    server.registerTool(
+  if (supports('mindwtr_delete_area')) {
+    editToolServer?.registerTool(
       'mindwtr_delete_area',
       {
         description: 'Soft-delete an area in the configured Mindwtr backend.',
@@ -884,8 +1058,8 @@ export const registerMindwtrTools = (
     );
   }
 
-  if (!options.localApi) {
-    server.registerTool(
+  if (supports('mindwtr_add_person')) {
+    editToolServer?.registerTool(
       'mindwtr_add_person',
       {
         description: 'Add a managed person to the configured Mindwtr backend.',
@@ -898,8 +1072,8 @@ export const registerMindwtrTools = (
     );
   }
 
-  if (!options.localApi) {
-    server.registerTool(
+  if (supports('mindwtr_update_person')) {
+    editToolServer?.registerTool(
       'mindwtr_update_person',
       {
         description: 'Update managed person metadata in the configured Mindwtr backend.',
@@ -912,8 +1086,8 @@ export const registerMindwtrTools = (
     );
   }
 
-  if (!options.localApi) {
-    server.registerTool(
+  if (supports('mindwtr_rename_person')) {
+    editToolServer?.registerTool(
       'mindwtr_rename_person',
       {
         description: 'Rename a managed person. By default, matching task assignees are updated too.',
@@ -926,8 +1100,8 @@ export const registerMindwtrTools = (
     );
   }
 
-  if (!options.localApi) {
-    server.registerTool(
+  if (supports('mindwtr_delete_person')) {
+    editToolServer?.registerTool(
       'mindwtr_delete_person',
       {
         description: 'Soft-delete a managed person in the configured Mindwtr backend.',
@@ -942,7 +1116,7 @@ export const registerMindwtrTools = (
 };
 
 
-export const createMindwtrMcpServer = (service: MindwtrService, config: ServerConfig): McpServer => {
+export const createMindwtrMcpServer = (service: MindwtrService, config: ServerConfig, debug = false): McpServer => {
   const server = new McpServer({
     name: 'mindwtr-mcp',
     version: resolvePackageVersion(),
@@ -950,6 +1124,8 @@ export const createMindwtrMcpServer = (service: MindwtrService, config: ServerCo
 
   registerMindwtrTools(server, service, config.readonly, {
     localApi: config.backend === 'api',
+    inboxOnly: config.inboxOnly,
+    ...(debug ? { logToolCall } : {}),
     readonlyMessage: config.backend === 'cloud'
       ? 'Cloud MCP mode is read-only by default. Start the server with --write to enable edits.'
       : config.backend === 'api'
@@ -966,7 +1142,7 @@ const attachLifecycleHandlers = (service: MindwtrService, onShutdown?: () => voi
     try {
       await service.close();
     } catch (error) {
-      logError('Failed to close database connection', error);
+      logErrorKind('Failed to close database connection', error);
     }
   };
 
@@ -987,28 +1163,33 @@ export async function startMcpServer(argv: string[] = process.argv.slice(2)) {
   const flags = parseArgs(argv);
 
   const config = resolveServerConfig(flags);
+  const debug = resolveDebugMode(flags);
 
 
   installCoreLoggerBridge();
+  logServerStartup(config, debug);
 
+  const fetcher = debug ? createRequestLoggingFetch() : undefined;
   const service = config.backend === 'cloud'
     ? createCloudService({
       url: config.cloudUrl,
       token: config.cloudToken,
       allowInsecureHttp: config.allowInsecureHttp,
+      fetcher,
       logInfo,
+      logWarn,
     })
     : config.backend === 'api'
-      ? createLocalApiService({ url: config.apiUrl, token: config.apiToken, logInfo })
+      ? createLocalApiService({ url: config.apiUrl, token: config.apiToken, fetcher, logInfo })
       : createService({ dbPath: config.dbPath, readonly: config.readonly }, undefined, logInfo);
 
   const httpConfig = config.http;
   if (httpConfig) {
     const httpServer = createMindwtrHttpServer({
-      createServer: () => createMindwtrMcpServer(service, config),
+      createServer: () => createMindwtrMcpServer(service, config, debug),
       token: httpConfig.token,
       host: httpConfig.host,
-      logError,
+      logError: logErrorKind,
     });
     attachLifecycleHandlers(service, () => {
       httpServer.close();
@@ -1028,7 +1209,7 @@ export async function startMcpServer(argv: string[] = process.argv.slice(2)) {
 
   attachLifecycleHandlers(service);
 
-  const server = createMindwtrMcpServer(service, config);
+  const server = createMindwtrMcpServer(service, config, debug);
 
   const transport = new StdioServerTransport();
   await server.connect(transport);

@@ -363,6 +363,13 @@ async function replaySettings(scenario: SettingsScenario, strings: Record<string
 
     const labelText = (label: string) => (label.startsWith('k:') ? translate(label.slice(2)) : label);
     const perform = async ([kind, target, extra]: [string, ...unknown[]]) => {
+        if (kind !== 'alert' && alert?.change.type.startsWith('speech')) {
+            const open = alert;
+            alert = null;
+            log.hidden.push(`agree ${open.change.type}`);
+            await set(open.change, true);
+            await settle();
+        }
         const drawn = layout();
         switch (kind) {
             case 'press': {
@@ -742,6 +749,58 @@ describe('native host contract: AI commands replayed after a restart', () => {
         }
     });
 
+    it('setAISetting speech: turning on a cloud provider asks for consent each time; on-device speech and other speech edits ask nothing', async () => {
+        const { dev, env } = await openFile({ ai: { speechToText: { provider: 'whisper' } } });
+        const speech = () => useTaskStore.getState().settings.ai?.speechToText;
+        const set = async (change: NativeAISettingChange, consent?: true) => value(await env.host.setAISetting({ requestId: generateUUID(), change, ...(consent ? { consent } : {}) }));
+        try {
+            expect((await set({ type: 'speechEnabled', value: true })).consent).toBeNull();
+            expect(speech()).toMatchObject({ enabled: true, provider: 'whisper' });
+
+            const switched = await set({ type: 'speechProvider', value: 'gemini' });
+            expect(switched.changed).toBe(false);
+            expect(switched.consent).toEqual({ title: 'Enable speech to text',
+                message: 'Recordings go directly to Gemini for transcription. Mindwtr does not collect them.', cancel: 'Cancel', agree: 'Agree' });
+            expect(speech()?.provider).toBe('whisper');
+            expect((await set({ type: 'speechProvider', value: 'gemini' }, true)).changed).toBe(true);
+            expect(speech()).toMatchObject({ enabled: true, provider: 'gemini' });
+            expect(dev.storage.get('mindwtr-ai-provider-consent-v1')).toBeUndefined();
+
+            expect((await set({ type: 'speechLanguage', text: 'de' })).consent).toBeNull();
+            expect((await set({ type: 'speechMode', value: 'transcribe_only' })).consent).toBeNull();
+            expect((await set({ type: 'speechEnabled', value: false })).consent).toBeNull();
+            expect((await set({ type: 'speechProvider', value: 'openai' })).consent).toBeNull();
+            expect(speech()).toMatchObject({ enabled: false, provider: 'openai' });
+
+            const enabling = await set({ type: 'speechEnabled', value: true });
+            expect(enabling.consent?.message).toContain('OpenAI or your own transcription server');
+            expect(speech()?.enabled).toBe(false);
+            expect((await set({ type: 'speechEnabled', value: true }, true)).changed).toBe(true);
+            expect(speech()?.enabled).toBe(true);
+            expect((await set({ type: 'speechModel', value: 'gpt-4o-transcribe' })).consent).toBeNull();
+        } finally {
+            await env.close();
+        }
+    });
+
+    it('setAISetting speech: an unset provider means Gemini, so turning speech on asks; a provider already on stays on with no question', async () => {
+        const unset = await openFile({});
+        try {
+            expect(value(await unset.env.host.setAISetting({ requestId: generateUUID(), change: { type: 'speechEnabled', value: true } })).consent?.message)
+                .toContain('Gemini');
+        } finally {
+            await unset.env.close();
+        }
+        const existing = await openFile({ ai: { speechToText: { enabled: true, provider: 'openai' } } });
+        try {
+            const input = { requestId: generateUUID(), change: { type: 'speechLanguage' as const, text: 'fr' } };
+            expect(value(await existing.env.host.setAISetting(input)).consent).toBeNull();
+            expect(useTaskStore.getState().settings.ai?.speechToText).toMatchObject({ enabled: true, provider: 'openai', language: 'fr' });
+        } finally {
+            await existing.env.close();
+        }
+    });
+
     it('setAIKey: never on disk (no receipt, no key in any receipt), and a replay stores the same key', async () => {
         const { dev, env } = await openFile({ ai: { provider: 'openai' } });
         try {
@@ -938,6 +997,16 @@ describe('native host contract: AI keys stay out of views, errors and logs', () 
         expect(JSON.stringify(view)).not.toContain('sk-live-424242');
         expect(view.assistant.panel.kind === 'openai' && view.assistant.panel.apiKey.mask).toBe('•'.repeat(14));
         expect(view.speech.apiKey?.mask).toBe('•'.repeat(14));
+    });
+
+    it('asks AI about a task whose stored estimate is unknown, and still refuses another unknown one', async () => {
+        const tasks = [{ id: 't1', title: 'Plan the trip', status: 'next', timeEstimate: '45min', contexts: [], tags: [], createdAt: '2026-09-01T00:00:00.000Z', updatedAt: '2026-09-01T00:00:00.000Z' }] as unknown as Task[];
+        await seed({ tasks, settings: { ai: { enabled: true, provider: 'openai-compatible', baseUrl: 'http://10.0.0.5:11434/v1' } } });
+        const contract = await openHost(createDevice({ queues: { clarifyTask: [{ value: { question: 'Which trip?', options: [] } }] } }).host);
+        const draft = createTaskDraft(useTaskStore.getState()._tasksById.get('t1')!);
+        expect(value(await contract.requestTaskEditorClarify({ id: 't1', draft }))).toMatchObject({ kind: 'dialog', title: 'Which trip?' });
+        expect(await contract.requestTaskEditorClarify({ id: 't1', draft: { ...draft, timeEstimate: '50min' as never } }))
+            .toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
     });
 
     it('drops the key and the endpoint password from an error and its log line', async () => {

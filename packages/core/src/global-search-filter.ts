@@ -1,6 +1,6 @@
 import { getWeekStartsOnIndex, safeParseDueDate } from './date';
 import { matchesHierarchicalToken } from './hierarchy-utils';
-import { normalizeSearchText, parseSearchQuery, searchAll } from './search';
+import { normalizeSearchText, parseSearchQuery, searchAll, splitSearchQueryClauses } from './search';
 import { SEARCH_RESULT_LIMIT, type SearchProjectResult, type SearchResults, type SearchTaskResult } from './storage';
 import { shouldShowTaskForStart } from './task-utils';
 import { isTaskCompleted } from './task-status';
@@ -88,6 +88,10 @@ export type ComputeGlobalSearchResultsInput = {
 const buildDueMatcher = (duePreset: DuePreset, weekStart: number) => {
     const now = new Date();
     const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const startOfTomorrow = new Date(startOfToday);
+    startOfTomorrow.setDate(startOfToday.getDate() + 1);
+    const endOfTomorrow = new Date(startOfToday);
+    endOfTomorrow.setDate(startOfToday.getDate() + 2);
     const startOfWeek = new Date(startOfToday);
     const weekday = startOfWeek.getDay();
     const diffToWeekStart = (weekday - weekStart + 7) % 7;
@@ -105,12 +109,8 @@ const buildDueMatcher = (duePreset: DuePreset, weekStart: number) => {
         const due = safeParseDueDate(task.dueDate);
         if (!due) return false;
         if (duePreset === 'overdue') return due < startOfToday;
-        if (duePreset === 'today') return due >= startOfToday && due < new Date(startOfToday.getTime() + 86400000);
-        if (duePreset === 'tomorrow') {
-            const tomorrow = new Date(startOfToday.getTime() + 86400000);
-            const nextDay = new Date(startOfToday.getTime() + 2 * 86400000);
-            return due >= tomorrow && due < nextDay;
-        }
+        if (duePreset === 'today') return due >= startOfToday && due < startOfTomorrow;
+        if (duePreset === 'tomorrow') return due >= startOfTomorrow && due < endOfTomorrow;
         if (duePreset === 'this_week') return due >= startOfWeek && due < endOfWeek;
         if (duePreset === 'next_week') return due >= nextWeekStart && due < nextWeekEnd;
         return true;
@@ -337,3 +337,61 @@ export const computeGlobalSearchResults = ({
         hiddenCompletedCount: hiddenCompletedTaskCount + hiddenArchivedProjectCount,
     };
 };
+
+export type SavedSearchUnsavedFilter = 'area' | 'due' | 'hideFutureTasks' | 'scope';
+
+export type SavedSearchFilterInput = Pick<
+    ComputeGlobalSearchResultsInput,
+    'query' | 'includeReference' | 'hideFutureTasks' | 'selectedStatuses' | 'selectedArea'
+    | 'selectedTokens' | 'locationQuery' | 'duePreset' | 'scope'
+>;
+
+const SAVED_DUE_TERMS: Partial<Record<DuePreset, string>> = {
+    none: 'due:none',
+    overdue: 'due:<today',
+    today: 'due:today',
+    tomorrow: 'due:tomorrow',
+};
+
+const quotedSearchValue = (value: string): string => `"${value.replace(/["\\]/g, '\\$&')}"`;
+
+const quoteSearchValue = (value: string): string =>
+    /[\s":\\]/.test(value) ? quotedSearchValue(value) : value;
+
+const tokenSearchTerm = (token: string): string => {
+    const prefix = token[0];
+    return prefix === '@' || prefix === '#' ? `${prefix}${quoteSearchValue(token.slice(1))}` : `@${quoteSearchValue(token)}`;
+};
+
+export function buildSavedSearchQuery(input: SavedSearchFilterInput): {
+    query: string;
+    unsavedFilters: SavedSearchUnsavedFilter[];
+} {
+    const typedQuery = input.query.trim();
+    const location = (input.locationQuery ?? '').trim();
+    const dueTerm = SAVED_DUE_TERMS[input.duePreset];
+    const sharedTerms = [
+        ...input.selectedTokens.map(tokenSearchTerm),
+        ...(location ? [`location:${quotedSearchValue(location)}`] : []),
+        ...(dueTerm ? [dueTerm] : []),
+        ...(input.scope === 'project_tasks' ? ['-project:none'] : []),
+        ...(!input.includeReference && input.selectedStatuses.length === 0 ? ['-status:reference'] : []),
+    ];
+    const unsavedFilters: SavedSearchUnsavedFilter[] = [
+        ...(input.selectedArea !== 'all' ? ['area' as const] : []),
+        ...(input.duePreset !== 'any' && !dueTerm ? ['due' as const] : []),
+        ...(input.hideFutureTasks ? ['hideFutureTasks' as const] : []),
+        ...(input.scope === 'projects' ? ['scope' as const] : []),
+    ];
+    if (sharedTerms.length === 0 && input.selectedStatuses.length === 0) {
+        return { query: typedQuery, unsavedFilters };
+    }
+    const splitClauses = splitSearchQueryClauses(typedQuery);
+    const typedClauses = splitClauses.length > 0 ? splitClauses : [''];
+    const statusTerms = input.selectedStatuses.length > 0
+        ? input.selectedStatuses.map((status) => `status:${status}`)
+        : [''];
+    const clauses = typedClauses.flatMap((typedClause) => statusTerms.map((statusTerm) =>
+        [typedClause, statusTerm, ...sharedTerms].filter(Boolean).join(' ')));
+    return { query: clauses.join(' OR '), unsavedFilters };
+}

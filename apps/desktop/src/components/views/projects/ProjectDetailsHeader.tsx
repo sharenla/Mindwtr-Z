@@ -1,5 +1,4 @@
-import { format } from 'date-fns';
-import { safeParseDate, tFallback, type Project } from '@mindwtr/core';
+import { safeFormatDate, safeParseDate, tFallback, type Project } from '@mindwtr/core';
 import { Calendar, CheckCircle, Copy, FolderOpenDot, FolderPlus, Loader2, MoreHorizontal, RotateCcw, Signal, SlidersHorizontal, Trash2, XCircle } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
@@ -108,7 +107,7 @@ export function ProjectDetailsHeader({
         ...(dueDateValue ? [{
             key: 'due',
             icon: Calendar,
-            label: `${dueLabelPrefix}: ${format(dueDateValue, 'MMM d')}`,
+            label: `${dueLabelPrefix}: ${safeFormatDate(dueDateValue, 'MMM d')}`,
         }] : []),
     ];
     useLayoutEffect(() => {
@@ -216,7 +215,7 @@ export function ProjectDetailsHeader({
                             rows={1}
                             readOnly={readOnly}
                             aria-readonly={readOnly}
-                            className="project-details-header__titleInput min-w-0 flex-1 resize-none overflow-hidden break-words bg-transparent border-b border-transparent text-[clamp(1.75rem,3.5vw,2.5rem)] font-semibold tracking-tight leading-tight focus:border-border focus:outline-none read-only:cursor-default read-only:focus:border-transparent"
+                            className="project-details-header__titleInput min-w-0 flex-1 resize-none overflow-hidden break-words bg-transparent border-b border-transparent text-3xl font-semibold tracking-tight leading-tight focus:border-border focus:outline-none read-only:cursor-default read-only:focus:border-transparent"
                             aria-label={t('projects.title')}
                         />
                     </div>

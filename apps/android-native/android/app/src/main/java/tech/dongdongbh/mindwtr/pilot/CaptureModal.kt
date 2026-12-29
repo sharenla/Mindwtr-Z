@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -103,7 +104,7 @@ fun CaptureModalScreen(model: InboxViewModel, modal: CaptureModal) = with(model.
     Box(Modifier.fillMaxSize().background(c.bg).systemBarsPadding().imePadding().semantics { testTagsAsResourceId = true }.testTag("capture-modal")) {
         Column(Modifier.fillMaxSize()) {
 
-            if (model.failedAction != null) FailureBanner(model.error.orEmpty()) { OwedRetry(model) }
+            if (model.failedAction != null || (model.error != null && Workspace.hostStopped)) FailureBanner(model.error.orEmpty()) { OwedRetry(model) }
 
             BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
                 Column(Modifier.verticalScroll(rememberScrollState()).heightIn(min = maxHeight).padding(16.dp), verticalArrangement = Arrangement.Center) {
@@ -188,7 +189,7 @@ fun CaptureModalScreen(model: InboxViewModel, modal: CaptureModal) = with(model.
                             Box(Modifier.clip(button).background(theme.captureSave)
                                 .control(actions.getString("save"), "capture-modal-save", canSave) { save(openAfterSave = false) }
                                 .padding(horizontal = 14.dp, vertical = 11.dp)) {
-                                Text(actions.getString("save"), style = rnText(14, 600, 19), color = theme.onAction)
+                                Text(actions.getString("save"), style = rnText(14, 600, 19), color = theme.onActionSurface(theme.captureSave))
                             }
                         }
                     }
@@ -218,8 +219,9 @@ fun CaptureModalScreen(model: InboxViewModel, modal: CaptureModal) = with(model.
         modal.confirm?.let { confirm ->
             PickerCard(confirm.getString("title"), { if (!locked) cancelLines() }) {
                 Text(confirm.getString("message"), style = rnText(13, 400, 18), color = c.secondaryText, modifier = Modifier.padding(bottom = 12.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     DialogAction(confirm.getString("cancelLabel"), c.secondaryText, !locked) { cancelLines() }
+                    DialogAction(confirm.getString("oneTaskLabel"), c.tint, canSave && modal.pending == null) { createOneTask() }
                     DialogAction(confirm.getString("confirmLabel"), c.tint, canSave) { createLines() }
                 }
             }

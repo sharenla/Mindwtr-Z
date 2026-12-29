@@ -14,6 +14,7 @@ import type {
   AddPersonInput,
   AddProjectInput,
   AddSectionInput,
+  BackendOptionalTool,
   MindwtrService,
   RenamePersonInput,
   UpdateAreaInput,
@@ -54,6 +55,7 @@ export type CloudServiceOptions = {
   fetcher?: typeof fetch;
   timeoutMs?: number;
   logInfo?: (message: string, context?: Record<string, unknown>) => void;
+  logWarn?: (message: string, context?: Record<string, unknown>) => void;
 };
 
 type CloudData = AppData & { people: NonNullable<AppData['people']> };
@@ -93,16 +95,26 @@ const mapTask = (task: AppData['tasks'][number]): TaskRow => task;
 const mapCloudError = (error: unknown): unknown => {
   if (error instanceof CloudHttpError) {
     if (error.status === 404) return new NotFoundError(error.message);
-    if (error.status === 400 || error.status === 413 || error.status === 422) {
+    if ([400, 409, 413, 422].includes(error.status)) {
       return new ValidationError(error.message);
     }
   }
   return error;
 };
 
+const countLive = (items: SoftDeleted[]): number => items.filter(isLive).length;
+
 const personWritesUnsupported = (): never => {
   throw new ValidationError('The Mindwtr cloud API does not support person edits yet. Use the local database backend for person changes.');
 };
+
+const CLOUD_UNSUPPORTED_TOOLS: ReadonlySet<BackendOptionalTool> = new Set([
+  'mindwtr_restore_task',
+  'mindwtr_add_person',
+  'mindwtr_update_person',
+  'mindwtr_rename_person',
+  'mindwtr_delete_person',
+]);
 
 export const createCloudService = (options: CloudServiceOptions): MindwtrService => {
   const url = options.url.trim();
@@ -119,7 +131,28 @@ export const createCloudService = (options: CloudServiceOptions): MindwtrService
     timeoutMs: options.timeoutMs,
   };
 
-  const readData = async (): Promise<CloudData> => normalizeCloudData(await cloudGetJson<AppData>(dataUrl, requestOptions));
+  let firstReadLogged = false;
+  const logFirstRead = (data: CloudData) => {
+    if (firstReadLogged) return;
+    firstReadLogged = true;
+    options.logInfo?.('Cloud data read', {
+      tasks: data.tasks.length,
+      liveTasks: countLive(data.tasks),
+      projects: data.projects.length,
+      liveProjects: countLive(data.projects),
+      areas: data.areas.length,
+      liveAreas: countLive(data.areas),
+    });
+    if (data.tasks.length === 0 && data.projects.length === 0 && data.areas.length === 0) {
+      options.logWarn?.('The Cloud server returned no data for this token. Each token opens one account\'s data. Use a token for the account your apps sync with.');
+    }
+  };
+
+  const readData = async (): Promise<CloudData> => {
+    const data = normalizeCloudData(await cloudGetJson<AppData>(dataUrl, requestOptions));
+    logFirstRead(data);
+    return data;
+  };
 
   const request = async <T>(
     method: 'POST' | 'PATCH' | 'DELETE',
@@ -244,6 +277,7 @@ export const createCloudService = (options: CloudServiceOptions): MindwtrService
   };
 
   return {
+    unsupportedTools: CLOUD_UNSUPPORTED_TOOLS,
     listTasks: async (input) => {
       const data = await readData();
       return evaluateMcpTaskListQuery({
@@ -277,6 +311,15 @@ export const createCloudService = (options: CloudServiceOptions): MindwtrService
         .map(mapPerson);
     },
     getTask: findTask,
+    getReviewSnapshot: async () => {
+      const data = await readData();
+      return {
+        tasks: data.tasks.filter(isLive).map(mapTask),
+        projects: data.projects.filter(isLive).map(normalizeMcpProjectRow),
+        sections: data.sections.filter(isLive).map(mapSection),
+        settings: data.settings,
+      };
+    },
     getProject: findProject,
     getSection: findSection,
     getPerson: findPerson,

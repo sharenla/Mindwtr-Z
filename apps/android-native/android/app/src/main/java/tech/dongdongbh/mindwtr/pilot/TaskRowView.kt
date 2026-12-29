@@ -5,11 +5,10 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.semantics.toggleableState
-import androidx.compose.ui.text.style.TextDecoration
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.testTag
@@ -20,6 +19,9 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.getValue
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -35,6 +37,7 @@ import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
@@ -91,6 +94,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
@@ -100,6 +104,11 @@ import org.json.JSONObject
 
 
 enum class RowStatus { Hidden, Icon }
+
+private val STATUS_ICONS = mapOf("inbox" to Lucide.Inbox, "next" to Lucide.ArrowRight, "waiting" to Lucide.CirclePause,
+    "someday" to Lucide.CircleArrowUp, "reference" to Lucide.Book, "done" to Lucide.Check, "archived" to Lucide.Archive)
+
+internal fun statusIcon(status: String): ImageVector = STATUS_ICONS[status] ?: Lucide.CircleDot
 
 
 enum class RowStar { Hidden, Shown }
@@ -127,7 +136,8 @@ fun TaskRowItem(
     val canEdit = writable && !busy && failedAction == null
     val selecting = actions?.selecting == true
     val listed = actions?.status
-    val tray = SwipeTrays.of(task.status, task.isFocusedToday)?.takeIf { completable && !selecting }
+    val showStar = star != RowStar.Hidden && meta.canFocus
+    val tray = SwipeTrays.of(task.status, task.isFocusedToday, rowShowsFocusStar = showStar)?.takeIf { completable && !selecting }
     val trayEnabled = { action: TrayAction ->
         when (action.id) {
             "done" -> canComplete
@@ -155,20 +165,20 @@ fun TaskRowItem(
     val currentLongPress by rememberUpdatedState(longPress)
     val shape = RoundedCornerShape(theme.rowRadius)
     val strip = theme.priority(meta.priority)
-    val showStar = star != RowStar.Hidden && meta.canFocus
     val showStatus = status != RowStatus.Hidden && meta.statusControl != null
 
 
     val highlighted = listed == null && isHighlighted(task.id) && !selecting
     val starred = focusHighlight && showStar && task.isFocusedToday && !selecting
     val picked = selecting && actions?.selected == true
+    val shown = showsBeside(task.id) && !selecting
     Box(Modifier.padding(bottom = TaskRowGap)) {
         SwipeTray(tray, enabled = trayActions.isNotEmpty(), shape = shape, isEnabled = trayEnabled, run = runTray, onLongDone = onLongDone) {
             Row(
                 Modifier.fillMaxWidth().clip(shape).background(c.bg)
-                    .background(if (starred) theme.focusRowBg else if (available && !selecting) theme.availableBg else c.taskItemBg)
+                    .background(if (shown) theme.tintWash else if (starred) theme.focusRowBg else if (available && !selecting) theme.availableBg else c.taskItemBg)
                     .rnBorder(if (highlighted || selecting) 2.dp else if (starred) theme.focusRowBorderWidth else 1.dp,
-                        if (highlighted || picked || starred) c.tint else if (available && !selecting) theme.availableBorder else c.border, shape)
+                        if (highlighted || picked || starred || shown) c.tint else if (available && !selecting) theme.availableBorder else c.border, shape)
 
                     .pointerInput(canEdit, selecting, longPress != null) {
                         detectTapGestures(onLongPress = longPress?.let { { _: Offset -> if (canEdit) currentLongPress?.invoke() } }) { if (canEdit) onTap() }
@@ -192,12 +202,12 @@ fun TaskRowItem(
                         Text(task.title, style = rnText(15, 500, 20).copy(textDirection = if (meta.rtl) TextDirection.Rtl else TextDirection.Ltr),
                             color = c.text, maxLines = 2, overflow = TextOverflow.Ellipsis,
                             textAlign = if (meta.rtl) TextAlign.Right else TextAlign.Left,
-                            modifier = Modifier.weight(1f).testTag("task-row")
+                            modifier = Modifier.weight(1f).testTag("task-row").listRow(canEdit)
                                 .combinedClickable(enabled = canEdit, onClickLabel = t(if (!selecting) "common.edit" else if (picked) "task.deselect" else "task.select"),
                                     onLongClickLabel = actions?.longPressLabel, onLongClick = longPress) { onTap() }
                                 .semantics {
                                     contentDescription = meta.accessibilityLabel
-                                    if (selecting) selected = picked
+                                    if (selecting) selected = picked else if (shown) selected = true
 
                                     val all = trayActions.map { action -> CustomAccessibilityAction(action.label) { runTray(action); true } } +
                                         listOfNotNull(editCompleted?.let { edit -> CustomAccessibilityAction(t("task.editCompletedAt")) { edit(); true } })
@@ -227,7 +237,7 @@ fun TaskRowItem(
                         FlowRow(Modifier.padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                             for (part in parts) {
-                                if (part.kind == "checklist") ChecklistBadge(part) { toggleRowChecklist(task.id) }
+                                if (part.kind == "checklist") ChecklistBadge(part, rowChecklistOpen[task.id] == true) { toggleRowChecklist(task.id) }
                                 else Box(Modifier.clearAndSetSemantics { }) { MetaPartView(part, if (part.kind == "completed") editCompleted else null, meta.relativeScheduleDates) }
                             }
                         }
@@ -297,47 +307,60 @@ private fun MetaPartView(part: MetaPart, onClick: (() -> Unit)? = null, relative
 }
 
 @Composable
-private fun ChecklistBadge(part: MetaPart, toggle: () -> Unit) {
+private fun ChecklistBadge(part: MetaPart, open: Boolean, toggle: () -> Unit) {
     val label = t("checklist.progress")
-    Box(Modifier.clearAndSetSemantics { contentDescription = label; role = Role.Button; testTag = "row-checklist-toggle"; onClick { toggle(); true } }
-        .clickable(role = Role.Button, onClick = toggle)) {
+    Row(Modifier.clearAndSetSemantics { contentDescription = label; role = Role.Button; testTag = "row-checklist-toggle"; onClick { toggle(); true } }
+        .clickable(role = Role.Button, onClick = toggle).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         MetaIcon(Lucide.ListChecks, "${part.done}/${part.of}", 13)
+        Icon(if (open) Lucide.ChevronUp else Lucide.ChevronDown, null, tint = LocalTheme.current.colors.secondaryText, modifier = Modifier.padding(start = 4.dp).size(10.dp))
     }
 }
 
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RowChecklistItems(model: InboxViewModel, taskId: String, selecting: Boolean) = with(model) {
     val c = LocalTheme.current.colors
     val read = rowChecklists[taskId] ?: return
-    val items = shownRowChecklistItems(taskId)
-    if (items.isEmpty()) return
+    val all = shownRowChecklistItems(taskId)
+    if (all.isEmpty()) return
+    val items = visibleChecklist(all, checklistHideDone) { it.completed }
     val tappable = rowChecklistTappable(read)
     val labels = read.optJSONObject("markdownLabels") ?: JSONObject()
-    Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         for (item in items) {
-            val text = buildAnnotatedString {
-                append(if (item.completed) "\u2713 " else "\u25CB ")
-                append(inline(item.inline, labels, c.tint, c.secondaryText, c.cardBg) { })
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .clearAndSetSemantics {
+                    contentDescription = item.title; role = Role.Checkbox; toggleableState = ToggleableState(item.completed); testTag = "row-checklist-item"
+                    if (tappable) onClick { tickRowChecklistItem(taskId, item); true } else disabled()
+                }
+                .clickable(enabled = tappable) { tickRowChecklistItem(taskId, item) }, verticalAlignment = Alignment.Top) {
+                Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                    Icon(if (item.completed) SettingsLucide.CheckSquare else SettingsLucide.Square, null,
+                        tint = if (item.completed) c.tint else c.secondaryText, modifier = Modifier.size(18.dp))
+                }
+                Text(inline(item.inline, labels, c.tint, c.secondaryText, c.cardBg) { }, style = rnText(14, 400), color = c.text,
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).wrapContentHeight(Alignment.CenterVertically).padding(start = 8.dp))
             }
-            Text(text, style = rnText(11, 400).copy(textDecoration = if (item.completed) TextDecoration.LineThrough else null),
-                color = c.secondaryText, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth().fade(if (item.completed) 0.6f else 1f)
-                    .clearAndSetSemantics {
-                        contentDescription = item.title; role = Role.Checkbox; toggleableState = ToggleableState(item.completed); testTag = "row-checklist-item"
-                        if (tappable) onClick { tickRowChecklistItem(taskId, item); true } else disabled()
-                    }
-                    .clickable(enabled = tappable) { tickRowChecklistItem(taskId, item) }
-                    .padding(vertical = 2.dp))
         }
+        ChecklistDoneToggle(model, all.count { it.completed }, 11, "row-checklist-hide-done")
+        val problem = rowChecklistProblem(taskId)
+        if (problem != null) Text(problem, style = rnText(13, 400), color = c.danger,
+            modifier = Modifier.padding(top = 6.dp).semantics { liveRegion = LiveRegionMode.Assertive }.testTag("row-checklist-error"))
         if (!selecting && tappable) {
             val draft = rowChecklistDrafts[taskId].orEmpty()
             val addLabel = read.getString("addLabel")
-            BasicTextField(draft, { typeRowChecklistDraft(taskId, it) }, singleLine = true, textStyle = rnText(11, 400).copy(color = c.text),
+            val reveal = remember { BringIntoViewRequester() }
+            var adding by remember { mutableStateOf(false) }
+            LaunchedEffect(adding, all.size, problem) { if (adding) reveal.bringIntoView() }
+            var field by remember { mutableStateOf(TextFieldValue(draft, TextRange(draft.length))) }
+            if (field.text != draft) field = TextFieldValue(draft, TextRange(draft.length))
+            BasicTextField(field, { field = it; if (it.text != draft) typeRowChecklistDraft(taskId, it.text) }, singleLine = true, textStyle = rnText(14, 400).copy(color = c.text),
                 cursorBrush = SolidColor(c.tint), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { if (!submitRowChecklistDraft(taskId)) defaultKeyboardAction(ImeAction.Done) }),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 28.dp).semantics { contentDescription = addLabel }.testTag("row-checklist-add").padding(vertical = 4.dp),
-                decorationBox = { inner -> Box(contentAlignment = Alignment.CenterStart) { if (draft.isEmpty()) Text("+ $addLabel", style = rnText(11, 400), color = c.secondaryText); inner() } })
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).bringIntoViewRequester(reveal).onFocusChanged { adding = it.isFocused }
+                    .semantics { contentDescription = addLabel }.testTag("row-checklist-add"),
+                decorationBox = { inner -> Box(Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) { if (draft.isEmpty()) Text("+ $addLabel", style = rnText(14, 400), color = c.secondaryText); inner() } })
         }
     }
 }
@@ -376,7 +399,7 @@ fun FocusStar(focused: Boolean, disabled: Boolean, size: Int, modifier: Modifier
     }
 }
 
-internal fun focusStarAlpha(focused: Boolean, disabled: Boolean): Float = rnLucideStyleAlpha(if (focused) 1f else if (disabled) 0.3f else 0.6f)
+internal fun focusStarAlpha(focused: Boolean, disabled: Boolean): Float = if (focused) 1f else if (disabled) 0.38f else 0.6f
 
 internal fun rnLucideStyleAlpha(opacity: Float): Float = opacity * opacity * opacity
 
@@ -392,7 +415,7 @@ private fun StatusControl(model: InboxViewModel, task: TaskRow, editable: Boolea
     val tap = Modifier.clickable(enabled = enabled, role = Role.Button, onClickLabel = t("task.aria.changeStatusHint")) { showStatusMenu(task) }
         .semantics { contentDescription = spoken }
     Box(Modifier.padding(start = 8.dp).size(44.dp).then(tap), contentAlignment = Alignment.Center) {
-        Icon(Lucide.CircleDot, null, tint = colors.text, modifier = Modifier.size(20.dp))
+        Icon(statusIcon(task.status), null, tint = colors.text, modifier = Modifier.size(20.dp))
     }
 }
 
@@ -408,7 +431,7 @@ fun StatusMenu(model: InboxViewModel) = with(model) {
     val c = theme.colors
     BackHandler { showStatusMenu(null) }
     Box(Modifier.fillMaxSize().windowScrim(theme.menuScrim).pointerInput(Unit) { detectTapGestures { showStatusMenu(null) } }
-        .padding(20.dp), contentAlignment = Alignment.Center) {
+        .dialogFrame().padding(20.dp), contentAlignment = Alignment.Center) {
         Column(Modifier.widthIn(max = 340.dp).fillMaxWidth().shadow(5.dp, RoundedCornerShape(16.dp)).clip(RoundedCornerShape(16.dp))
             .background(c.cardBg).pointerInput(Unit) { detectTapGestures { } }.padding(20.dp)) {
             Text(t("taskStatus.changeStatus"), style = rnText(18, 600), color = c.text, textAlign = TextAlign.Center,
@@ -521,7 +544,7 @@ private fun DatesSheet(model: InboxViewModel) = with(model) {
     val c = theme.colors
     BackHandler { closeDates() }
     Box(Modifier.fillMaxSize().windowScrim(theme.menuScrim).pointerInput(Unit) { detectTapGestures { closeDates() } }
-        .padding(20.dp), contentAlignment = Alignment.Center) {
+        .dialogFrame().padding(20.dp), contentAlignment = Alignment.Center) {
         Column(Modifier.widthIn(max = 340.dp).fillMaxWidth().shadow(5.dp, RoundedCornerShape(16.dp)).clip(RoundedCornerShape(16.dp))
             .background(c.cardBg).pointerInput(Unit) { detectTapGestures { } }.padding(20.dp).testTag("dates-sheet")) {
             Text(sheet.getString("title"), style = rnText(18, 600), color = c.text, textAlign = TextAlign.Center,
@@ -587,12 +610,13 @@ data class Toast(val title: String?, val message: String, val tone: String, val 
 
 @Composable
 fun ToastCard(model: InboxViewModel, modifier: Modifier) {
+    if (!LocalPaneToasts.current) return
     val (title, message, tone, action, onAction) = model.toast ?: return
     val theme = LocalTheme.current
     val c = theme.colors
     val shape = RoundedCornerShape(18.dp)
     Row(
-        modifier.padding(horizontal = 16.dp).widthIn(max = 520.dp).fillMaxWidth().heightIn(min = 56.dp)
+        modifier.toastInPane().padding(horizontal = 16.dp).widthIn(max = 520.dp).fillMaxWidth().heightIn(min = 56.dp)
             .shadow(10.dp, shape).clip(shape).background(c.cardBg).rnBorder(1.dp, c.border, shape)
             .clickable { model.dismissToast() }.semantics { liveRegion = LiveRegionMode.Polite }
             .padding(start = 16.dp, end = 14.dp, top = 14.dp, bottom = 14.dp),

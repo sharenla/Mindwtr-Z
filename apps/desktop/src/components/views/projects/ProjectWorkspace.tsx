@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useCallback, useRef, useLayoutEffect, type Key, type ReactNode, type RefObject } from 'react';
+import { Fragment, useState, useMemo, useEffect, useCallback, useRef, useLayoutEffect, type Key, type ReactNode, type RefObject } from 'react';
 import { isGettingStartedProject } from '@mindwtr/core';
 import { GettingStartedActions } from '../../GettingStartedActions';
 import { useVirtualizer } from '@tanstack/react-virtual';
@@ -11,6 +11,7 @@ import { Attachment,
     getProjectToSectionEligibility,
     getSequentialProjectTaskCues,
     getProjectFlowMode,
+    getProjectCompletedGroupTitle,
     isTaskFinished,
     isTaskCompleted,
     type BulkOrganizeTaskUpdateInput,
@@ -27,7 +28,8 @@ import { Attachment,
     PROJECT_TASK_SORT_OPTIONS,
     resolveTaskSortByForFeatures,
     sortTasksBy,
-    splitCompletedTasks, tFallback, undoProjectDelete, updateProjectFromDraft, useTaskStore, } from '@mindwtr/core';
+    splitCompletedTasks, tFallback, undoProjectDelete, updateProjectFromDraft, useTaskStore,
+    buildQuickAddParseOptions, executeCaptureTransaction, parseQuickAdd, resolveNewProjectTaskStatus, } from '@mindwtr/core';
 import { useDndMonitor } from '@dnd-kit/core';
 import type { DragEndEvent } from '@dnd-kit/core';
 import { SortableContext, verticalListSortingStrategy, horizontalListSortingStrategy, arrayMove } from '@dnd-kit/sortable';
@@ -38,8 +40,10 @@ import { browseForLinkTarget } from '../../../lib/attachment-import';
 import { isTauriRuntime } from '../../../lib/runtime';
 import { TokenPickerModal } from '../../TokenPickerModal';
 import { TaskItem } from '../../TaskItem';
+import { useRecentlyCompletedRows } from '../list/useRecentlyCompletedRows';
 import { InlineMarkdown } from '../../Markdown';
 import { useUiStore } from '../../../store/ui-store';
+import { BackToReviewLink } from '../review/BackToReviewLink';
 import { BulkSelectionToolbar } from '../list/BulkSelectionToolbar';
 import { LIST_END_GAP, SortBySelect, VIEW_FILTER_INPUT } from '../list/list-toolbar';
 import { sortDoneTasksForListView } from '../list/done-sort';
@@ -54,6 +58,7 @@ import { isImeComposing } from '../../../lib/ime';
 import { showUndoToast } from '../../../lib/undo-registry';
 import { useMiddleMousePan } from './use-column-pan';
 import { appendProjectAttachments, useProjectAttachmentActions } from './useProjectAttachmentActions';
+import { pasteRichNote } from '../../../lib/rich-paste';
 import { useProjectSectionActions } from './useProjectSectionActions';
 import { useProjectWorkspaceStore } from './useProjectWorkspaceStore';
 import { ProjectDetailsHeader } from './ProjectDetailsHeader';
@@ -64,6 +69,11 @@ import { MoveSectionToProjectDialog } from './MoveSectionToProjectDialog';
 import { ProjectTaskToolbarMenu } from './ProjectTaskToolbarMenu';
 import { SectionNotesBlock } from './SectionNotesBlock';
 import { DraggableProjectTaskRow, SortableProjectTaskRow } from './SortableRows';
+import { writeProjectTaskMove } from './project-task-move';
+import { saveSortAsManualOrder } from './project-sort-once';
+import { ProjectInlineTaskInsert } from './ProjectInlineTaskInsert';
+import type { TaskInsertPosition } from '../../../contexts/keybinding-context';
+import { planKeyboardMove, type KeyboardMove, type ReorderDirection } from '../../../lib/keyboard-reorder';
 import { SectionDropZone, SortableSectionHeader, getSectionHeaderId, getSectionContainerId, getSectionIdFromContainer, NO_SECTION_CONTAINER } from './section-dnd';
 import {
     DEFAULT_AREA_COLOR,
@@ -72,7 +82,9 @@ import {
     toDateInputValue,
 } from './projects-utils';
 import { toDateTimeLocalValue } from '../../Task/task-item-helpers';
+import { isRowTaskEditorOpen } from '../../Task/task-editor-pane-context';
 import type { ConfirmationRequestOptions } from '../../../hooks/useConfirmDialog';
+import { projectsPanelShortcutLabel } from '../../../contexts/keybinding-context';
 
 
 const SECTION_NOTES_PREVIEW_MAX_CHARS = 300;
@@ -348,7 +360,7 @@ function ProjectSectionColumn({
             <div className="border-b border-border/50 px-3 py-2">{header}</div>
             {notes}
             {!collapsed && (
-                <div ref={columnScrollRef} className="max-h-[60vh] min-h-[5rem] overflow-y-auto p-3">
+                <div ref={columnScrollRef} data-fold-member={id} className="max-h-[60vh] min-h-[5rem] overflow-y-auto p-3">
                     {children(columnScrollRef)}
                 </div>
             )}
@@ -363,6 +375,30 @@ type BulkTokenPickerState = {
     action: 'add' | 'remove';
 } | null;
 
+
+const HIGHLIGHT_DURATION_MS = 4000;
+
+const scrollIntoViewWhenMounted = (selector: string): (() => void) => {
+    let retryTimer: number | null = null;
+    let cancelled = false;
+    let attempts = 0;
+    const scroll = () => {
+        if (cancelled) return;
+        const element = document.querySelector<HTMLElement>(selector);
+        if (element) {
+            element.scrollIntoView({ block: 'center', behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+            return;
+        }
+        if (attempts >= 8) return;
+        attempts += 1;
+        retryTimer = window.setTimeout(scroll, 50);
+    };
+    scroll();
+    return () => {
+        cancelled = true;
+        if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
+};
 
 type ProjectWorkspaceProps = {
 
@@ -492,13 +528,17 @@ export function ProjectWorkspace({
         settings,
     );
     const [projectDetailsExpanded, setProjectDetailsExpanded] = useState(false);
-    const [projectNotesExpanded, setProjectNotesExpanded] = useState(false);
+    const projectNotesExpanded = useUiStore((state) => (
+        selectedProjectId ? state.openProjectNotes.includes(selectedProjectId) : false
+    ));
+    const setProjectNotesOpen = useUiStore((state) => state.setProjectNotesOpen);
     const [isProjectDeleting, setIsProjectDeleting] = useState(false);
     const [bulkTokenPicker, setBulkTokenPicker] = useState<BulkTokenPickerState>(null);
     const [bulkOrganizeOpen, setBulkOrganizeOpen] = useState(false);
     const [completedTasksCollapsed, setCompletedTasksCollapsed] = useState(true);
     const [projectTaskToolbarCompact, setProjectTaskToolbarCompact] = useState(false);
     const editingTaskId = useUiStore((state) => state.editingTaskId);
+    const rowTaskEditorOpen = useUiStore(isRowTaskEditorOpen);
     const isFocusMode = useIsFocusMode();
     const projectScrollRef = useRef<HTMLDivElement | null>(null);
     const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -579,9 +619,10 @@ export function ProjectWorkspace({
             detail: {
                 initialProps: {
                     projectId: current.id,
-                    status: 'next',
+                    status: resolveNewProjectTaskStatus(useTaskStore.getState().settings),
                     ...(sectionId ? { sectionId } : {}),
                 },
+                statusIsProjectDefault: true,
             },
         }));
         return true;
@@ -624,7 +665,6 @@ export function ProjectWorkspace({
 
     useEffect(() => {
         setProjectDetailsExpanded(false);
-        setProjectNotesExpanded(false);
     }, [selectedProject?.id]);
 
     useEffect(() => {
@@ -666,6 +706,24 @@ export function ProjectWorkspace({
         });
     }, [getMutableSelectedProject, updateProject]);
 
+    const handleSaveSortAsManual = () => {
+        const current = getMutableSelectedProject();
+        if (!current || projectTaskSortBy === 'default') return;
+        void saveSortAsManualOrder({ reorderProjectTasks, updateProject }, current, allTasks, projectTaskSortBy)
+            .then((undo) => {
+                showUndoToast(tFallback(t, 'projects.savedSortAsManual', 'This order is now the manual order.'), () => {
+                    void undo().catch((error) => {
+                        reportError('Failed to undo saving the sort order', error);
+                        showToast(tFallback(t, 'projects.saveSortFailed', 'Could not save this order.'), 'error');
+                    });
+                }, t);
+            })
+            .catch((error) => {
+                reportError('Failed to save the sort order', error);
+                showToast(tFallback(t, 'projects.saveSortFailed', 'Could not save this order.'), 'error');
+            });
+    };
+
     const sortProjectTasks = useCallback((items: Task[]) => {
         if (projectTaskSortBy !== 'default') {
             return sortTasksBy(items, projectTaskSortBy);
@@ -678,6 +736,30 @@ export function ProjectWorkspace({
         return sortProjectTasks(projectTasks);
     }, [projectTasks, selectedProject, sortProjectTasks]);
 
+    const activeSortedProjectTasks = useMemo(
+        () => sortedProjectTasks.filter((task) => !isTaskFinished(task)),
+        [sortedProjectTasks],
+    );
+    const recentlyCompleted = useRecentlyCompletedRows(
+        `${selectedProjectId}|${normalizedSearchQuery}|${projectTaskSortBy}|${showCompletedTasks}`,
+        activeSortedProjectTasks,
+    );
+    const recentlyCompletedById = recentlyCompleted.retained;
+    const listedProjectTasks = useMemo(() => {
+        if (recentlyCompletedById.size === 0 || (showCompletedTasks && !shouldGroupCompletedTasks)) return sortedProjectTasks;
+        return [
+            ...recentlyCompleted.shown,
+            ...sortedProjectTasks.filter((task) => isTaskFinished(task) && !recentlyCompletedById.has(task.id)),
+        ];
+    }, [recentlyCompleted.shown, recentlyCompletedById, shouldGroupCompletedTasks, showCompletedTasks, sortedProjectTasks]);
+    const splitListedTasks = useCallback((items: Task[]) => {
+        if (recentlyCompletedById.size === 0) return splitCompletedTasks(items);
+        return {
+            activeTasks: items.filter((task) => !isTaskFinished(task) || recentlyCompletedById.has(task.id)),
+            completedTasks: items.filter((task) => isTaskFinished(task) && !recentlyCompletedById.has(task.id)),
+        };
+    }, [recentlyCompletedById]);
+
     const projectSections = useMemo(
         () => getProjectSectionsForView(selectedProject, sections, allSections),
         [allSections, sections, selectedProject],
@@ -689,21 +771,21 @@ export function ProjectWorkspace({
 
     const { activeTasks: orderedProjectTasks, completedTasks: completedProjectTasks } = useMemo(() => {
         if (!shouldExtractCompletedTasks) {
-            return { activeTasks: sortedProjectTasks, completedTasks: [] as Task[] };
+            return { activeTasks: listedProjectTasks, completedTasks: [] as Task[] };
         }
-        const { activeTasks, completedTasks } = splitCompletedTasks(sortedProjectTasks);
+        const { activeTasks, completedTasks } = splitListedTasks(listedProjectTasks);
         return {
             activeTasks,
             completedTasks: projectTaskSortBy === 'default' ? sortDoneTasksForListView(completedTasks) : completedTasks,
         };
-    }, [projectTaskSortBy, shouldExtractCompletedTasks, sortedProjectTasks]);
+    }, [listedProjectTasks, projectTaskSortBy, shouldExtractCompletedTasks, splitListedTasks]);
 
     const columnsLayout = hasProjectSections && storedProjectLayout === 'columns';
     const columnsScrollRef = useRef<HTMLDivElement | null>(null);
     const handleColumnsPointerDown = useMiddleMousePan(columnsScrollRef);
 
     const canDragSections = !isArchivedProject && projectSections.length > 1 && !showSectionPrompt && !movingSection
-        && !editingTaskId && !isCreatingProject && !Object.values(sectionNotesOpen).some(Boolean);
+        && !rowTaskEditorOpen && !isCreatingProject && !Object.values(sectionNotesOpen).some(Boolean);
 
     const handleReorderSection = useCallback((sectionId: string, overSectionId: string) => {
         const current = getMutableSelectedProject();
@@ -732,12 +814,12 @@ export function ProjectWorkspace({
     const orderSectionTasks = useCallback((items: Task[]) => {
         const sorted = sortProjectTasks(items);
         if (!shouldSortCompletedLastInSection) return sorted;
-        const { activeTasks, completedTasks } = splitCompletedTasks(sorted);
+        const { activeTasks, completedTasks } = splitListedTasks(sorted);
         return [
             ...activeTasks,
             ...(projectTaskSortBy === 'default' ? sortDoneTasksForListView(completedTasks) : completedTasks),
         ];
-    }, [projectTaskSortBy, shouldSortCompletedLastInSection, sortProjectTasks]);
+    }, [projectTaskSortBy, shouldSortCompletedLastInSection, sortProjectTasks, splitListedTasks]);
 
     const sectionTaskGroups = useMemo(() => {
         if (!selectedProjectId || projectSections.length === 0) {
@@ -818,8 +900,8 @@ export function ProjectWorkspace({
         return combined;
     }, [completedProjectTasks, completedTasksCollapsed, orderedProjectTasks, projectSections.length, sectionTaskGroups.sections, sectionTaskGroups.unsectioned]);
     const visibleProjectTaskIds = useMemo(
-        () => visibleProjectTaskList.map((task) => task.id),
-        [visibleProjectTaskList],
+        () => visibleProjectTaskList.filter((task) => !recentlyCompletedById.has(task.id)).map((task) => task.id),
+        [recentlyCompletedById, visibleProjectTaskList],
     );
 
 
@@ -837,6 +919,7 @@ export function ProjectWorkspace({
         moveSelectedTasks,
         organizeSelectedTasks,
         selectedIdsArray,
+        replaceSelection,
         selectionMode,
         selectAllVisibleTasks,
         setSelectionMode,
@@ -980,6 +1063,7 @@ export function ProjectWorkspace({
         [hasProjectSections, projectReferenceTasks, referenceTaskGroups, visibleProjectTaskList],
     );
     const [selectedTaskIndex, setSelectedTaskIndex] = useState(0);
+    const [inlineInsert, setInlineInsert] = useState<{ anchorId: string; position: TaskInsertPosition } | null>(null);
 
     const focusedHighlightIdRef = useRef<string | null>(null);
     useTaskListScope({
@@ -989,7 +1073,11 @@ export function ProjectWorkspace({
         setSelectedIndex: setSelectedTaskIndex,
         t,
         toggleSelect: (task) => toggleMultiSelect(task.id),
+        setSelectedIds: replaceSelection,
         openAddTask: isArchivedProject ? undefined : () => openProjectQuickAdd(),
+        getRecentlyCompletedFrom: (taskId) => recentlyCompletedById.get(taskId),
+        moveTasks: (taskIds, direction) => moveProjectTasksByKeyboard(taskIds, direction),
+        insertTask: (anchor, position) => openInlineInsert(anchor, position),
     });
 
     useEffect(() => {
@@ -1005,28 +1093,31 @@ export function ProjectWorkspace({
             focusedHighlightIdRef.current = highlightTaskId;
             focusTaskRowWhenMounted(highlightTaskId);
         }
-        let retryTimer: number | null = null;
-        let cancelled = false;
-        let attempts = 0;
-        const scrollHighlightedTask = () => {
-            if (cancelled) return;
-            const el = document.querySelector(`[data-task-id="${highlightTaskId}"]`) as HTMLElement | null;
-            if (el) {
-                el.scrollIntoView({ block: 'center', behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
-                return;
-            }
-            if (attempts >= 8) return;
-            attempts += 1;
-            retryTimer = window.setTimeout(scrollHighlightedTask, 50);
-        };
-        scrollHighlightedTask();
-        const timer = window.setTimeout(() => setHighlightTask(null), 4000);
+        const cancelScroll = scrollIntoViewWhenMounted(`[data-task-id="${highlightTaskId}"]`);
+        const timer = window.setTimeout(() => setHighlightTask(null), HIGHLIGHT_DURATION_MS);
         return () => {
-            cancelled = true;
-            if (retryTimer !== null) window.clearTimeout(retryTimer);
+            cancelScroll();
             window.clearTimeout(timer);
         };
     }, [highlightTaskId, orderedProjectTaskList, projectReferenceTasks, setHighlightTask]);
+
+    const revealSectionId = useUiStore((state) => state.projectView.revealSectionId);
+    const revealSectionIsListed = Boolean(revealSectionId) && projectSections.some((section) => section.id === revealSectionId);
+    const [highlightedSectionId, setHighlightedSectionId] = useState<string | null>(null);
+    useEffect(() => {
+        if (!revealSectionId || !revealSectionIsListed) return;
+        setProjectView({ revealSectionId: undefined });
+        setHighlightedSectionId(revealSectionId);
+    }, [revealSectionId, revealSectionIsListed, setProjectView]);
+    useEffect(() => {
+        if (!highlightedSectionId) return;
+        const cancelScroll = scrollIntoViewWhenMounted(`[data-section-id="${highlightedSectionId}"]`);
+        const timer = window.setTimeout(() => setHighlightedSectionId(null), HIGHLIGHT_DURATION_MS);
+        return () => {
+            cancelScroll();
+            window.clearTimeout(timer);
+        };
+    }, [highlightedSectionId]);
 
     const { taskIdsByContainer, taskIdToContainer } = useMemo(() => {
         const idsByContainer = new Map<string, string[]>();
@@ -1034,17 +1125,19 @@ export function ProjectWorkspace({
 
         sectionTaskGroups.sections.forEach((group) => {
             const containerId = getSectionContainerId(group.section.id);
-            const ids = group.tasks.map((task) => task.id);
+            const ids = group.tasks.filter((task) => !recentlyCompletedById.has(task.id)).map((task) => task.id);
             idsByContainer.set(containerId, ids);
             ids.forEach((id) => idToContainer.set(id, containerId));
         });
 
-        const unsectionedIds = sectionTaskGroups.unsectioned.map((task) => task.id);
+        const unsectionedIds = sectionTaskGroups.unsectioned
+            .filter((task) => !recentlyCompletedById.has(task.id))
+            .map((task) => task.id);
         idsByContainer.set(NO_SECTION_CONTAINER, unsectionedIds);
         unsectionedIds.forEach((id) => idToContainer.set(id, NO_SECTION_CONTAINER));
 
         return { taskIdsByContainer: idsByContainer, taskIdToContainer: idToContainer };
-    }, [sectionTaskGroups]);
+    }, [recentlyCompletedById, sectionTaskGroups]);
 
     const canReorderProjectTasks = !isArchivedProject && projectTaskSortBy === 'default';
 
@@ -1083,6 +1176,15 @@ export function ProjectWorkspace({
         const sourceItems = taskIdsByContainer.get(sourceContainer) ?? [];
         const destinationItems = taskIdsByContainer.get(destinationContainer) ?? [];
 
+        const writeMove = (nextSourceItems: string[], nextDestinationItems: string[]) => writeProjectTaskMove(
+            { reorderProjectTasks, updateTask },
+            current.id,
+            [activeId],
+            { containerId: sourceContainer, ids: nextSourceItems },
+            { containerId: destinationContainer, ids: nextDestinationItems },
+            () => getMutableSelectedProject()?.id === current.id,
+        ).catch(failTaskMove);
+
         if (sourceContainer === destinationContainer) {
             const oldIndex = sourceItems.indexOf(activeId);
             if (oldIndex === -1) return;
@@ -1091,9 +1193,7 @@ export function ProjectWorkspace({
                 : sourceItems.length - 1;
             if (newIndex === -1 || oldIndex === newIndex) return;
             const reordered = arrayMove(sourceItems, oldIndex, newIndex);
-            void Promise.resolve(
-                reorderProjectTasks(current.id, reordered, getSectionIdFromContainer(sourceContainer), activeId),
-            ).catch(failTaskMove);
+            void writeMove(reordered, reordered);
             return;
         }
 
@@ -1106,25 +1206,141 @@ export function ProjectWorkspace({
         const overIndex = taskIdToContainer.has(overId) ? nextDestinationItems.indexOf(overId) : -1;
         const insertIndex = overIndex === -1 ? nextDestinationItems.length : overIndex;
         nextDestinationItems.splice(insertIndex, 0, activeId);
-
-        const nextSectionId = getSectionIdFromContainer(destinationContainer) ?? undefined;
-        void (async () => {
-            const updateResult = await Promise.resolve(updateTask(activeId, { sectionId: nextSectionId }));
-            if (updateResult && updateResult.success === false) {
-                throw new Error(updateResult.error || 'Failed to move task');
-            }
-            if (getMutableSelectedProject()?.id !== current.id) return;
-            if (nextSourceItems.length > 0) {
-                await Promise.resolve(
-                    reorderProjectTasks(current.id, nextSourceItems, getSectionIdFromContainer(sourceContainer)),
-                );
-            }
-            if (getMutableSelectedProject()?.id !== current.id) return;
-            await Promise.resolve(
-                reorderProjectTasks(current.id, nextDestinationItems, getSectionIdFromContainer(destinationContainer), activeId),
-            );
-        })().catch(failTaskMove);
+        void writeMove(nextSourceItems, nextDestinationItems);
     }, [canDragSections, canReorderProjectTasks, getMutableSelectedProject, handleReorderSection, isArchivedProject, reorderProjectTasks, selectedProject, showToast, t, taskIdToContainer, taskIdsByContainer, updateTask]);
+
+    const openInlineInsert = (anchor: Task, position: TaskInsertPosition): boolean => {
+        if (isArchivedProject) return true;
+        if (!canReorderProjectTasks || selectionMode || isTaskFinished(anchor) || !taskIdToContainer.has(anchor.id)) {
+            return openProjectQuickAdd(anchor.sectionId);
+        }
+        setInlineInsert({ anchorId: anchor.id, position });
+        return true;
+    };
+
+    useEffect(() => {
+        if (inlineInsert && (selectionMode || !canReorderProjectTasks || !taskIdToContainer.has(inlineInsert.anchorId))) {
+            setInlineInsert(null);
+        }
+    }, [canReorderProjectTasks, inlineInsert, selectionMode, taskIdToContainer]);
+
+    const closeInlineInsert = (refocus: boolean) => {
+        const anchorId = inlineInsert?.anchorId;
+        setInlineInsert(null);
+        if (refocus && anchorId) focusTaskRowWhenMounted(anchorId);
+    };
+
+    const submitInlineInsert = async (text: string): Promise<boolean> => {
+        const insert = inlineInsert;
+        const current = getMutableSelectedProject();
+        const containerId = insert ? taskIdToContainer.get(insert.anchorId) : undefined;
+        if (!insert || !current || !containerId) {
+            setInlineInsert(null);
+            return false;
+        }
+        const sectionId = getSectionIdFromContainer(containerId);
+        const failMessage = tFallback(t, 'task.addFailed', 'Failed to add task');
+        try {
+            const { addTask, addProject, settings: currentSettings } = useTaskStore.getState();
+            const parsed = parseQuickAdd(text, projects, new Date(), areas, buildQuickAddParseOptions(settings, { tasks: allTasks }));
+            const transaction = await executeCaptureTransaction(
+                {
+                    parsed,
+                    rawInput: text,
+                    projects,
+                    initialProps: { projectId: current.id, status: resolveNewProjectTaskStatus(currentSettings), ...(sectionId ? { sectionId } : {}) },
+                    statusIsProjectDefault: true,
+                },
+                { addProject, addTask },
+            );
+            if (!transaction.success) {
+                if (transaction.reason === 'invalid-date-command') {
+                    showToast(`${t('quickAdd.invalidDateCommand')}: ${transaction.invalidDateCommands.join(', ')}`, 'error');
+                } else if (transaction.reason !== 'empty-title') {
+                    showToast(failMessage, 'error');
+                }
+                return false;
+            }
+            const createdId = transaction.createdTaskId;
+            const staysHere = transaction.props.projectId === current.id && (transaction.props.sectionId ?? null) === sectionId;
+            if (!createdId || !staysHere) {
+                setInlineInsert(null);
+                return true;
+            }
+            const ids = (taskIdsByContainer.get(containerId) ?? []).filter((id) => id !== createdId);
+            const anchorIndex = ids.indexOf(insert.anchorId);
+            ids.splice(insert.position === 'above' ? anchorIndex : anchorIndex + 1, 0, createdId);
+            await reorderProjectTasks(current.id, ids, sectionId, createdId);
+            setInlineInsert({ anchorId: createdId, position: 'below' });
+            return true;
+        } catch (error) {
+            reportError('Failed to add task inline', error);
+            showToast(failMessage, 'error');
+            return false;
+        }
+    };
+
+    const withInlineInsert = (taskId: string, row: ReactNode) => (
+        inlineInsert?.anchorId === taskId ? (
+            <Fragment key={taskId}>
+                {inlineInsert.position === 'above' && renderInlineInsert('above')}
+                {row}
+                {inlineInsert.position === 'below' && renderInlineInsert('below')}
+            </Fragment>
+        ) : row
+    );
+
+    const renderInlineInsert = (position: TaskInsertPosition) => (
+        <ProjectInlineTaskInsert
+            key={`inline-insert-${position}`}
+            label={position === 'above'
+                ? tFallback(t, 'keybindings.list.insertAbove', 'New task above')
+                : tFallback(t, 'keybindings.list.insertBelow', 'New task below')}
+            placeholder={t('projects.addTaskPlaceholder')}
+            projects={projects}
+            areas={areas}
+            contexts={allTokens}
+            onSubmit={submitInlineInsert}
+            onClose={() => closeInlineInsert(true)}
+            onDismiss={() => closeInlineInsert(false)}
+        />
+    );
+
+    const moveProjectTasksByKeyboard = (taskIds: string[], direction: ReorderDirection): KeyboardMove | 'sorted' | null => {
+        const current = getMutableSelectedProject();
+        if (!current || isArchivedProject) return null;
+        if (!canReorderProjectTasks) return 'sorted';
+        const openTaskIds = new Set(orderedProjectTaskList.filter((task) => !isTaskFinished(task)).map((task) => task.id));
+        const containerIds = [
+            ...sectionTaskGroups.sections
+                .filter((group) => !group.section.isCollapsed)
+                .map((group) => getSectionContainerId(group.section.id)),
+            NO_SECTION_CONTAINER,
+        ];
+        const groups = containerIds.map((containerId) => (
+            (taskIdsByContainer.get(containerId) ?? []).filter((id) => openTaskIds.has(id))
+        ));
+        const plan = planKeyboardMove(groups, taskIds, direction);
+        if (!plan) return null;
+        const destinationIds = plan.groups[plan.destinationGroup];
+        const movedIds = destinationIds.filter((id) => taskIds.includes(id));
+        const sourceContainer = containerIds[plan.sourceGroup];
+        const destinationContainer = containerIds[plan.destinationGroup];
+        const actions = { reorderProjectTasks, updateTask };
+        const isCurrent = () => getMutableSelectedProject()?.id === current.id;
+        return {
+            mergeKey: `project:${current.id}:${movedIds.join(',')}`,
+            position: destinationIds.indexOf(movedIds[0]) + 1,
+            count: destinationIds.length,
+            commit: () => writeProjectTaskMove(actions, current.id, movedIds,
+                { containerId: sourceContainer, ids: plan.groups[plan.sourceGroup] },
+                { containerId: destinationContainer, ids: destinationIds },
+                isCurrent),
+            restore: () => writeProjectTaskMove(actions, current.id, movedIds,
+                { containerId: destinationContainer, ids: groups[plan.destinationGroup] },
+                { containerId: sourceContainer, ids: groups[plan.sourceGroup] }),
+        };
+    };
 
     useEffect(() => {
         taskDragEndRef.current = handleTaskDragEnd;
@@ -1133,13 +1349,33 @@ export function ProjectWorkspace({
         };
     }, [handleTaskDragEnd, taskDragEndRef]);
 
+    const renderRecentlyCompletedTask = (task: Task) => (
+        <div key={task.id} className="flex items-start gap-2">
+            <div className="min-w-0 flex-1">
+                <TaskItem
+                    task={task}
+                    project={selectedProject}
+                    enableDoubleClickEdit
+                    showProjectBadgeInActions={false}
+                    showProjectBadgeInMetadata={false}
+                    interactionDisabled={isArchivedProject}
+                    recentlyCompletedFrom={recentlyCompletedById.get(task.id)}
+                    dragHandle={isArchivedProject ? undefined : <span aria-hidden="true" className="block h-6 w-6" />}
+                />
+            </div>
+        </div>
+    );
+
     const renderSortableTasks: RenderProjectTasks = (list, scrollRef = projectScrollRef) => (
-        <SortableContext items={list.map((task) => task.id)} strategy={verticalListSortingStrategy}>
+        <SortableContext
+            items={list.filter((task) => !recentlyCompletedById.has(task.id)).map((task) => task.id)}
+            strategy={verticalListSortingStrategy}
+        >
             <ProjectTaskRows
                 tasks={list}
                 scrollRef={scrollRef}
-                pinnedTaskId={editingTaskId ?? highlightTaskId}
-                renderTask={(task) => (
+                pinnedTaskId={editingTaskId ?? inlineInsert?.anchorId ?? highlightTaskId}
+                renderTask={(task) => recentlyCompletedById.has(task.id) ? renderRecentlyCompletedTask(task) : withInlineInsert(task.id, (
                     <SortableProjectTaskRow
                         key={task.id}
                         task={task}
@@ -1152,7 +1388,7 @@ export function ProjectWorkspace({
                         laterSequenceLabel={laterSequenceLabel}
                         dragLabel={`${t('board.dragTask')}: ${t('task.moveToProjectOrArea')}`}
                     />
-                )}
+                ))}
             />
         </SortableContext>
     );
@@ -1162,7 +1398,7 @@ export function ProjectWorkspace({
             tasks={list}
             scrollRef={scrollRef}
             pinnedTaskId={editingTaskId ?? highlightTaskId}
-            renderTask={(task) => (
+            renderTask={(task) => recentlyCompletedById.has(task.id) ? renderRecentlyCompletedTask(task) : (
                 <DraggableProjectTaskRow
                     key={task.id}
                     task={task}
@@ -1196,6 +1432,7 @@ export function ProjectWorkspace({
                     selectionMode={selectionMode}
                     isMultiSelected={multiSelectedIds.has(task.id)}
                     onToggleSelect={(options) => toggleMultiSelect(task.id, options)}
+                    recentlyCompletedFrom={recentlyCompletedById.get(task.id)}
                 />
             )}
         />
@@ -1225,7 +1462,7 @@ export function ProjectWorkspace({
 
     const renderCompletedTaskGroup = () => {
         if (completedProjectTasks.length === 0) return null;
-        const completedLabel = resolveText('list.done', resolveText('status.done', 'Completed'));
+        const completedLabel = getProjectCompletedGroupTitle(completedProjectTasks, t);
         const renderCompletedTasks = selectionMode ? renderSelectableTasks : renderStaticTasks;
 
         return (
@@ -1297,6 +1534,7 @@ export function ProjectWorkspace({
                 sectionId={group.section.id}
                 label={`${resolveText('projects.reorderSections', 'Reorder sections')}: ${group.section.title}`}
                 disabled={!canDragSections}
+                highlighted={highlightedSectionId === group.section.id}
             >
             <div className="flex flex-wrap items-center justify-between gap-2">
                 <button
@@ -1311,6 +1549,8 @@ export function ProjectWorkspace({
                         }
                         handleToggleSection(group.section);
                     }}
+                    aria-expanded={!isCollapsed}
+                    data-fold-toggle={getSectionContainerId(group.section.id)}
                     className="project-section-title flex min-w-0 items-center gap-3 text-base font-semibold"
                 >
                     {isCollapsed ? (
@@ -1411,6 +1651,7 @@ export function ProjectWorkspace({
             return (
                 <SectionNotesBlock
                     markdown={section.description || ''}
+                    attachments={selectedProject?.attachments}
                     readOnly={isArchivedProject}
                     compactPadding={compactPadding}
                     onEdit={() => setSectionNotesOpen((prev) => ({ ...prev, [section.id]: true }))}
@@ -1424,6 +1665,7 @@ export function ProjectWorkspace({
             return (
                 <SectionNotesBlock
                     markdown={section.description || ''}
+                    attachments={selectedProject?.attachments}
                     readOnly
                     compactPadding={compactPadding}
                     onEdit={() => undefined}
@@ -1451,6 +1693,7 @@ export function ProjectWorkspace({
                     className="min-h-[90px] w-full resize-y rounded border border-border bg-background p-2 text-xs focus:bg-accent/5 focus:outline-none"
                     placeholder={t('projects.sectionNotesPlaceholder')}
                     defaultValue={section.description || ''}
+                    onPaste={(event) => pasteRichNote(event, importPastedProjectImage)}
                     onKeyDown={(event) => {
                         if (isImeComposing(event)) return;
                         if (event.key === 'Escape' || (event.key === 'Enter' && (event.metaKey || event.ctrlKey))) {
@@ -1566,7 +1809,7 @@ export function ProjectWorkspace({
                             </div>
                             {renderSectionNotes(group.section, isCollapsed, 'vertical')}
                             {!isCollapsed && (
-                                <div className="px-1 py-1">
+                                <div data-fold-member={getSectionContainerId(group.section.id)} className="px-1 py-1">
                                     {group.tasks.length > 0 ? (
                                         renderTasks(group.tasks)
                                     ) : (
@@ -1621,7 +1864,7 @@ export function ProjectWorkspace({
     );
 
     const visibleAttachments = (selectedProject?.attachments || []).filter((attachment) => !attachment.deletedAt);
-    const completedProjectTaskCount = projectAllTasks.filter((task) => task.status === 'done').length;
+    const completedProjectTaskCount = projectAllTasks.filter((task) => isTaskFinished(task)).length;
     const projectProgress = (() => {
         if (!selectedProjectId) return null;
         if (isArchivedProject) {
@@ -1751,6 +1994,7 @@ export function ProjectWorkspace({
         addProjectLinkAttachment,
         addProjectFolderLinkAttachment,
         removeProjectAttachment,
+        importPastedProjectImage,
     } = useProjectAttachmentActions({
         t,
         selectedProject,
@@ -1837,6 +2081,9 @@ export function ProjectWorkspace({
             addSectionLabel={t('projects.addSection')}
             showAddSection={!isArchivedProject}
             onAddSection={handleAddSection}
+            saveSortLabel={tFallback(t, 'projects.saveSortAsManual', 'Save as manual order')}
+            showSaveSort={!isArchivedProject && projectTaskSortBy !== 'default'}
+            onSaveSort={handleSaveSortAsManual}
         />
     ) : null;
 
@@ -1845,7 +2092,7 @@ export function ProjectWorkspace({
             type="button"
             onClick={onToggleProjectsSidebar}
             className="inline-flex h-9 w-9 flex-none items-center justify-center rounded-md border border-border bg-background text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
-            title={expandProjectsSidebarLabel}
+            title={`${expandProjectsSidebarLabel} (${projectsPanelShortcutLabel()})`}
             aria-label={expandProjectsSidebarLabel}
             aria-expanded={false}
         >
@@ -1905,6 +2152,7 @@ export function ProjectWorkspace({
                                     {tFallback(t, 'common.loading', 'Loading...')}
                                 </div>
                             )}
+                            <BackToReviewLink projectId={selectedProject.id} label={t('review.backToReview')} />
                             <ProjectDetailsHeader
                                 expandProjectsButton={expandProjectsButton}
                                 primaryAction={projectAddTaskButton}
@@ -2019,7 +2267,7 @@ export function ProjectWorkspace({
                                     type="button"
                                     data-project-notes-disclosure
                                     aria-expanded={projectNotesExpanded}
-                                    onClick={() => setProjectNotesExpanded((value) => !value)}
+                                    onClick={() => setProjectNotesOpen(selectedProject.id, !projectNotesExpanded)}
                                     className="flex h-12 w-full items-center justify-between border-b border-border/50 px-1 text-left text-base font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
                                 >
                                     <span className="inline-flex items-center gap-3"><FileText className="h-5 w-5" aria-hidden="true" />{t('project.notes')}</span>
@@ -2029,6 +2277,7 @@ export function ProjectWorkspace({
                                 </button>
                                 {projectNotesExpanded && (
                                     <ProjectNotesSection
+                                            key={selectedProject.id}
                                             project={selectedProject}
                                             showNotesPreview={showNotesPreview}
                                             onTogglePreview={() => setShowNotesPreview((value) => !value)}
@@ -2041,6 +2290,7 @@ export function ProjectWorkspace({
                                             onOpenAttachment={openAttachment}
                                             onRemoveAttachment={removeProjectAttachment}
                                             onUpdateNotes={(value) => updateMutableSelectedProject({ supportNotes: value })}
+                                            onImportPastedImage={importPastedProjectImage}
                                             t={t}
                                             language={language}
                                             readOnly={isArchivedProject}

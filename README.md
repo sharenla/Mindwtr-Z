@@ -1,6 +1,6 @@
 # Mindwtr Z
 
-**An unofficial macOS fork of [Mindwtr](https://github.com/dongdongbh/Mindwtr), based on [v1.4.0](https://github.com/dongdongbh/Mindwtr/tree/v1.4.0).** A Chinese-language daily dashboard, expandable task rows and a separate local profile. Sync is disabled in this experimental build.
+**An unofficial macOS fork of [Mindwtr](https://github.com/dongdongbh/Mindwtr), based on [v1.4.1](https://github.com/dongdongbh/Mindwtr/tree/v1.4.1).** A Chinese-language daily dashboard, expandable task rows and a separate local profile. Sync is disabled in this experimental build.
 
 Mindwtr Z 是基于 Mindwtr 的非官方 macOS 分支。打开今日工作台，就能看到今天想完成的事、需要跟进的交付，以及每个项目下一步可以做什么。
 

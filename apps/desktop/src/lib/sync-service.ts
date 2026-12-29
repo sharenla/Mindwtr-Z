@@ -37,6 +37,8 @@ import {
     performSyncCycle,
     normalizeAppData,
     normalizeWebdavUrl,
+    forgetCheckedSyncLibrary,
+    isSyncLocationEmpty,
     probeWebdavSyncCompatibility,
     normalizeCloudUrl,
     runDataTransferTransaction,
@@ -109,6 +111,14 @@ import { showSyncErrorToast } from './sync-error-toast';
 import { logInfo, logSyncError, logWarn, sanitizeLogMessage } from './app-log';
 import { useUiStore } from '../store/ui-store';
 import { markLocalSqliteWrite, markLocalWrite } from './local-data-watcher';
+import {
+    checkDesktopIdleSnapshotFresh,
+    consumeDesktopIdleSnapshotDropReason,
+    getDesktopIdleSnapshotEpoch,
+    invalidateDesktopIdleSnapshot,
+    recordDesktopIdleSnapshotRead,
+    resetDesktopIdleSnapshotGuardForTests,
+} from './desktop-idle-snapshot-guard';
 import { ExternalCalendarService } from './external-calendar-service';
 import { webStorage } from './storage-adapter-web';
 import { buildChangedEntityBaseline } from './storage-save-baseline';
@@ -131,6 +141,7 @@ import {
 } from './sync-attachment-backends';
 import {
     clearCloudKitWriteBaseline,
+    cloudKitLibrarySizeStore,
     ensureCloudKitReady,
     readRemoteCloudKit,
     writeRemoteCloudKit,
@@ -364,6 +375,13 @@ const runSyncDocumentWriteExclusive = <T>(operation: () => Promise<T>): Promise<
     return runSyncRestoreExclusive(() => runSerializedSyncDocumentWriteOperation(operation, admission));
 };
 
+export const externalSyncMergedMessage = (conflicts: number, language: string): string => {
+    const translate = getTranslator(language);
+    return conflicts > 0
+        ? resolveI18nText(translate, 'settings.externalSyncMergedConflicts', { values: { count: conflicts } })
+        : resolveI18nText(translate, 'settings.externalSyncMerged');
+};
+
 const resolveSyncText = (key: string, fallback: string): string => resolveI18nText(
     getTranslator(getStoreState().settings?.language ?? 'en'),
     key,
@@ -531,14 +549,43 @@ const mergeLocalSyncStatus = (data: AppData): AppData => {
 
 
 let lastObservedPersistedDataForSync: AppData | null = null;
+let lastObservedIsSqliteRead = false;
 
-const readLocalDataForSync = async (): Promise<AppData> => {
+const readSqliteDataVersionOrNull = async (): Promise<number | null> => {
+    if (!isTauriRuntimeEnv()) return null;
+    try {
+        const version = await invokeSyncNative<unknown>('get_sqlite_data_version');
+        return typeof version === 'number' && Number.isFinite(version) ? version : null;
+    } catch {
+        return null;
+    }
+};
+
+const readLocalDataForSync = async (options: { savedOnly?: boolean } = {}): Promise<AppData> => {
+    const droppedReason = consumeDesktopIdleSnapshotDropReason();
+    if (droppedReason) {
+        logSyncInfo('Desktop sync idle snapshot checked', {
+            releaseCheck: 'v1.4.1/desktop-idle-sync-snapshot',
+            outcome: 'dropped',
+            reason: droppedReason,
+        });
+    }
     if (isTauriRuntimeEnv()) {
         try {
+            const epochBefore = getDesktopIdleSnapshotEpoch();
+            const versionBefore = await readSqliteDataVersionOrNull();
             const persisted = await invokeSyncNative<AppData>('get_data');
+            const versionAfter = await readSqliteDataVersionOrNull();
+            recordDesktopIdleSnapshotRead(
+                versionBefore !== null && versionAfter === versionBefore ? versionBefore : null,
+                epochBefore,
+            );
             lastObservedPersistedDataForSync = persisted;
+            lastObservedIsSqliteRead = true;
             return mergeLocalSyncStatus(normalizeAppData(persisted));
         } catch (error) {
+            recordDesktopIdleSnapshotRead(null, getDesktopIdleSnapshotEpoch());
+            if (options.savedOnly) throw error;
             logSyncWarning('Failed to read persisted local data for sync; using in-memory snapshot', error);
         }
     } else {
@@ -557,6 +604,27 @@ const readLocalDataForSync = async (): Promise<AppData> => {
         people: [...state._allPeople],
         settings: state.settings ?? {},
     });
+};
+
+class LocalDataUnsafeError extends Error {}
+
+const readSavedLocalDataForKeepLocal = async (): Promise<AppData> => {
+    let reason: 'save-failed' | 'read-failed' | 'database-damaged' = 'save-failed';
+    try {
+        await syncServiceDependencies.flushPendingSave();
+        reason = 'read-failed';
+        const saved = await readLocalDataForSync({ savedOnly: true });
+        if (!await invokeSyncNative<boolean>('is_database_damaged')) return saved;
+        reason = 'database-damaged';
+    } catch (error) {
+        logSyncWarning('Keep local could not save or read the local data', error);
+    }
+    void syncServiceDependencies.logInfo('Keep local refused', {
+        scope: 'sync',
+        extra: { releaseCheck: 'v1.4.1/desktop-keep-local-refused', reason },
+        force: true,
+    });
+    throw new LocalDataUnsafeError('Keep local refused');
 };
 
 
@@ -592,19 +660,26 @@ async function persistLocalDataForSync(
     syncServiceDependencies.markLocalWrite(data);
     syncServiceDependencies.markLocalSqliteWrite();
     const baseline = options.baseline ?? lastObservedPersistedDataForSync;
+    const baselineIsSqliteRead = options.baseline !== undefined || lastObservedIsSqliteRead;
     const baselineEntities = options.mode
         ? undefined
         : baseline
             ? buildChangedEntityBaseline(baseline, data)
             : undefined;
     const args: Record<string, unknown> = { data };
-    if (baselineEntities) args.baselineEntities = baselineEntities;
+    if (baselineEntities) {
+        args.baselineEntities = baselineIsSqliteRead
+            ? { ...baselineEntities, mergeSyncTaskEdits: true }
+            : baselineEntities;
+    }
     if (options.mode) args.mode = options.mode;
     if (options.expectedData) args.expectedData = options.expectedData;
     const canonical = await invokeSyncNative<AppData>('save_data', args);
 
 
     lastObservedPersistedDataForSync = data;
+    lastObservedIsSqliteRead = false;
+    invalidateDesktopIdleSnapshot('external-change');
     syncServiceDependencies.markLocalSqliteWrite();
     return canonical;
 }
@@ -836,9 +911,10 @@ const getSyncConfigDeps = () => ({
 });
 
 
-const writeSyncBackendDirect = (backend: SyncBackend): Promise<void> => (
-    writeSyncBackend(backend, getSyncConfigDeps())
-);
+const writeSyncBackendDirect = (backend: SyncBackend): Promise<void> => {
+    SyncService.noteSyncLocationChange();
+    return writeSyncBackend(backend, getSyncConfigDeps());
+};
 const readCloudProviderDirect = (): Promise<CloudProvider> => (
     readCloudProvider(getSyncConfigDeps())
 );
@@ -873,6 +949,8 @@ type SyncRunOptions = {
 
 
     ignorePendingRemoteWriteBackoff?: boolean;
+
+    runAttachmentCleanupNow?: boolean;
 };
 
 
@@ -994,6 +1072,7 @@ const resolveDropboxAccessTokenForContext = async (
 
 
 const ACTIVATION_PROBE_IDLE_WAIT_MS = 90_000;
+const MAX_SYNCS_TO_REACH_ATTACHMENT_CLEANUP = 3;
 const SYNC_BACKEND_HINT_KEY = 'mindwtr-last-known-sync-backend';
 const SYNC_BACKEND_VALUES: readonly SyncBackend[] = ['off', 'file', 'webdav', 'cloud', 'cloudkit'];
 const readSyncBackendHint = (): SyncBackend | null => {
@@ -1091,6 +1170,7 @@ export class SyncService {
     private static lastWrittenHash: string | null = null;
     private static lastObservedHash: string | null = null;
     private static lastSuccessfulSyncLocalChangeAt = 0;
+    private static hasSyncedSinceStart = false;
     private static ignoreFileEventsUntil = 0;
     private static fileWriteIgnoreActive = false;
     private static externalSyncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1204,6 +1284,10 @@ export class SyncService {
         }
     }
 
+
+    static noteSyncLocationChange(): void {
+        SyncService.hasSyncedSinceStart = false;
+    }
 
     static async noteSyncBackendPersisted(backend: SyncBackend): Promise<void> {
         if (SyncService.lastConfigurationSnapshot) {
@@ -1339,6 +1423,7 @@ export class SyncService {
 
 
         SyncService.syncOrchestrator.reset();
+        resetDesktopIdleSnapshotGuardForTests();
         await runSyncDocumentExclusive(async () => undefined);
         await SyncService.legacyMigrationPromise?.catch(() => undefined);
         await SyncService.stopFileWatcher();
@@ -1361,6 +1446,7 @@ export class SyncService {
         SyncService.lastWrittenHash = null;
         SyncService.lastObservedHash = null;
         SyncService.lastSuccessfulSyncLocalChangeAt = 0;
+        SyncService.hasSyncedSinceStart = false;
         SyncService.ignoreFileEventsUntil = 0;
         SyncService.fileWriteIgnoreActive = false;
         SyncService.externalSyncTimer = null;
@@ -1372,6 +1458,7 @@ export class SyncService {
         SyncService.pendingDropboxFinalizeHandles.clear();
         SyncService.pendingDropboxCredentialHandleListeners.clear();
         clearFastSyncState();
+        forgetCheckedSyncLibrary();
         clearLocalSyncStatus();
         clearAttachmentSyncState();
     }
@@ -1931,6 +2018,7 @@ export class SyncService {
     private static async probeWebDavCompatibility(
         config: { url: string; username?: string; password?: string; hasPassword?: boolean; allowInsecureHttp?: boolean },
         allowLegacyPlaintext: boolean,
+        onEmptyLocation?: () => void,
     ): Promise<'strong-etag' | 'legacy-plaintext'> {
         const url = config.url.trim();
         if (!url) throw new Error('WebDAV URL not configured');
@@ -1950,6 +2038,7 @@ export class SyncService {
                 username: config.username?.trim(),
                 password,
                 fetcher: fetcher ?? fetch,
+                onEmptyLocation,
             }, {
                 requireStrongEtag: !allowLegacyPlaintext,
             });
@@ -1963,21 +2052,24 @@ export class SyncService {
         }
     }
 
-    static async testWebDavConnection(config: { url: string; username?: string; password?: string; hasPassword?: boolean; allowInsecureHttp?: boolean }): Promise<void> {
+    static async testWebDavConnection(config: { url: string; username?: string; password?: string; hasPassword?: boolean; allowInsecureHttp?: boolean }): Promise<{ locationIsEmpty: boolean }> {
+        let locationIsEmpty = false;
         const encryptionStatus = await readSyncEncryptionStatus();
         const compatibility = await SyncService.probeWebDavCompatibility(
             config,
             isLegacyWebdavPlaintextPostureAllowed(encryptionStatus),
+            () => { locationIsEmpty = true; },
         );
         if (compatibility === 'strong-etag') rememberWebdavCapabilityProof(config);
+        return { locationIsEmpty };
     }
 
 
-    static async testCloudConnection(config: { url: string; token?: string; allowInsecureHttp?: boolean }): Promise<void> {
+    static async testCloudConnection(config: { url: string; token?: string; allowInsecureHttp?: boolean }): Promise<{ locationIsEmpty: boolean }> {
         const normalizedUrl = normalizeCloudUrl(config.url.trim());
         if (!normalizedUrl) throw new Error('Self-hosted server URL is not configured.');
         try {
-            await cloudGetJson<unknown>(normalizedUrl, {
+            const document = await cloudGetJson<unknown>(normalizedUrl, {
                 allowInsecureHttp: config.allowInsecureHttp,
                 token: config.token,
                 fetcher: (await getTauriFetch()) ?? fetch,
@@ -1994,6 +2086,7 @@ export class SyncService {
                     });
                 }
             }
+            return { locationIsEmpty: isSyncLocationEmpty(document) };
         } catch (error) {
             logSyncWarning('Self-hosted connection test failed', error);
             throw error;
@@ -2062,7 +2155,10 @@ export class SyncService {
                     readConfiguration: (requirements) => SyncService.readPersistedSyncConfiguration(requirements),
                     writeBackend: writeSyncBackendDirect,
                     writeSyncPath: (path) => SyncService.setSyncPath(path),
-                    clearSyncPath: () => clearSyncPath(getSyncConfigDeps()),
+                    clearSyncPath: () => {
+                        SyncService.noteSyncLocationChange();
+                        return clearSyncPath(getSyncConfigDeps());
+                    },
                     writeWebDav: (webdav) => SyncService.setWebDavConfig({
                         ...webdav,
                         replacePassword: true,
@@ -2337,6 +2433,7 @@ export class SyncService {
 
 
     static async setSyncPath(path: string): Promise<{ success: boolean; path: string; error?: string }> {
+        SyncService.noteSyncLocationChange();
         return writeSyncPath(path, getSyncConfigDeps());
     }
 
@@ -2377,6 +2474,7 @@ export class SyncService {
                 ...(lastSyncHistory ? { lastSyncHistory } : {}),
             });
             SyncService.lastSuccessfulSyncLocalChangeAt = syncedChangeAt;
+            SyncService.hasSyncedSinceStart = true;
             if (getStoreState().lastDataChangeAt !== syncedChangeAt) {
                 void syncServiceDependencies.logInfo('Sync kept an edit made while the sync status was saved pending', {
                     scope: 'sync',
@@ -2640,7 +2738,7 @@ export class SyncService {
                     { ownerId: 'mindwtr-desktop', purpose: 'ordinary-sync' },
                 );
             },
-            webdavGet: async () => {
+            webdavGet: async (options) => {
 
 
                 const normalizedUrl = ctx.syncUrl!;
@@ -2672,6 +2770,7 @@ export class SyncService {
                         signal: context.requestAbortController.signal,
                         material: encryptionMaterial ?? undefined,
                         cryptoPrims: desktopSyncCryptoPrimitives,
+                        ifNoneMatch: options?.ifNoneMatch,
                     }),
                     WEBDAV_READ_RETRY_OPTIONS,
                 ));
@@ -2822,7 +2921,7 @@ export class SyncService {
             },
             cloudKitWrite: async (sanitized) => {
                 context.cloudKitReadPositionPending = true;
-                await syncServiceDependencies.writeRemoteCloudKit(sanitized);
+                return syncServiceDependencies.writeRemoteCloudKit(sanitized);
             },
             resolveDropboxToken: (forceRefresh) => SyncService.runDropboxTransientRetry(
                 () => resolveDropboxAccessTokenForContext(context, forceRefresh)
@@ -2997,6 +3096,7 @@ export class SyncService {
     }
 
     private static hasPendingLocalChangesForExternalSync(): boolean {
+        if (!SyncService.hasSyncedSinceStart) return false;
         const state = getStoreState();
         if (!state.settings?.lastSyncAt) return false;
         if (state.lastDataChangeAt <= 0) return false;
@@ -3011,7 +3111,7 @@ export class SyncService {
 
     static async resolveExternalSyncChange(
         resolution: ExternalSyncChangeResolution
-    ): Promise<{ success: boolean; stats?: MergeStats; error?: string }> {
+    ): Promise<{ success: boolean; stats?: MergeStats; error?: string; localDataUnsafe?: true }> {
         if (!isTauriRuntimeEnv()) return { success: false, error: 'Desktop runtime is required.' };
         const backend = await SyncService.getSyncBackend();
         if (backend !== 'file') return { success: false, error: 'External file conflict handling is only available for file sync.' };
@@ -3028,8 +3128,7 @@ export class SyncService {
                 await runSyncDocumentExclusive(async () => {
                     const leaseToken = await acquireFileSyncLease();
                     try {
-                        await syncServiceDependencies.flushPendingSave();
-                        const localData = await injectExternalCalendars(await readLocalDataForSync());
+                        const localData = await injectExternalCalendars(await readSavedLocalDataForKeepLocal());
                         const sanitized = sanitizeAppDataForRemote(localData);
                         await SyncService.markSyncWrite(sanitized);
                         try {
@@ -3085,6 +3184,7 @@ export class SyncService {
         } catch (error) {
             SyncService.setPendingExternalSyncChange(pendingChange);
             const message = error instanceof Error ? error.message : String(error);
+            if (error instanceof LocalDataUnsafeError) return { success: false, error: message, localDataUnsafe: true };
             return { success: false, error: message };
         }
     }
@@ -3145,9 +3245,10 @@ export class SyncService {
                         if (result.success) {
                             SyncService.setPendingExternalSyncChange(null);
                             const conflicts = summarizeMergeStats(result.stats).conflicts;
-                            const message = conflicts > 0
-                                ? `Data updated from sync (${conflicts} conflict${conflicts === 1 ? '' : 's'} resolved).`
-                                : 'Data updated from sync.';
+                            const message = externalSyncMergedMessage(
+                                conflicts,
+                                getStoreState().settings?.language ?? 'en',
+                            );
                             try {
                                 useUiStore.getState().showToast(message, 'info', 5000);
                             } catch {
@@ -3233,48 +3334,52 @@ export class SyncService {
     static async cleanupAttachmentsNow(): Promise<void> {
         if (!isTauriRuntimeEnv()) return;
         const backend = await SyncService.getSyncBackend();
-        const cloudProvider = backend === 'cloud' ? await SyncService.getCloudProvider() : null;
-        if (backend === 'webdav' || (backend === 'cloud' && cloudProvider === 'dropbox')) {
-
-
-            const result = await SyncService.performSync({
-                manual: true,
-                ignorePendingRemoteWriteBackoff: true,
-            });
-            if (!result.success) throw new Error(result.error || 'Attachment cleanup sync failed');
-            return;
+        if (backend !== 'off') {
+            for (let sync = 1; sync <= MAX_SYNCS_TO_REACH_ATTACHMENT_CLEANUP; sync += 1) {
+                const result = await SyncService.performSync({
+                    manual: true,
+                    ignorePendingRemoteWriteBackoff: true,
+                    runAttachmentCleanupNow: true,
+                });
+                if (result.success && result.attachmentCleanup) {
+                    if (result.attachmentCleanup.remoteDeleteError) {
+                        throw new Error(result.attachmentCleanup.remoteDeleteError);
+                    }
+                    return;
+                }
+                const endedBeforeCleanup = !result.skipped || result.skipped === 'requeued' || result.skipped === 'unchanged';
+                if (!result.success || !endedBeforeCleanup) {
+                    throw new Error(result.error || 'Attachment cleanup sync failed');
+                }
+            }
+            throw new Error('Attachment cleanup sync failed');
         }
         await runSyncDocumentExclusive(async () => {
-            const leaseToken = backend === 'file' ? await acquireFileSyncLease() : null;
-            try {
-                await syncServiceDependencies.flushPendingSave();
-                const localSnapshotChangeAt = getStoreState().lastDataChangeAt;
-                const ensureLocalSnapshotFresh = () => {
-                    ensureFreshLocalSyncSnapshot({
-                        localSnapshotChangeAt,
-                        getCurrentChangeAt: () => getStoreState().lastDataChangeAt,
-                        requestFollowUp: () => SyncService.requestQueuedSyncRun(),
-                    });
-                };
-                const data = await invokeSyncNative<AppData>('get_data');
-                ensureLocalSnapshotFresh();
-                const cleaned = await cleanupOrphanedAttachments(
-                    data,
-                    backend,
-                    getAttachmentCleanupDeps(),
-                    { ensureLocalSnapshotFresh },
-                );
-
-
-                await runSyncStoreSave(async () => {
-                    ensureLocalSnapshotFresh();
-                    const canonical = await persistLocalDataForSync(cleaned, { baseline: data });
-                    syncServiceDependencies.applySyncedDataToStore(canonical ?? cleaned);
+            await syncServiceDependencies.flushPendingSave();
+            const localSnapshotChangeAt = getStoreState().lastDataChangeAt;
+            const ensureLocalSnapshotFresh = () => {
+                ensureFreshLocalSyncSnapshot({
+                    localSnapshotChangeAt,
+                    getCurrentChangeAt: () => getStoreState().lastDataChangeAt,
+                    requestFollowUp: () => SyncService.requestQueuedSyncRun(),
                 });
-                await getStoreState().fetchData({ silent: true });
-            } finally {
-                if (leaseToken) await releaseFileSyncLease(leaseToken);
-            }
+            };
+            const data = await invokeSyncNative<AppData>('get_data');
+            ensureLocalSnapshotFresh();
+            const { appData: cleaned } = await cleanupOrphanedAttachments(
+                data,
+                backend,
+                getAttachmentCleanupDeps(),
+                { ensureLocalSnapshotFresh },
+            );
+
+
+            await runSyncStoreSave(async () => {
+                ensureLocalSnapshotFresh();
+                const canonical = await persistLocalDataForSync(cleaned, { baseline: data });
+                syncServiceDependencies.applySyncedDataToStore(canonical ?? cleaned);
+            });
+            await getStoreState().fetchData({ silent: true });
         });
     }
 
@@ -3471,6 +3576,7 @@ export class SyncService {
             });
         }
 
+        const followUpOptions: SyncRunOptions = { ...options, runAttachmentCleanupNow: undefined };
         let result: SyncRunResult;
         let fileSyncLockCleanupDeferred = false;
         try {
@@ -3481,9 +3587,26 @@ export class SyncService {
                     acceptMissingAttachmentIds: options.acceptMissingAttachmentIds,
                     fileSyncLockBusyRetryAttempt: options.fileSyncLockBusyRetryAttempt,
                     ignorePendingRemoteWriteBackoff: options.ignorePendingRemoteWriteBackoff,
+                    runAttachmentCleanupNow: options.runAttachmentCleanupNow,
                 },
                 storage: {
                     readPersistedLocal: () => readLocalDataForSync(),
+                    isCarriedIdleSnapshotFresh: async () => {
+                        const check = await checkDesktopIdleSnapshotFresh(readSqliteDataVersionOrNull);
+                        if (check.fresh) {
+                            logSyncInfo('Desktop sync idle snapshot checked', {
+                                releaseCheck: 'v1.4.1/desktop-idle-sync-snapshot',
+                                outcome: 'reused',
+                            });
+                            return true;
+                        }
+                        logSyncInfo('Desktop sync idle snapshot checked', {
+                            releaseCheck: 'v1.4.1/desktop-idle-sync-snapshot',
+                            outcome: 'dropped',
+                            reason: check.reason,
+                        });
+                        return false;
+                    },
                     persistLocal: persistLocalData,
                     applyDataToStore: (data) => syncServiceDependencies.applySyncedDataToStore(data),
                     persistSyncStatus: (updates) => persistSyncSettings(updates),
@@ -3491,6 +3614,17 @@ export class SyncService {
                     writeFastSyncState: async (state) => writeFastSyncState(state, logSyncWarning),
                     readUnreachableAttachments: async () => localStorage.getItem(UNREACHABLE_ATTACHMENTS_KEY),
                     writeUnreachableAttachments: async (raw) => localStorage.setItem(UNREACHABLE_ATTACHMENTS_KEY, raw),
+                    cloudKitLibrarySize: {
+                        ...cloudKitLibrarySizeStore,
+                        save: async (size) => {
+                            try {
+                                await cloudKitLibrarySizeStore.save(size);
+                            } catch (error) {
+                                context.cloudKitReadPositionPending = false;
+                                logSyncWarning('Failed to save the iCloud library size', error);
+                            }
+                        },
+                    },
                     injectExternalCalendars: (data) => injectExternalCalendars(data),
                     persistExternalCalendars: (data) => persistExternalCalendars(data),
                 },
@@ -3536,16 +3670,16 @@ export class SyncService {
                 hooks: {
                     setupCycle: (setupContext) => SyncService.setupDesktopCycle(context, options, setupContext),
                     requestFollowUp: () => SyncService.requestQueuedSyncRun({
-                        ...options,
+                        ...followUpOptions,
                         fileSyncLockBusyRetryAttempt: 0,
                     }, false),
                     requestFollowUpAfter: (delayMs) => SyncService.requestQueuedSyncRunAfter(delayMs, {
-                        ...options,
+                        ...followUpOptions,
                         fileSyncLockBusyRetryAttempt: 0,
                     }),
                     requestFileSyncLockBusyFollowUpAfter: (delayMs, nextAttempt) => (
                         SyncService.requestQueuedSyncRunAfter(delayMs, {
-                            ...options,
+                            ...followUpOptions,
                             fileSyncLockBusyRetryAttempt: nextAttempt,
                         })
                     ),
@@ -3587,18 +3721,26 @@ export class SyncService {
                             return null;
                         }
                         cleanupContext.ensureLocalSnapshotFresh(data);
-                        const cleanedData = await cleanupOrphanedAttachments(
+                        const cleaned = await cleanupOrphanedAttachments(
                             data,
                             context.backend,
                             cleanupDeps,
                             {
                                 ensureLocalSnapshotFresh,
                                 assertRemoteMutationFenceHeld: cleanupContext.assertRemoteMutationFenceHeld,
+                                askedNow: options.runAttachmentCleanupNow,
                             },
                         );
+                        if (orphanedAttachments.length === 0 && cleaned.shouldInvalidateFastSyncState) {
+                            void syncServiceDependencies.logInfo('Attachment cleanup changed synced attachment rows; the next sync runs in full', {
+                                scope: 'sync',
+                                extra: { releaseCheck: 'v1.4.1/desktop-cleanup-fast-state' },
+                            });
+                        }
                         return {
-                            data: cleanedData,
-                            invalidateFastSyncState: orphanedAttachments.length > 0,
+                            data: cleaned.appData,
+                            invalidateFastSyncState: orphanedAttachments.length > 0 || cleaned.shouldInvalidateFastSyncState,
+                            remoteDeleteError: cleaned.remoteDeleteError,
                         };
                     },
                     formatErrorMessage: (error, backend) => formatSyncErrorMessage(error, backend),
@@ -3625,6 +3767,7 @@ export class SyncService {
                             syncServiceDependencies.applySyncedDataToStore(mergedData);
                         }
                         SyncService.lastSuccessfulSyncLocalChangeAt = info.getLocalSnapshotChangeAt();
+                        if (!context.usesConfigOverride) SyncService.hasSyncedSinceStart = true;
                         SyncService.setPendingExternalSyncChange(null);
                         getStoreState().setError(null);
                         SyncService.clearCoveredQueuedSyncRun(info.getLocalSnapshotChangeAt(), options);
@@ -3632,6 +3775,7 @@ export class SyncService {
                     onUnchangedSkip: (localSnapshotChangeAt) => {
                         commitCloudKitReadPosition();
                         SyncService.lastSuccessfulSyncLocalChangeAt = localSnapshotChangeAt;
+                        if (!context.usesConfigOverride) SyncService.hasSyncedSinceStart = true;
                         if (getStoreState().lastDataChangeAt !== localSnapshotChangeAt) {
                             void syncServiceDependencies.logInfo('Sync kept an edit made during an unchanged sync pending', {
                                 scope: 'sync',
@@ -3647,6 +3791,7 @@ export class SyncService {
 
                     preSyncAttachmentsBeforeFastCheck: true,
                     enableReadCheckSkip: false,
+                    carryIdleCycleSnapshot: isTauriRuntimeEnv(),
                     postMergeAttachmentErrorPolicy: 'warn',
                     attachmentPhasesEnabled: isTauriRuntimeEnv(),
                 },
@@ -3731,6 +3876,7 @@ export const __syncServiceTestUtils = {
             ...defaultSyncServiceDependencies,
         };
         lastObservedPersistedDataForSync = null;
+        lastObservedIsSqliteRead = false;
         lastReportedDropboxStatusFailure = null;
     },
     async persistLocalDataForTests(data: AppData) {

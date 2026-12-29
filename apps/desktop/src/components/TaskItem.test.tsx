@@ -328,22 +328,21 @@ describe('TaskItem', () => {
         expect(getByDisplayValue('Test Task')).toBeInTheDocument();
     });
 
-    it('saves an edited title before promoting the task to a project', async () => {
-        const editableTask: Task = { ...mockTask, id: 'promote-edited-task', status: 'next' };
+    it('saves an edited title before making the task a project with a typed next action (#1675)', async () => {
+        const editableTask: Task = { ...mockTask, id: 'promote-edited-task', status: 'next', description: 'Brainstorm' };
         const updateTask = vi.fn(async () => ({ success: true as const }));
-        const promoteTaskToProject = vi.fn(async () => ({
-            success: true as const,
-            id: 'project-promoted',
-            reused: false,
-        }));
+        const promoteTaskToProject = vi.fn();
+        const convertChecklistToProject = vi.fn(async (_command: unknown) => ({ success: true as const, id: 'project' }));
         act(() => {
             useTaskStore.setState((state) => ({
                 ...state,
                 tasks: [editableTask],
                 _allTasks: [editableTask],
                 _tasksById: new Map([[editableTask.id, editableTask]]),
+                _allProjects: [], _allAreas: [], _allSections: [],
                 updateTask,
                 promoteTaskToProject,
+                convertChecklistToProject,
             }));
         });
         const view = render(
@@ -357,15 +356,26 @@ describe('TaskItem', () => {
             target: { value: 'Edited before promotion' },
         });
         fireEvent.click(view.getByRole('button', { name: /create project from task/i }));
+        const dialog = view.getByRole('dialog', { name: /create project from task/i });
+        const confirm = within(dialog).getByRole('button', { name: /create project from task/i });
+        expect(confirm).toBeDisabled();
+        fireEvent.change(within(dialog).getByLabelText('Next action'), { target: { value: 'Call the dealer' } });
+        fireEvent.click(confirm);
 
-        await waitFor(() => expect(promoteTaskToProject).toHaveBeenCalledWith(editableTask.id));
+        await waitFor(() => expect(convertChecklistToProject).toHaveBeenCalledTimes(1));
         expect(updateTask).toHaveBeenCalledWith(editableTask.id, expect.objectContaining({
             title: 'Edited before promotion',
         }));
-        expect(updateTask.mock.invocationCallOrder[0]).toBeLessThan(promoteTaskToProject.mock.invocationCallOrder[0]);
+        expect(updateTask.mock.invocationCallOrder[0]).toBeLessThan(convertChecklistToProject.mock.invocationCallOrder[0]);
+        expect(promoteTaskToProject).not.toHaveBeenCalled();
+        expect(convertChecklistToProject.mock.calls[0][0]).toMatchObject({
+            project: { title: 'Edited before promotion', supportNotes: 'Brainstorm' },
+            retired: { id: editableTask.id },
+            tasks: [{ title: 'Call the dealer', status: 'next' }],
+        });
     });
 
-    it.each([false, true])('requires an explicit checklist expansion choice (%s)', async (expand) => {
+    it('puts the typed next action before the checklist items and keeps no duplicate of the task (#1675)', async () => {
         const task: Task = { ...mockTask, status: 'next', checklist: [{ id: 'step', title: 'Step', isCompleted: true }] };
         const promote = vi.fn(async (_id: string, _options?: unknown) => ({ success: true, id: 'project' }));
         const convert = vi.fn(async (_command: unknown) => ({ success: true, id: 'project' }));
@@ -375,21 +385,35 @@ describe('TaskItem', () => {
         fireEvent.click(view.getAllByRole('button', { name: /edit/i })[0]);
         fireEvent.click(view.getByRole('button', { name: /create project from task/i }));
         const dialog = view.getByRole('dialog', { name: /create project from task/i });
-        const checkbox = within(dialog).getByRole('checkbox', { name: /turn checklist items/i });
-        expect(checkbox).not.toBeChecked();
-        expect(promote).not.toHaveBeenCalled();
-        expect(convert).not.toHaveBeenCalled();
-        if (expand) fireEvent.click(checkbox);
+        expect(within(dialog).queryByRole('checkbox')).toBeNull();
+        expect(within(dialog).getByRole('button', { name: /create project from task/i })).toBeEnabled();
+        fireEvent.change(within(dialog).getByLabelText('Next action'), { target: { value: 'Plan' } });
         fireEvent.click(within(dialog).getByRole('button', { name: /create project from task/i }));
-        await waitFor(() => expect(expand ? convert : promote).toHaveBeenCalledTimes(1));
-        expect(expand ? promote : convert).not.toHaveBeenCalled();
-        if (expand) expect(convert.mock.calls[0][0]).toMatchObject({ tasks: [{ title: 'Step', status: 'done' }] });
+        await waitFor(() => expect(convert).toHaveBeenCalledTimes(1));
+        expect(promote).not.toHaveBeenCalled();
+        expect((convert.mock.calls[0][0] as { tasks: Task[] }).tasks.map((row) => [row.title, row.status]))
+            .toEqual([['Plan', 'next'], ['Step', 'done']]);
+    });
+
+    it('moves a recurring task into a new project without the dialog, since its schedule cannot move to a project', async () => {
+        const task: Task = { ...mockTask, status: 'next', recurrence: { rule: 'daily' } };
+        const promote = vi.fn(async (_id: string, _options?: unknown) => ({ success: true, id: 'project' }));
+        const convert = vi.fn();
+        act(() => useTaskStore.setState({ _allTasks: [task], _allProjects: [], _allAreas: [], _allSections: [],
+            promoteTaskToProject: promote, convertChecklistToProject: convert }));
+        const view = render(<LanguageProvider><TaskItem task={task} /></LanguageProvider>);
+        fireEvent.click(view.getAllByRole('button', { name: /edit/i })[0]);
+        fireEvent.click(view.getByRole('button', { name: /create project from task/i }));
+        await waitFor(() => expect(promote).toHaveBeenCalledWith(task.id));
+        expect(view.queryByRole('dialog', { name: /create project from task/i })).toBeNull();
+        expect(convert).not.toHaveBeenCalled();
     });
 
     it('aborts project promotion when the dirty editor draft cannot be saved', async () => {
         const editableTask: Task = { ...mockTask, id: 'promote-save-failure-task', status: 'next' };
         const updateTask = vi.fn(async () => ({ success: false as const, error: 'Save failed' }));
         const promoteTaskToProject = vi.fn();
+        const convertChecklistToProject = vi.fn();
         act(() => {
             useTaskStore.setState((state) => ({
                 ...state,
@@ -398,6 +422,7 @@ describe('TaskItem', () => {
                 _tasksById: new Map([[editableTask.id, editableTask]]),
                 updateTask,
                 promoteTaskToProject,
+                convertChecklistToProject,
             }));
         });
         const view = render(
@@ -410,10 +435,14 @@ describe('TaskItem', () => {
         const titleInput = view.getByDisplayValue('Test Task');
         fireEvent.change(titleInput, { target: { value: 'Unsaved promotion title' } });
         fireEvent.click(view.getByRole('button', { name: /create project from task/i }));
+        const dialog = view.getByRole('dialog', { name: /create project from task/i });
+        fireEvent.change(within(dialog).getByLabelText('Next action'), { target: { value: 'Call' } });
+        fireEvent.click(within(dialog).getByRole('button', { name: /create project from task/i }));
 
         await waitFor(() => expect(updateTask).toHaveBeenCalled());
         expect(promoteTaskToProject).not.toHaveBeenCalled();
-        expect(view.getByDisplayValue('Unsaved promotion title')).toBeInTheDocument();
+        expect(convertChecklistToProject).not.toHaveBeenCalled();
+        expect(view.getAllByDisplayValue('Unsaved promotion title').length).toBeGreaterThan(0);
     });
 
     it('keeps Reference status bidirectional and allows its first checklist item (#1416)', async () => {
@@ -1205,6 +1234,30 @@ describe('TaskItem', () => {
         await waitFor(() => {
             expect(useTaskStore.getState()._allTasks.find((task) => task.id === editableTask.id)?.status).toBe(status);
         });
+    });
+
+    it('restores the Board order of a Someday task when its move to Next is undone', async () => {
+        const someday: Task = { ...mockTask, id: 'promote-undo', title: 'Someday idea', status: 'someday', rev: 1, boardOrder: 5 };
+        act(() => {
+            useTaskStore.setState((state) => ({ ...state, _allTasks: [someday] }));
+        });
+        const { getByTitle } = render(
+            <LanguageProvider>
+                <TaskItem task={someday} />
+            </LanguageProvider>
+        );
+        const latestToast = () => {
+            const toasts = useUiStore.getState().toasts;
+            return toasts[toasts.length - 1];
+        };
+
+        fireEvent.click(getByTitle('Move to Next'));
+        await waitFor(() => expect(latestToast()?.action?.label).toBe('Undo'));
+        expect(useTaskStore.getState()._tasksById.get(someday.id)).toMatchObject({ status: 'next', boardOrder: undefined });
+
+        act(() => latestToast()!.action!.onClick());
+
+        await waitFor(() => expect(useTaskStore.getState()._tasksById.get(someday.id)).toMatchObject({ status: 'someday', boardOrder: 5 }));
     });
 
     it.each([
@@ -3107,6 +3160,68 @@ describe('TaskItem', () => {
         });
     });
 
+    it('opens the project at the new section after Convert to Section and undoes it from the toast', async () => {
+        const project: Project = { id: 'convert-project', title: 'Home', status: 'active', color: '#3b82f6', order: 0, tagIds: [],
+            createdAt: mockTask.createdAt, updatedAt: mockTask.updatedAt };
+        const source: Task = { ...mockTask, id: 'convert-source', title: 'Plan the move', status: 'next', projectId: project.id,
+            checklist: [{ id: 'step', title: 'Book the van', isCompleted: false }] };
+        act(() => useTaskStore.setState({ _allTasks: [source], _allProjects: [project], _allSections: [], _allAreas: [] }));
+        const views: string[] = [];
+        const onNavigate = (event: Event) => views.push((event as CustomEvent<{ view: string }>).detail.view);
+        window.addEventListener('mindwtr:navigate', onNavigate);
+        try {
+            const view = render(<LanguageProvider><TaskItem task={source} /></LanguageProvider>);
+            fireEvent.click(view.getAllByRole('button', { name: /edit/i })[0]);
+            fireEvent.click(view.getByRole('button', { name: 'Convert to Section' }));
+
+            await waitFor(() => expect(useUiStore.getState().projectView.revealSectionId).toBeTruthy());
+            const sectionId = useUiStore.getState().projectView.revealSectionId;
+            const section = useTaskStore.getState()._allSections.find((item) => item.id === sectionId);
+            expect(section).toMatchObject({ title: 'Plan the move', projectId: project.id, isCollapsed: false });
+            expect(useUiStore.getState().projectView.selectedProjectId).toBe(project.id);
+            expect(views).toContain('projects');
+            const toasts = useUiStore.getState().toasts;
+            const toast = toasts[toasts.length - 1];
+            expect(toast?.message).toBe('Created section "Plan the move" in Home');
+            expect(toast?.action?.label).toBe('Undo');
+            const created = useTaskStore.getState()._allTasks.find((task) => task.sectionId === sectionId);
+            expect(created?.title).toBe('Book the van');
+
+            await act(async () => { toast?.action?.onClick(); });
+            await waitFor(() => expect(useTaskStore.getState()._allTasks.find((task) => task.id === source.id)?.deletedAt).toBeUndefined());
+            await waitFor(() => expect(useTaskStore.getState()._allSections.find((item) => item.id === sectionId)?.deletedAt).toBeTruthy());
+            expect(useTaskStore.getState()._allTasks.find((task) => task.id === created?.id)?.purgedAt).toBeTruthy();
+            expect(useTaskStore.getState().highlightTaskId).toBe(source.id);
+        } finally {
+            window.removeEventListener('mindwtr:navigate', onNavigate);
+        }
+    });
+
+    it('keeps the converted section when one of its tasks changed before Undo', async () => {
+        const project: Project = { id: 'convert-project', title: 'Home', status: 'active', color: '#3b82f6', order: 0, tagIds: [],
+            createdAt: mockTask.createdAt, updatedAt: mockTask.updatedAt };
+        const source: Task = { ...mockTask, id: 'convert-source', title: 'Plan the move', status: 'next', projectId: project.id,
+            checklist: [{ id: 'step', title: 'Book the van', isCompleted: false }] };
+        act(() => useTaskStore.setState({ _allTasks: [source], _allProjects: [project], _allSections: [], _allAreas: [] }));
+        const view = render(<LanguageProvider><TaskItem task={source} /></LanguageProvider>);
+        fireEvent.click(view.getAllByRole('button', { name: /edit/i })[0]);
+        fireEvent.click(view.getByRole('button', { name: 'Convert to Section' }));
+        await waitFor(() => expect(useUiStore.getState().projectView.revealSectionId).toBeTruthy());
+        const sectionId = useUiStore.getState().projectView.revealSectionId;
+        const toasts = useUiStore.getState().toasts;
+        const toast = toasts[toasts.length - 1];
+        const created = useTaskStore.getState()._allTasks.find((task) => task.sectionId === sectionId);
+        await act(async () => { await useTaskStore.getState().updateTask(created!.id, { title: 'Book the big van' }); });
+
+        await act(async () => { toast?.action?.onClick(); });
+        await waitFor(() => expect(useUiStore.getState().toasts.some((item) => item.message === 'Could not undo converting the task to a section.')).toBe(true));
+        const state = useTaskStore.getState();
+        expect(state._allTasks.find((task) => task.id === source.id)?.deletedAt).toBeTruthy();
+        expect(state._allTasks.find((task) => task.id === created!.id)).toMatchObject({ title: 'Book the big van', sectionId });
+        expect(state._allTasks.find((task) => task.id === created!.id)?.purgedAt).toBeUndefined();
+        expect(state._allSections.find((item) => item.id === sectionId)?.deletedAt).toBeUndefined();
+    });
+
     it('does not show today focus toggle unless a view provides it', () => {
         const { queryByRole } = render(
             <LanguageProvider>
@@ -3385,5 +3500,149 @@ describe('TaskItem', () => {
         });
 
         expect(commits.length).toBeGreaterThan(1);
+    });
+
+    it('adds and deletes checklist items inline in an expanded task row via core checklist edits (#1302)', async () => {
+        const task: Task = {
+            ...mockTask,
+            id: 'inline-checklist-task',
+            title: 'Weekly groceries',
+            status: 'next',
+            checklist: [
+                { id: 'c-1', title: 'Apples', isCompleted: false },
+                { id: 'c-2', title: 'Bread', isCompleted: false },
+            ],
+        };
+        act(() => {
+            useTaskStore.setState({
+                tasks: [task],
+                _allTasks: [task],
+                _tasksById: new Map([[task.id, task]]),
+            });
+            useUiStore.setState({ expandedTaskIds: { [task.id]: true } });
+        });
+
+        const view = render(<LanguageProvider><TaskItem task={task} /></LanguageProvider>);
+
+        const addInput = view.getByRole('textbox', { name: 'Add Item' }) as HTMLInputElement;
+        addInput.focus();
+        fireEvent.change(addInput, { target: { value: '  Coffee  ' } });
+        fireEvent.keyDown(addInput, { key: 'Enter' });
+
+        await waitFor(() => {
+            const latest = useTaskStore.getState()._allTasks.find((item) => item.id === task.id);
+            expect(latest?.checklist?.map((item) => item.title)).toEqual(['Apples', 'Bread', 'Coffee']);
+        });
+        expect(document.activeElement).toBe(addInput);
+
+        const afterAdd = useTaskStore.getState()._allTasks.find((item) => item.id === task.id)!;
+        view.rerender(<LanguageProvider><TaskItem task={afterAdd} /></LanguageProvider>);
+
+        fireEvent.click(view.getByRole('button', { name: 'Delete: Bread' }));
+        await waitFor(() => {
+            const latest = useTaskStore.getState()._allTasks.find((item) => item.id === task.id);
+            expect(latest?.checklist?.map((item) => item.title)).toEqual(['Apples', 'Coffee']);
+        });
+    });
+    it.each([
+        {
+            name: 'at its original position',
+            editBeforeUndo: undefined,
+            expected: [['c-1', 'Apples', false], ['c-2', 'Bread', true], ['c-3', 'Coffee', false]],
+        },
+        {
+            name: 'clamped into a checklist that changed after the delete',
+            editBeforeUndo: [],
+            expected: [['c-2', 'Bread', true]],
+        },
+    ])('shows Undo after a row checklist delete and restores the item $name (#1302)', async ({ editBeforeUndo, expected }) => {
+        const task: Task = {
+            ...mockTask,
+            id: 'undo-checklist-task',
+            title: 'Weekly groceries',
+            status: 'next',
+            checklist: [
+                { id: 'c-1', title: 'Apples', isCompleted: false },
+                { id: 'c-2', title: 'Bread', isCompleted: true },
+                { id: 'c-3', title: 'Coffee', isCompleted: false },
+            ],
+        };
+        act(() => {
+            useTaskStore.setState({
+                tasks: [task],
+                _allTasks: [task],
+                _tasksById: new Map([[task.id, task]]),
+            });
+            useUiStore.setState({ expandedTaskIds: { [task.id]: true } });
+        });
+        const latestChecklist = () => useTaskStore.getState()._tasksById.get(task.id)?.checklist
+            ?.map((item) => [item.id, item.title, item.isCompleted]);
+        const latestToast = () => {
+            const toasts = useUiStore.getState().toasts;
+            return toasts[toasts.length - 1];
+        };
+
+        const view = render(<LanguageProvider><TaskItem task={task} /></LanguageProvider>);
+        fireEvent.click(view.getByRole('button', { name: 'Delete: Bread' }));
+
+        await waitFor(() => expect(latestToast()?.action?.label).toBe('Undo'));
+        expect(latestToast()?.message).toBe('Checklist item deleted');
+        expect(latestChecklist()).toEqual([['c-1', 'Apples', false], ['c-3', 'Coffee', false]]);
+
+        if (editBeforeUndo) {
+            await act(async () => {
+                await useTaskStore.getState().updateTask(task.id, { checklist: editBeforeUndo });
+            });
+        }
+        act(() => latestToast()!.action!.onClick());
+
+        await waitFor(() => expect(latestChecklist()).toEqual(expected));
+    });
+    it('ticks and deletes the right checklist items while done items are hidden above them (#1690)', async () => {
+        const task: Task = {
+            ...mockTask,
+            id: 'hide-done-checklist-task',
+            title: 'Packing',
+            status: 'next',
+            checklist: [
+                { id: 'h-1', title: 'Passport', isCompleted: true },
+                { id: 'h-2', title: 'Charger', isCompleted: false },
+                { id: 'h-3', title: 'Socks', isCompleted: false },
+                { id: 'h-4', title: 'Shoes', isCompleted: false },
+            ],
+        };
+        act(() => {
+            useTaskStore.setState({
+                tasks: [task],
+                _allTasks: [task],
+                _tasksById: new Map([[task.id, task]]),
+            });
+            useUiStore.setState({ expandedTaskIds: { [task.id]: true } });
+        });
+        const latestTask = () => useTaskStore.getState()._allTasks.find((item) => item.id === task.id)!;
+
+        const view = render(<LanguageProvider><TaskItem task={task} /></LanguageProvider>);
+        fireEvent.click(view.getByRole('button', { name: 'Hide done (1)' }));
+
+        expect(view.queryByRole('button', { name: 'Passport' })).toBeNull();
+        expect(view.getByText('1/4')).toBeInTheDocument();
+        expect(window.localStorage.getItem('mindwtr:view:checklist:hide-done:v1')).toBe('1');
+
+        fireEvent.click(view.getByRole('button', { name: 'Socks' }));
+        await waitFor(() => {
+            expect(latestTask().checklist?.map((item) => item.isCompleted)).toEqual([true, false, true, false]);
+        });
+
+        view.rerender(<LanguageProvider><TaskItem task={latestTask()} /></LanguageProvider>);
+        expect(view.getByRole('button', { name: 'Show done (2)' })).toBeInTheDocument();
+        fireEvent.click(view.getByRole('button', { name: 'Delete: Shoes' }));
+        await waitFor(() => {
+            expect(latestTask().checklist?.map((item) => item.title)).toEqual(['Passport', 'Charger', 'Socks']);
+        });
+
+        view.rerender(<LanguageProvider><TaskItem task={latestTask()} /></LanguageProvider>);
+        fireEvent.click(view.getByRole('button', { name: 'Show done (2)' }));
+        expect(view.getByRole('button', { name: 'Passport' })).toBeInTheDocument();
+        expect(window.localStorage.getItem('mindwtr:view:checklist:hide-done:v1')).toBeNull();
     });
 });

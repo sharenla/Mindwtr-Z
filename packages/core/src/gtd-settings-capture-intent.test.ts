@@ -7,7 +7,7 @@ import { flushPendingSave, resetForTests } from './store';
 
 const WORDS = {
     label: 'Automation capture',
-    description: 'Allow trusted automation apps with your token to queue text to Inbox. Captures appear the next time Mindwtr opens.',
+    description: 'Apps you trust with your token can add text to Inbox. It appears when you next open Mindwtr.',
     token: { label: 'Capture token', copyLabel: 'Copy token' },
     messages: {
         copied: 'Capture token copied.',
@@ -46,7 +46,7 @@ describe('GTD › Capture: the automation capture card', () => {
         const host = await openScreenHost({ data: {}, record: {}, log: [] });
         expect(value(host.getGtdSettings({})).capture.captureIntent).toBeNull();
         expect(value(host.getGtdSettings({ captureIntent: { enabled: true } })).capture.captureIntent).toMatchObject({ value: true, token: WORDS.token });
-        expect(value(host.getGtdSettings({ taskOpenMode: null, captureIntent: { enabled: null } })).capture.captureIntent).toMatchObject({ disabled: true });
+        expect(value(host.getGtdSettings({ captureIntent: { enabled: null } })).capture.captureIntent).toMatchObject({ disabled: true });
         for (const captureIntent of [{ enabled: 'yes' }, { enabled: true, token: 'ab'.repeat(32) }, null, true]) {
             expect(host.getGtdSettings({ captureIntent } as never)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
         }

@@ -15,7 +15,7 @@ describe('Android quick capture destinations', () => {
     it('publishes localized creation choices and queue feedback without an Inbox-only placeholder', async () => {
         await loadTranslations('de');
         const labels = buildAndroidQuickCaptureLabels('de');
-        expect(labels.statusLabels).toEqual({ inbox: 'Eingang', next: 'Nächste Aktionen', waiting: 'Warten', someday: 'Irgendwann/Vielleicht' });
+        expect(labels.statusLabels).toEqual({ inbox: 'Eingang', next: 'Nächste Aktionen', waiting: 'Warten auf', someday: 'Irgendwann/Vielleicht' });
         expect(labels.statusLabel).toBe('Status');
         expect(labels.placeholder).not.toContain('Eingang');
         expect(buildAndroidQuickCaptureLabels('en').queued).toContain('will be added');
@@ -113,7 +113,7 @@ describe('widget times', () => {
 
     it('reads a 24-hour or 12-hour setting as the app does', () => {
         expect(times({ timeFormat: '24h' })).toEqual({ due: '21:30', start: 'Today 08:05' });
-        expect(times({ timeFormat: '12h' })).toEqual({ due: '09:30 PM', start: 'Today 08:05 AM' });
+        expect(times({ timeFormat: '12h' })).toEqual({ due: '9:30 PM', start: 'Today 8:05 AM' });
     });
 
     it('reads the System setting as the app does on that device', () => {
@@ -217,5 +217,24 @@ describe('eink widget colors', () => {
         };
         const payload = createWidgetPayloadProjection(data, 'en', iosWidgetProjectionOptions({})).build(3);
         expect(payload.items[0]).toMatchObject({ identityColor: '#000000', priorityColor: '#000000' });
+    });
+});
+
+describe('widget priority labels', () => {
+    beforeAll(async () => { await loadTranslations('en'); });
+    const label = (features: AppSettings['features']) => {
+        const data: AppData = {
+            tasks: [{ id: 'p', title: 'p', status: 'next', priority: 'medium', isFocusedToday: true, tags: [], contexts: [],
+                createdAt: '2026-09-01T10:00:00.000Z', updatedAt: '2026-09-01T10:00:00.000Z' }],
+            projects: [], sections: [], areas: [], settings: { features } as AppSettings,
+        };
+        const payload = buildWidgetPayload(data, 'en', { systemLocale: 'en-US' });
+        return [...payload.items, ...payload.sections.flatMap((section) => section.items)][0]?.priorityLabel;
+    };
+
+    it('shows the quadrant name while the Eisenhower matrix is on, and the plain name otherwise (#1179)', () => {
+        expect(label({ matrix: true })).toBe('Urgent, not important');
+        expect(label({})).toBe('Medium');
+        expect(label({ matrix: true, priorities: false })).toBeUndefined();
     });
 });

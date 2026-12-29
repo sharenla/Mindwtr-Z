@@ -2,6 +2,8 @@ package tech.dongdongbh.mindwtr.androidwidget
 
 import android.content.Context
 import android.content.res.Configuration
+import android.os.Build
+import androidx.core.graphics.ColorUtils
 import java.net.URI
 import java.net.URISyntaxException
 import java.net.URLDecoder
@@ -172,7 +174,26 @@ data class WidgetPayload(
       (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
     ) OLED_PALETTE else null
     usesSystemColors -> null
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && themeMode == "material3-light" -> wallpaperPalette(context, dark = false)
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && themeMode == "material3-dark" -> wallpaperPalette(context, dark = true)
     else -> palette
+  }
+
+  private fun wallpaperPalette(context: Context, dark: Boolean): Palette {
+    fun tone(id: Int) = context.getColor(id)
+    val accent = tone(if (dark) android.R.color.system_accent1_200 else android.R.color.system_accent1_600)
+    val warning = wallpaperWarning(accent, dark)
+    return if (dark) Palette(
+      background = tone(android.R.color.system_neutral1_900), card = tone(android.R.color.system_neutral1_800),
+      text = tone(android.R.color.system_neutral1_100), mutedText = tone(android.R.color.system_neutral2_200),
+      accent = accent, onAccent = tone(android.R.color.system_accent1_800),
+      border = tone(android.R.color.system_neutral2_700), warning = warning,
+    ) else Palette(
+      background = tone(android.R.color.system_neutral1_50), card = tone(android.R.color.system_neutral1_10),
+      text = tone(android.R.color.system_neutral1_900), mutedText = tone(android.R.color.system_neutral2_700),
+      accent = accent, onAccent = tone(android.R.color.system_accent1_0),
+      border = tone(android.R.color.system_neutral2_200), warning = warning,
+    )
   }
 
 
@@ -741,6 +762,13 @@ data class WidgetPayload(
   }
 }
 
+
+internal fun wallpaperWarning(accent: Int, dark: Boolean): Int {
+  fun lab(color: Int) = DoubleArray(3).also { ColorUtils.colorToLAB(color, it) }
+  val usual = if (dark) 0xFFF2C16E.toInt() else 0xFF8C5A00.toInt()
+  if (ColorUtils.distanceEuclidean(lab(usual), lab(accent)) >= 25.0) return usual
+  return if (dark) 0xFFFF9F43.toInt() else 0xFFA04100.toInt()
+}
 
 object WidgetPayloadStore {
   const val PREFS_NAME = "mindwtr_widget"

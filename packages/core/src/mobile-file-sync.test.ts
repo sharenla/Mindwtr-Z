@@ -441,6 +441,29 @@ describe('File Sync log contexts', () => {
         expect(contexts()).not.toContain(PRIVATE);
     });
 
+    it.each([
+        ['cut off', '{"tasks": [', true],
+        ['empty', '', false],
+        ['only a line break', '\n', false],
+        ['missing', null, false],
+        ['readable', JSON.stringify(data), undefined],
+    ])('tells the iPhone sync whether data.json is damaged when it is %s', async (_state, content, unreadable) => {
+        const folder = pathFolder();
+        if (content !== null) folder.files.set(`${PATH_DIR}/data.json`, new TextEncoder().encode(content));
+        const { host } = fakeHost({ os: () => 'ios', path: folder.port });
+
+        expect((await createMobileFileSync(host).readSyncFileVersioned(`${PATH_DIR}/data.json`)).unreadable).toBe(unreadable);
+    });
+
+    it('stops the iPhone sync when iCloud Drive has not downloaded data.json', async () => {
+        const folder = pathFolder();
+        folder.files.set(`${PATH_DIR}/.data.json.icloud`, new Uint8Array([1]));
+        const { host } = fakeHost({ os: () => 'ios', path: folder.port });
+
+        await expect(createMobileFileSync(host).readSyncFileVersioned(`${PATH_DIR}/data.json`)).rejects.toThrow('iCloud');
+        expect([...folder.files.keys()]).toEqual([`${PATH_DIR}/.data.json.icloud`]);
+    });
+
     it('log a skipped backup rotation by its error name, not its text', async () => {
         const folder = pathFolder((name) => name === 'data.json.bak');
         folder.files.set(`${PATH_DIR}/data.json`, new TextEncoder().encode(JSON.stringify(data)));
@@ -993,6 +1016,17 @@ describe('File Sync encryption transition guards kept while cutting its cost', (
             .toEqual([JSON.stringify(data)]);
     });
 
+    it.each(['decorate', 'duplicate', 'return-existing'] as const)(
+        'encrypts a leftover desktop temp file on a provider that answers a taken name with %s', async (create) => {
+            const folder = safFolder({ create });
+            folder.add(folder.root, 'data.json.tmp.stale-1', encodeText('READABLE-LEFTOVER'));
+            const { outcome } = await enableOver(folder);
+            expect(outcome).toBe('ok');
+            const names = folder.named(folder.root).map((doc) => doc.name).sort();
+            expect(names).toEqual(['attachments', 'data.json.enc', 'data.json.enc.tmp.stale-1']);
+            expect([...folder.docs.values()].some((doc) => decodeText(doc.bytes).includes('READABLE-LEFTOVER'))).toBe(false);
+        });
+
     for (const pathIds of [false, true]) {
         it(`refuses to move aside an attachment a peer replaced with a new document, on a provider proved to rename a taken name${pathIds ? ' and naming documents by path' : ''}`, async () => {
             const folder = safFolder({ pathIds });
@@ -1465,6 +1499,39 @@ describe('File Sync encryption after a transition cut off mid-write', () => {
         expect(await change(run)).toBe('ok');
         expect(run.named('.mindwtr-et-q-').map((doc) => [doc.name, decodeText(doc.bytes)]))
             .toEqual([['.mindwtr-et-q-mvn0-1-old', 'plain leftover']]);
+    });
+
+    for (const transition of ['enable', 'disable', 'change'] as const) {
+        it(`finishes ${transition} beside a format 1 moved-aside attachment and keeps that copy as it was`, async () => {
+            const run = seeded();
+            if (transition !== 'enable') expect(await run.enable()).toBe('ok');
+            const material = await deriveSyncKeyMaterial(PHRASE, new Uint8Array(16).fill(7), CHEAP_KDF);
+            const legacy = await encryptSyncArtifact(encodeText('older generation'), material, defaultSyncCryptoPrimitives,
+                { kind: 'attachment', cloudKey: 'attachments/.mindwtr-et-q-mvn0-1-old' });
+            legacy[6] = 1;
+            expect(inspectSyncArtifact(legacy)).toMatchObject({ kind: 'encrypted', formatVersion: 1 });
+            run.folder.add(run.attachmentsDir, '.mindwtr-et-q-mvn0-1-old', legacy.slice());
+
+            const leftovers = captureLeftoverLines();
+            const result = transition === 'enable' ? await run.enable() : transition === 'disable' ? await disable(run) : await change(run);
+            expect(result).toBe('ok');
+            expect(run.named('.mindwtr-et-q-').map((doc) => [doc.name, doc.bytes])).toEqual([['.mindwtr-et-q-mvn0-1-old', legacy]]);
+            expect(leftovers.map(({ context }) => context)).toEqual([expect.objectContaining({
+                operation: transition === 'change' ? 'change-passphrase' : transition, keptAside: 1,
+            })]);
+        });
+    }
+
+    it('keeps refusing a format 1 attachment that is not a moved-aside copy', async () => {
+        const run = seeded();
+        expect(await run.enable()).toBe('ok');
+        const material = await deriveSyncKeyMaterial(PHRASE, new Uint8Array(16).fill(7), CHEAP_KDF);
+        const legacy = await encryptSyncArtifact(encodeText('older generation'), material, defaultSyncCryptoPrimitives,
+            { kind: 'attachment', cloudKey: 'attachments/notes.txt' });
+        legacy[6] = 1;
+        run.folder.add(run.attachmentsDir, 'notes.txt', legacy.slice());
+        expect(await change(run)).not.toBe('ok');
+        expect(run.folder.named(run.attachmentsDir).filter((doc) => doc.name === 'notes.txt').map((doc) => doc.bytes)).toEqual([legacy]);
     });
 
     it('keeps a moved-aside copy of a moved-aside copy when a Change passphrase rewrap of it was cut off, and the retry finishes', async () => {

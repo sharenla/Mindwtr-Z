@@ -40,6 +40,7 @@ import {
   canReorderFocusTasks,
   DEFAULT_FOCUS_SORT_BY,
   deriveFocusTaskLists,
+  mergeFocusMatrixLists,
   getFocusEmptyState,
   getFocusHiddenByAreaLabel,
   logInfo,
@@ -282,7 +283,6 @@ export default function FocusScreen({ initialSavedFilterId }: { initialSavedFilt
   const [viewOptionsVisible, setViewOptionsVisible] = useState(false);
   const [deferPickerTask, setDeferPickerTask] = useState<Task | null>(null);
   const [deferPickerDate, setDeferPickerDate] = useState<Date>(() => getStartDateOffset(1));
-  const [focusSortBy, setFocusSortBy] = useState<SortField>(DEFAULT_FOCUS_SORT_BY);
   const [focusReorderMode, setFocusReorderMode] = useState(false);
   const [focusReorderDraft, setFocusReorderDraft] = useState<Task[]>([]);
   const [focusReorderPosition, setFocusReorderPosition] = useState<number | null>(null);
@@ -344,7 +344,6 @@ export default function FocusScreen({ initialSavedFilterId }: { initialSavedFilt
     (projectId: string) => getFocusProjectFilterLabel(projectId, projectById, t),
     [projectById, t],
   );
-  const resetFocusSortBy = useCallback(() => setFocusSortBy(DEFAULT_FOCUS_SORT_BY), []);
   const selections = useTaskFilterSelections({
     view: 'focus',
     t,
@@ -354,7 +353,6 @@ export default function FocusScreen({ initialSavedFilterId }: { initialSavedFilt
     retainTokens: tokenOptions,
     retainProjects: projectFilterOptionIds,
     getProjectLabel: getProjectFilterLabel,
-    onClear: resetFocusSortBy,
   });
   const {
     activeSavedFilter,
@@ -372,14 +370,14 @@ export default function FocusScreen({ initialSavedFilterId }: { initialSavedFilt
     canSavePerspective: canSaveFocusPerspective,
   } = resolveFocusPerspective({
     activeSavedFilter,
-    sortBy: focusSortBy,
     settings,
     hasActiveFilters: hasFilters,
     hasCurrentCriteria: selections.hasCurrentCriteria,
     activeSavedFilterId: selections.activeSavedFilterId,
+    energyInUse: metadataFilterVisibility.energyLevel,
   });
-  const focusSortOptions = getFocusSortOptions(prioritiesEnabled);
-  const focusGroupByOptions = getFocusGroupByOptions(prioritiesEnabled);
+  const focusSortOptions = getFocusSortOptions(prioritiesEnabled, metadataFilterVisibility.energyLevel);
+  const focusGroupByOptions = getFocusGroupByOptions(prioritiesEnabled, false, metadataFilterVisibility.energyLevel);
 
 
   const actionableTasks = useMemo(() => tasks.filter(isTaskActionable), [tasks]);
@@ -416,8 +414,12 @@ export default function FocusScreen({ initialSavedFilterId }: { initialSavedFilt
     });
     if (!plan) return;
     unbindSavedFilter();
-    setFocusSortBy(plan.sortBy);
-  }, [activeSavedFilter, effectiveFocusSortBy, unbindSavedFilter]);
+    void updateSettingsFromLatest((latest) => planFocusSortChange(nextSortBy, {
+      effectiveSortBy: effectiveFocusSortBy,
+      hasActiveSavedFilter: Boolean(activeSavedFilter),
+      settings: latest,
+    })?.settingsUpdate, { write: updateSettings, read: () => useTaskStore.getState().settings }).catch(() => undefined);
+  }, [activeSavedFilter, effectiveFocusSortBy, unbindSavedFilter, updateSettings]);
   const updateFocusGroupBy = useCallback((nextGroupBy: FocusGroupBy) => {
     const plan = planFocusGroupChange(nextGroupBy, {
       effectiveGroupBy: effectiveFocusGroupBy,
@@ -622,7 +624,6 @@ export default function FocusScreen({ initialSavedFilterId }: { initialSavedFilt
   }, [deferPickerTask, deferTaskUntil]);
   const applySavedFocusFilter = useCallback((filter: SavedFilter) => {
     applySavedSelections(filter);
-    setFocusSortBy(filter.sortBy ?? DEFAULT_FOCUS_SORT_BY);
     setFiltersVisible(false);
   }, [applySavedSelections]);
   useEffect(() => {
@@ -794,7 +795,7 @@ export default function FocusScreen({ initialSavedFilterId }: { initialSavedFilt
 
   const { focusedTasks, schedule, nextActions, upcoming, reviewDue, projectDeadlineBoosts } = useMemo(() => {
     void localDayKey;
-    return deriveFocusTaskLists(focusPools, {
+    const lists = deriveFocusTaskLists(focusPools, {
       now: new Date(),
       projects,
       sections: projectSections,
@@ -803,8 +804,12 @@ export default function FocusScreen({ initialSavedFilterId }: { initialSavedFilt
       sortOrder: activeSavedFilter?.sortOrder,
       focusIncludeStartDates: settings?.gtd?.focusIncludeStartDates,
     });
+    return effectiveFocusGroupBy === 'matrix'
+      ? mergeFocusMatrixLists(lists, { projects, sortBy: effectiveFocusSortBy, prioritiesEnabled, sortOrder: activeSavedFilter?.sortOrder })
+      : lists;
   }, [
     activeSavedFilter?.sortOrder,
+    effectiveFocusGroupBy,
     effectiveFocusSortBy,
     focusPools,
     localDayKey,
@@ -920,6 +925,7 @@ export default function FocusScreen({ initialSavedFilterId }: { initialSavedFilt
     [projectById],
   );
 
+  const focusIncludeStartDates = settings?.gtd?.focusIncludeStartDates;
   const { collapsedGroupIds: collapsedNextGroups, toggleGroup: toggleNextGroup } = useCollapsedTaskGroups('focus-next', effectiveFocusGroupBy);
   const { collapsedGroupIds: collapsedScheduleGroups, toggleGroup: toggleScheduleGroup } = useCollapsedTaskGroups('focus-schedule', 'schedule');
   const sections = useMemo<FocusSection[]>(() => {
@@ -936,7 +942,10 @@ export default function FocusScreen({ initialSavedFilterId }: { initialSavedFilt
     );
     const buildGroupedNextItems = (): FocusListItem[] => (
       expandedSections.next
-        ? buildFocusNextItems({ groupBy: effectiveFocusGroupBy, tasks: nextActions, projects, areas, t, theme: themePreset, collapsedGroupIds: collapsedNextGroups })
+        ? buildFocusNextItems({
+          groupBy: effectiveFocusGroupBy, tasks: nextActions, projects, areas, t, theme: themePreset, collapsedGroupIds: collapsedNextGroups,
+          ...(effectiveFocusGroupBy === 'matrix' ? { matrix: { now: new Date(), includeStartDates: focusIncludeStartDates !== false } } : {}),
+        })
         : []
     );
 
@@ -944,6 +953,7 @@ export default function FocusScreen({ initialSavedFilterId }: { initialSavedFilt
       { focusedTasks, schedule, reviewDue, nextActions, upcoming },
       t,
       focusPools.selection.globalCount,
+      effectiveFocusGroupBy === 'matrix',
     ).map((section) => ({
       title: section.title,
       data: section.key === 'next'
@@ -971,6 +981,7 @@ export default function FocusScreen({ initialSavedFilterId }: { initialSavedFilt
     collapsedScheduleGroups,
     effectiveFocusGroupBy,
     expandedSections,
+    focusIncludeStartDates,
     focusViewStateHydrated,
     focusPools.selection.globalCount,
     focusedTasks,

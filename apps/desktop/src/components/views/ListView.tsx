@@ -1,6 +1,6 @@
 import React, { memo, useState, useMemo, useDeferredValue, useEffect, useRef, useCallback } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { Check, ChevronDown, ChevronRight, HelpCircle, Sparkles } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, HelpCircle, Plus, Sparkles, UserRound } from 'lucide-react';
 import { buildProjectOrderMap,
     buildProjectViewSectionUpdate,
     buildQuickAddParseOptions,
@@ -14,6 +14,7 @@ import { buildProjectOrderMap,
     getListSearchChipLabel,
     getQuickAddProjectInitialProps,
     getTaskMetadataFilterVisibility,
+    hasTaskEnergyLevel,
     getWaitingPerson,
     groupProjectsByViewSection,
     hasActiveFilterCriteria,
@@ -72,7 +73,7 @@ import { useUiStore } from '../../store/ui-store';
 import { usePerformanceMonitor } from '../../hooks/usePerformanceMonitor';
 import { checkBudget } from '../../config/performanceBudgets';
 import { useListViewOptimizations } from '../../hooks/useListViewOptimizations';
-import { dispatchNavigateEvent } from '../../lib/navigation-events';
+import { dispatchNavigateEvent, personViewId } from '../../lib/navigation-events';
 import { reportError } from '../../lib/report-error';
 import { logInfo } from '../../lib/app-log';
 import { registerUndoableAction } from '../../lib/undo-registry';
@@ -102,7 +103,7 @@ import {
     type TaskGroup,
     type TaskListGroupBy,
 } from './list/next-grouping';
-import { GroupedTaskList } from './list/GroupedTaskSections';
+import { GroupedTaskList, type GroupHeaderAction } from './list/GroupedTaskSections';
 import { useCollapsedGroupsViewState, useTaskGroupCollapse } from './list/useTaskGroupCollapse';
 import {
     PRIORITY_FILTER_OPTIONS,
@@ -111,6 +112,7 @@ import {
 import { buildActiveFilterChips, type ActiveFilterChipDeps } from './list/active-filter-chips';
 import { useListSelection } from './list/useListSelection';
 import { StoreTaskItem } from './list/StoreTaskItem';
+import { useRecentlyCompletedRows } from './list/useRecentlyCompletedRows';
 import {
     LIST_VIRTUALIZATION_THRESHOLD,
     LIST_VIRTUAL_HEADER_ESTIMATE,
@@ -188,6 +190,7 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
         highlightTaskId: state.highlightTaskId,
     }), shallow);
     const settings = useTaskStore((state) => state.settings);
+    const energyInUse = useTaskStore((state) => hasTaskEnergyLevel(state.tasks));
     const retainedQuickAddTasks = useTaskStore((state) => statusFilter === 'inbox' ? state._allTasks : null);
     const {
         updateSettings,
@@ -268,7 +271,7 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
     const setListOptions = useUiStore((state) => state.setListOptions);
     const sortBy: TaskSortBy = statusFilter === 'done'
         ? resolveDoneTaskSortBy(globalSortBy, doneSortBy, settings)
-        : resolveNonDoneTaskSortBy(globalSortBy, settings);
+        : resolveNonDoneTaskSortBy(globalSortBy, settings, energyInUse);
     const collapseAllTaskDetails = useUiStore((state) => state.collapseAllTaskDetails);
     const setProjectView = useUiStore((state) => state.setProjectView);
     const [baseTasks, setBaseTasks] = useState<Task[]>(() => (statusFilter === 'archived' ? [] : tasks));
@@ -282,8 +285,9 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
         getListViewStateStorageKey(statusFilter),
         LIST_AXES,
     );
-    const { priorities: prioritiesEnabled, timeEstimates: timeEstimatesEnabled } = resolveFeatureFlags(settings);
+    const { priorities: prioritiesEnabled, timeEstimates: timeEstimatesEnabled, matrix: matrixEnabled } = resolveFeatureFlags(settings);
     const isReferenceView = statusFilter === 'reference';
+    const isCompletedDateList = statusFilter === 'done' || statusFilter === 'archived';
     const {
         allContexts,
         allTags,
@@ -348,6 +352,8 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
     );
     const activeListFilterCriteria = useMemo<FilterCriteria>(() => ({
         ...listFilterCriteria,
+        anyDateRange: isCompletedDateList ? undefined : listFilterCriteria.anyDateRange,
+        completedDateRange: isCompletedDateList ? listFilterCriteria.completedDateRange : undefined,
         contexts: isReferenceView ? undefined : listFilterCriteria.contexts,
         excludedContexts: isReferenceView ? undefined : listFilterCriteria.excludedContexts,
         contextMatchMode: isReferenceView ? undefined : listFilterCriteria.contextMatchMode,
@@ -357,6 +363,7 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
     }), [
         activePriorities,
         activeTimeEstimates,
+        isCompletedDateList,
         isReferenceView,
         listFilterCriteria,
         showPriorityFilters,
@@ -564,7 +571,7 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
     ]);
     const deferredFilterInputs = useDeferredValue(filterInputs);
     const nextVisibilityEnabled = statusFilter === 'next';
-    const nextVisibilityDayKey = useLocalDayKey(nextVisibilityEnabled);
+    const nextVisibilityDayKey = useLocalDayKey(nextVisibilityEnabled || Boolean(activeListFilterCriteria.completedDateRange || activeListFilterCriteria.anyDateRange));
     const nextVisibilityTick = useFutureStartRevealTick(baseTasks, nextVisibilityEnabled);
 
     const filteredTasks = useMemo(() => {
@@ -659,15 +666,16 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
                     ? activeSomedayGroupBy
                     : activeNextGroupBy,
         settings,
+        metadataFilterVisibility.energyLevel,
     );
     const completedGroupingDayKey = useLocalDayKey(activeDoneGroupBy === 'completedDate');
-    const groupByOptions: readonly TaskListGroupBy[] = statusFilter === 'reference'
+    const groupByOptions: readonly TaskListGroupBy[] = (statusFilter === 'reference'
         ? REFERENCE_AXES
         : statusFilter === 'done'
             ? DONE_AXES
             : statusFilter === 'someday'
                 ? SOMEDAY_AXES
-            : FOCUS_AXES;
+            : FOCUS_AXES).filter((axis) => axis !== 'energy' || metadataFilterVisibility.energyLevel);
     const defaultGroupBy: TaskListGroupBy = statusFilter === 'reference'
         ? 'area'
         : 'none';
@@ -684,10 +692,15 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
     const deferredProjectsInGroups = statusFilter === 'someday'
         && activeGroupBy === 'viewSection'
         && somedaySectionDefinitions.length > 0;
+    const recentlyCompleted = useRecentlyCompletedRows(
+        `${statusFilter}|${deferredFilterFeedbackKey}|${sortBy}|${activeGroupBy}`,
+        filteredTasks,
+    );
+    const listedTasks = recentlyCompleted.shown;
     const groupedTasks = useMemo(() => {
         if (!isListGrouping) return [] as TaskGroup[];
         const groups = groupTasks(activeGroupBy, {
-                tasks: filteredTasks,
+                tasks: listedTasks,
                 areas,
                 projectMap,
                 t,
@@ -715,11 +728,13 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
                 ? { id: SOMEDAY_NO_SECTION_GROUP_ID, title: tFallback(t, 'viewSections.noSection', 'No section'), tasks: [], muted: true }
                 : undefined);
         return noSectionGroup ? [...sectionGroups, withProjects(noSectionGroup)] : sectionGroups;
-    }, [activeGroupBy, areas, completedGroupingDayKey, deferredProjects, deferredProjectsInGroups, filteredTasks, isListGrouping, projectMap, settings?.gtd?.viewSections?.someday, settings?.theme, somedaySectionDefinitions, statusFilter, t]);
+    }, [activeGroupBy, areas, completedGroupingDayKey, deferredProjects, deferredProjectsInGroups, isListGrouping, listedTasks, projectMap, settings?.gtd?.viewSections?.someday, settings?.theme, somedaySectionDefinitions, statusFilter, t]);
     const {
         collapsedGroupIds,
         getSectionDomId,
         toggleGroup,
+        foldGroupOfTask,
+        foldAllGroups,
         virtualRows: groupedVirtualRows,
 
 
@@ -727,7 +742,7 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
     } = useTaskGroupCollapse({
         axis: activeGroupBy,
         groups: groupedTasks,
-        tasks: filteredTasks,
+        tasks: listedTasks,
         idPrefix: `${statusFilter}-group`,
         collapsedGroups,
         setCollapsedGroups,
@@ -760,7 +775,7 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
     }, [collapsedGroupIds, groupedTasks, highlightTaskId, isListGrouping, toggleGroup, visibleTasks]);
 
     const showDeferredProjectSection = showDeferredProjects && deferredProjects.length > 0 && !deferredProjectsInGroups;
-    const showEmptyState = filteredTasks.length === 0
+    const showEmptyState = listedTasks.length === 0
         && !showDeferredProjectSection
         && !(statusFilter === 'someday' && activeGroupBy === 'viewSection' && somedaySectionDefinitions.length > 0);
     const handleOpenProject = useCallback((projectId: string) => {
@@ -799,7 +814,7 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
             theme={settings?.theme}
         />
     ), [areaById, handleOpenProject, handleReactivateProject, readOnly, settings?.theme, t]);
-    const virtualRowCount = groupedVirtualRows?.length ?? filteredTasks.length;
+    const virtualRowCount = groupedVirtualRows?.length ?? listedTasks.length;
     const shouldVirtualize = virtualRowCount > LIST_VIRTUALIZATION_THRESHOLD;
     const rowVirtualizer = useVirtualizer({
         count: shouldVirtualize ? virtualRowCount : 0,
@@ -816,7 +831,7 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
         overscan: LIST_VIRTUAL_OVERSCAN_ROWS,
         getItemKey: (index) => {
             const row = groupedVirtualRows?.[index];
-            if (!row) return filteredTasks[index]?.id ?? index;
+            if (!row) return listedTasks[index]?.id ?? index;
             if (!row) return index;
             return row.kind === 'header'
                 ? `group:${row.group.id}`
@@ -837,8 +852,10 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
         && Boolean(task.projectId && projectMap.get(task.projectId)?.status === 'archived')
     ), [isReferenceView, projectMap]);
     const selectableTaskIds = useMemo(
-        () => visibleTasks.filter((task) => !isHistoricalReferenceTask(task)).map((task) => task.id),
-        [isHistoricalReferenceTask, visibleTasks],
+        () => visibleTasks
+            .filter((task) => !isHistoricalReferenceTask(task) && !recentlyCompleted.retained.has(task.id))
+            .map((task) => task.id),
+        [isHistoricalReferenceTask, recentlyCompleted.retained, visibleTasks],
     );
     const {
         contextPromptMode,
@@ -881,6 +898,7 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
         batchMoveTasks,
         batchUpdateTasks,
         filteredTasks: visibleTasks,
+        recentlyCompleted: recentlyCompleted.retained,
         selectableTaskIds,
         highlightTaskId,
         isProcessing,
@@ -905,6 +923,8 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
         t,
         tasksById,
         undoNotificationsEnabled,
+        foldGroup: foldGroupOfTask,
+        foldAllGroups,
     });
     const openSomedayMove = useCallback((taskId: string) => {
         if (statusFilter !== 'someday' || readOnly) return;
@@ -983,11 +1003,23 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
             detail: { initialProps: { status: 'someday', viewSectionIds: { someday: sectionId } } },
         }));
     }, [activeGroupBy, statusFilter]);
-    const getSomedayAddTaskLabel = useCallback((group: TaskGroup) => (
-        group.id === SOMEDAY_NO_SECTION_GROUP_ID
-            ? undefined
-            : formatI18nTemplate(tFallback(t, 'viewSections.addTask', 'Add task to {section}'), { section: group.title })
-    ), [t]);
+    const getGroupAction = useCallback((group: TaskGroup): GroupHeaderAction | undefined => {
+        if (statusFilter === 'someday' && activeGroupBy === 'viewSection' && group.id !== SOMEDAY_NO_SECTION_GROUP_ID) {
+            return {
+                label: formatI18nTemplate(tFallback(t, 'viewSections.addTask', 'Add task to {section}'), { section: group.title }),
+                icon: Plus,
+                onSelect: () => handleAddTaskToSomedaySection(group),
+            };
+        }
+        if (statusFilter === 'waiting' && activeGroupBy === 'person' && !group.muted) {
+            return {
+                label: formatI18nTemplate(tFallback(t, 'people.page.open', 'Open the page for {{name}}'), { name: group.title }),
+                icon: UserRound,
+                onSelect: () => dispatchNavigateEvent(personViewId(group.title)),
+            };
+        }
+        return undefined;
+    }, [activeGroupBy, handleAddTaskToSomedaySection, statusFilter, t]);
     const handleApplyTaskBulkOrganize = useCallback(async (input: BulkOrganizeTaskUpdateInput) => {
         const selectedCount = selectedIdsArray.length;
         await organizeSelectedTasks(input, {
@@ -1157,7 +1189,7 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
             case 'inbox':
                 return {
                     title: tFallback(t, 'list.inbox', 'Inbox'),
-                    body: resolveText('inbox.emptyAddHint', 'Inbox is clear. Capture something new.'),
+                    body: resolveText('inbox.emptyAddHint', 'New tasks go here until you sort them.'),
                     action: tFallback(t, 'nav.addTask', 'Add task'),
                 };
             case 'next':
@@ -1168,22 +1200,22 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
             case 'waiting':
                 return {
                     title: resolveText('waiting.empty', tFallback(t, 'list.waiting', 'Waiting')),
-                    body: resolveText('waiting.emptyHint', 'Track delegated or pending items.'),
+                    body: resolveText('waiting.emptyHint', 'For tasks that someone else has to do first.'),
                 };
             case 'someday':
                 return {
                     title: resolveText('someday.empty', tFallback(t, 'list.someday', 'Someday')),
-                    body: resolveText('someday.emptyHint', 'Store ideas for later.'),
+                    body: resolveText('someday.emptyHint', 'For ideas and goals you may start later.'),
                 };
             case 'reference':
                 return {
                     title: resolveText('reference.empty', tFallback(t, 'list.reference', 'Reference')),
-                    body: resolveText('reference.emptyHint', 'Reference holds info you might want later — no action required.'),
+                    body: resolveText('reference.emptyHint', 'For information you want to keep but don\'t need to act on.'),
                 };
             case 'done':
                 return {
                     title: tFallback(t, 'list.done', 'Done'),
-                    body: resolveText('done.emptyHint', 'Completed tasks land here — a running log of what you finished.'),
+                    body: resolveText('done.emptyHint', 'Completed tasks appear here.'),
                 };
             default:
                 return {
@@ -1212,10 +1244,12 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
                 showProjectBadgeInActions={false}
                 interactionDisabled={isHistoricalReference}
                 onMoveToSomedaySection={statusFilter === 'someday' ? openSomedayMove : undefined}
+                recentlyCompletedFrom={recentlyCompleted.retained.get(task.id)}
             />
         );
     }, [
         handleSelectIndex,
+        recentlyCompleted.retained,
         isHistoricalReferenceTask,
         multiSelectedIds,
         readOnly,
@@ -1425,8 +1459,19 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
 
                         {showFilters && (showFiltersPanel || hasFilterChips) && !isProcessing && (
                             <ListFiltersPanel
-                                anyDateRange={listFilterCriteria.anyDateRange}
-                                onAnyDateRangeChange={(value) => setListFilters({ criteria: { ...listFilterCriteria, anyDateRange: value } })}
+                                {...(isCompletedDateList
+                                    ? {
+                                        completedDateRange: listFilterCriteria.completedDateRange,
+                                        onCompletedDateRangeChange: (value) => setListFilters({
+                                            criteria: { ...listFilterCriteria, completedDateRange: value },
+                                        }),
+                                    }
+                                    : {
+                                        anyDateRange: listFilterCriteria.anyDateRange,
+                                        onAnyDateRangeChange: (value) => setListFilters({
+                                            criteria: { ...listFilterCriteria, anyDateRange: value },
+                                        }),
+                                    })}
                                 t={t}
                                 activeFilterChips={activeFilterChips}
                                 hasFilters={hasFilterChips}
@@ -1535,14 +1580,14 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
                                             className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background"
                                             aria-label={t('quickAdd.syntaxHelp')}
                                             aria-expanded={quickAddSyntaxOpen}
-                                            title={formatQuickAddHelp(t('quickAdd.help'), { priorities: prioritiesEnabled, timeEstimates: timeEstimatesEnabled })}
+                                            title={formatQuickAddHelp(t('quickAdd.help'), { priorities: prioritiesEnabled, timeEstimates: timeEstimatesEnabled, matrix: matrixEnabled }, t('quickAdd.matrixHelp'))}
                                         >
                                             <HelpCircle className="h-3.5 w-3.5" aria-hidden="true" />
                                         </button>
                                     </div>
                                     {quickAddSyntaxOpen && (
                                         <p className="rounded border border-border bg-muted/30 px-2 py-1 leading-relaxed text-muted-foreground">
-                                            <QuickAddSyntaxHint text={t('quickAdd.help')} />
+                                            <QuickAddSyntaxHint text={t('quickAdd.help')} matrixHelp={t('quickAdd.matrixHelp')} />
                                         </p>
                                     )}
                                 </div>
@@ -1574,18 +1619,13 @@ const ListViewContent = memo(function ListViewContent({ title, statusFilter }: L
                 ) : (
                     <GroupedTaskList
                         groups={groupedTasks}
-                        tasks={filteredTasks}
+                        tasks={listedTasks}
                         virtualRows={groupedVirtualRows}
                         virtualizer={shouldVirtualize ? rowVirtualizer : null}
                         collapsedGroupIds={collapsedGroupIds}
                         onToggleGroup={isListGrouping ? toggleGroup : undefined}
                         getSectionDomId={getSectionDomId}
-                        onAddTaskToGroup={statusFilter === 'someday' && activeGroupBy === 'viewSection'
-                            ? (group) => {
-                                if (group.id !== SOMEDAY_NO_SECTION_GROUP_ID) handleAddTaskToSomedaySection(group);
-                            }
-                            : undefined}
-                        addTaskLabel={getSomedayAddTaskLabel}
+                        groupAction={getGroupAction}
                         renderProject={deferredProjectsInGroups ? renderSectionProject : undefined}
                         flatRowClassName={densityMode === 'condensed'
                             ? 'pb-0.5'

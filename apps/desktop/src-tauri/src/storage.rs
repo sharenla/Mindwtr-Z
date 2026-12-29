@@ -9,6 +9,7 @@ use std::fs;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::path::BaseDirectory;
@@ -17,7 +18,10 @@ use time::OffsetDateTime;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::config::write_config_files;
-use crate::stale_task_merge::{is_edit_of_an_outdated_row, merge_outdated_task_edit};
+use crate::stale_task_merge::{
+    is_edit_of_an_outdated_row, is_sync_edit_racing_an_outside_edit, merge_outdated_task_edit,
+    merge_sync_edit_with_outside_edit, SyncFieldMergeTally,
+};
 use crate::sync::is_icloud_evicted;
 use crate::{
     AppConfigToml, LegacyAppConfigJson, APP_NAME, CONFIG_FILE_NAME, DATA_FILE_NAME, DB_FILE_NAME,
@@ -40,11 +44,11 @@ const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
 const STORAGE_RETRY_ATTEMPTS: usize = 4;
 const STORAGE_RETRY_BASE_DELAY_MS: u64 = 120;
 
-const STORAGE_SCHEMA_VERSION: i64 = 20;
+const STORAGE_SCHEMA_VERSION: i64 = 21;
 const STORAGE_SCHEMA_STATE_TABLE: &str = "storage_schema_state";
 
 const FTS_TRIGGER_MIGRATION_VERSION: i64 = 5;
-const TASK_ROW_UPSERT_SQL: &str = "INSERT INTO tasks (id, title, status, priority, energyLevel, assignedTo, taskMode, startTime, relativeStartOffset, dueDate, recurrence, showFutureRecurrence, pushCount, tags, contexts, checklist, description, textDirection, attachments, location, projectId, sectionId, viewSectionIds, areaId, orderNum, boardOrder, focusOrder, isFocusedToday, timeEstimate, suppressMindwtrReminders, repeatReminderMinutes, reviewAt, completedAt, cancelledAt, statusBeforeProjectArchive, completedAtBeforeProjectArchive, isFocusedTodayBeforeProjectArchive, projectArchivedAt, rev, revBy, createdAt, updatedAt, deletedAt, purgedAt, timeSpentMinutes, archivedAt, reminderPolicy, dueReminderLeadMinutes, startReminderLeadMinutes) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49) ON CONFLICT(id) DO UPDATE SET title = excluded.title, status = excluded.status, priority = excluded.priority, energyLevel = excluded.energyLevel, assignedTo = excluded.assignedTo, taskMode = excluded.taskMode, startTime = excluded.startTime, relativeStartOffset = excluded.relativeStartOffset, dueDate = excluded.dueDate, recurrence = excluded.recurrence, showFutureRecurrence = excluded.showFutureRecurrence, pushCount = excluded.pushCount, tags = excluded.tags, contexts = excluded.contexts, checklist = excluded.checklist, description = excluded.description, textDirection = excluded.textDirection, attachments = excluded.attachments, location = excluded.location, projectId = excluded.projectId, sectionId = excluded.sectionId, viewSectionIds = excluded.viewSectionIds, areaId = excluded.areaId, orderNum = excluded.orderNum, boardOrder = excluded.boardOrder, focusOrder = excluded.focusOrder, isFocusedToday = excluded.isFocusedToday, timeEstimate = excluded.timeEstimate, suppressMindwtrReminders = excluded.suppressMindwtrReminders, repeatReminderMinutes = excluded.repeatReminderMinutes, reviewAt = excluded.reviewAt, completedAt = excluded.completedAt, cancelledAt = excluded.cancelledAt, statusBeforeProjectArchive = excluded.statusBeforeProjectArchive, completedAtBeforeProjectArchive = excluded.completedAtBeforeProjectArchive, isFocusedTodayBeforeProjectArchive = excluded.isFocusedTodayBeforeProjectArchive, projectArchivedAt = excluded.projectArchivedAt, rev = excluded.rev, revBy = excluded.revBy, createdAt = excluded.createdAt, updatedAt = excluded.updatedAt, deletedAt = excluded.deletedAt, purgedAt = excluded.purgedAt, timeSpentMinutes = excluded.timeSpentMinutes, archivedAt = excluded.archivedAt, reminderPolicy = excluded.reminderPolicy, dueReminderLeadMinutes = excluded.dueReminderLeadMinutes, startReminderLeadMinutes = excluded.startReminderLeadMinutes";
+const TASK_ROW_UPSERT_SQL: &str = "INSERT INTO tasks (id, title, status, priority, energyLevel, assignedTo, taskMode, startTime, relativeStartOffset, dueDate, recurrence, showFutureRecurrence, pushCount, tags, contexts, checklist, description, textDirection, attachments, location, projectId, sectionId, viewSectionIds, areaId, orderNum, boardOrder, focusOrder, isFocusedToday, timeEstimate, suppressMindwtrReminders, repeatReminderMinutes, reviewAt, completedAt, cancelledAt, statusBeforeProjectArchive, completedAtBeforeProjectArchive, isFocusedTodayBeforeProjectArchive, projectArchivedAt, rev, revBy, createdAt, updatedAt, deletedAt, purgedAt, timeSpentMinutes, archivedAt, reminderPolicy, dueReminderLeadMinutes, startReminderLeadMinutes, waitingSince) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50) ON CONFLICT(id) DO UPDATE SET title = excluded.title, status = excluded.status, priority = excluded.priority, energyLevel = excluded.energyLevel, assignedTo = excluded.assignedTo, taskMode = excluded.taskMode, startTime = excluded.startTime, relativeStartOffset = excluded.relativeStartOffset, dueDate = excluded.dueDate, recurrence = excluded.recurrence, showFutureRecurrence = excluded.showFutureRecurrence, pushCount = excluded.pushCount, tags = excluded.tags, contexts = excluded.contexts, checklist = excluded.checklist, description = excluded.description, textDirection = excluded.textDirection, attachments = excluded.attachments, location = excluded.location, projectId = excluded.projectId, sectionId = excluded.sectionId, viewSectionIds = excluded.viewSectionIds, areaId = excluded.areaId, orderNum = excluded.orderNum, boardOrder = excluded.boardOrder, focusOrder = excluded.focusOrder, isFocusedToday = excluded.isFocusedToday, timeEstimate = excluded.timeEstimate, suppressMindwtrReminders = excluded.suppressMindwtrReminders, repeatReminderMinutes = excluded.repeatReminderMinutes, reviewAt = excluded.reviewAt, completedAt = excluded.completedAt, cancelledAt = excluded.cancelledAt, statusBeforeProjectArchive = excluded.statusBeforeProjectArchive, completedAtBeforeProjectArchive = excluded.completedAtBeforeProjectArchive, isFocusedTodayBeforeProjectArchive = excluded.isFocusedTodayBeforeProjectArchive, projectArchivedAt = excluded.projectArchivedAt, rev = excluded.rev, revBy = excluded.revBy, createdAt = excluded.createdAt, updatedAt = excluded.updatedAt, deletedAt = excluded.deletedAt, purgedAt = excluded.purgedAt, timeSpentMinutes = excluded.timeSpentMinutes, archivedAt = excluded.archivedAt, reminderPolicy = excluded.reminderPolicy, dueReminderLeadMinutes = excluded.dueReminderLeadMinutes, startReminderLeadMinutes = excluded.startReminderLeadMinutes, waitingSince = excluded.waitingSince";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SqliteFileIdentity {
@@ -113,6 +117,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   completedAt TEXT,
   cancelledAt TEXT,
   archivedAt TEXT,
+  waitingSince TEXT,
   statusBeforeProjectArchive TEXT,
   completedAtBeforeProjectArchive TEXT,
   isFocusedTodayBeforeProjectArchive INTEGER,
@@ -606,6 +611,7 @@ fn initialize_sqlite_schema(conn: &mut Connection) -> Result<i64, String> {
         ensure_column(&transaction, "tasks", "timeSpentMinutes", "INTEGER")?;
         ensure_column(&transaction, "tasks", "cancelledAt", "TEXT")?;
         ensure_column(&transaction, "tasks", "archivedAt", "TEXT")?;
+        ensure_column(&transaction, "tasks", "waitingSince", "TEXT")?;
         ensure_column(&transaction, "tasks", "statusBeforeProjectArchive", "TEXT")?;
         ensure_column(
             &transaction,
@@ -833,6 +839,30 @@ fn is_retryable_storage_error(message: &str) -> bool {
         || normalized.contains("database is busy")
         || normalized.contains("resource busy")
         || normalized.contains("temporarily unavailable")
+}
+
+static DATABASE_DAMAGED_AT_LAST_LOAD: AtomicBool = AtomicBool::new(false);
+
+fn is_damaged_database_error(message: &str) -> bool {
+    [
+        "file is not a database",
+        "database disk image is malformed",
+        "malformed database schema",
+    ]
+    .iter()
+    .any(|damage| message.contains(damage))
+}
+
+fn record_load_error(error: String) -> String {
+    if is_damaged_database_error(&error) {
+        DATABASE_DAMAGED_AT_LAST_LOAD.store(true, Ordering::SeqCst);
+    }
+    error
+}
+
+#[tauri::command]
+pub(crate) fn is_database_damaged() -> bool {
+    DATABASE_DAMAGED_AT_LAST_LOAD.load(Ordering::SeqCst)
 }
 
 fn data_json_backup_path(data_path: &Path) -> PathBuf {
@@ -2117,6 +2147,7 @@ fn replace_task_row(conn: &Connection, task: &Value) -> Result<(), String> {
             task.get("reminderPolicy").and_then(Value::as_str).filter(|policy| matches!(*policy, "inherit" | "send" | "skip" | "start" | "due")),
             task.get("dueReminderLeadMinutes").and_then(Value::as_i64).filter(|minutes| (0..=10080).contains(minutes)),
             task.get("startReminderLeadMinutes").and_then(Value::as_i64).filter(|minutes| matches!(minutes, 0 | 5 | 15 | 30 | 60)),
+            task.get("waitingSince").and_then(Value::as_str),
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -2398,6 +2429,9 @@ fn task_value_from_row(row: &PositionedRow<'_, '_>) -> Result<Value, rusqlite::E
         if let Some(v) = val {
             map.insert("archivedAt".to_string(), Value::String(v));
         }
+    }
+    if let Ok(Some(v)) = row.get::<_, Option<String>>("waitingSince") {
+        map.insert("waitingSince".to_string(), Value::String(v));
     }
     if let Ok(val) = row.get::<_, Option<String>>("statusBeforeProjectArchive") {
         if let Some(v) = val {
@@ -3378,13 +3412,21 @@ fn entities_by_id(entities: &[Value]) -> HashMap<&str, &Value> {
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum TaskFieldMerge {
+    Off,
+    Editor,
+    Sync,
+}
+
 fn merge_entity_snapshots(
     current: &[Value],
     incoming: &[Value],
     changed_baseline: &[Value],
     observed_ids: &HashSet<&str>,
     referenced_ids: &HashSet<String>,
-    merges_task_fields: bool,
+    task_field_merge: TaskFieldMerge,
+    sync_tally: &mut SyncFieldMergeTally,
     merge_now: i128,
 ) -> (Vec<Value>, usize) {
     let incoming_by_id = entities_by_id(incoming);
@@ -3415,7 +3457,7 @@ fn merge_entity_snapshots(
                 }
             }
             Some(target)
-                if merges_task_fields
+                if task_field_merge == TaskFieldMerge::Editor
                     && baseline_by_id.get(id).is_some_and(|baseline| {
                         is_edit_of_an_outdated_row(baseline, canonical, target)
                     }) =>
@@ -3424,6 +3466,20 @@ fn merge_entity_snapshots(
                     baseline_by_id[id],
                     canonical,
                     target,
+                ))
+            }
+            Some(target)
+                if task_field_merge == TaskFieldMerge::Sync
+                    && baseline_by_id.get(id).is_some_and(|baseline| {
+                        is_sync_edit_racing_an_outside_edit(baseline, canonical, target)
+                    }) =>
+            {
+                merged.push(merge_sync_edit_with_outside_edit(
+                    baseline_by_id[id],
+                    canonical,
+                    target,
+                    incoming_entity_wins_at(canonical, target, merge_now),
+                    sync_tally,
                 ))
             }
             Some(target) if incoming_entity_wins_at(canonical, target, merge_now) => {
@@ -3486,10 +3542,20 @@ fn merge_data_snapshots_reporting_kept_at(
 ) -> (Value, Vec<(&'static str, usize)>) {
     let mut merged = incoming.as_object().cloned().unwrap_or_default();
     let mut kept_live = Vec::new();
-    let merges_outdated_task_edits = baseline_entities
-        .and_then(|baseline| baseline.get("mergeOutdatedTaskEdits"))
-        .and_then(Value::as_bool)
-        == Some(true);
+    let requested = |flag: &str| {
+        baseline_entities
+            .and_then(|baseline| baseline.get(flag))
+            .and_then(Value::as_bool)
+            == Some(true)
+    };
+    let task_field_merge = if requested("mergeOutdatedTaskEdits") {
+        TaskFieldMerge::Editor
+    } else if requested("mergeSyncTaskEdits") {
+        TaskFieldMerge::Sync
+    } else {
+        TaskFieldMerge::Off
+    };
+    let mut sync_tally = SyncFieldMergeTally::default();
 
     for key in ["tasks", "sections", "projects", "areas", "people"] {
         let current_entities = current
@@ -3534,7 +3600,12 @@ fn merge_data_snapshots_reporting_kept_at(
             changed_baseline,
             &observed_ids,
             &referenced_ids,
-            key == "tasks" && merges_outdated_task_edits,
+            if key == "tasks" {
+                task_field_merge
+            } else {
+                TaskFieldMerge::Off
+            },
+            &mut sync_tally,
             merge_now,
         );
         if kept > 0 {
@@ -3542,6 +3613,7 @@ fn merge_data_snapshots_reporting_kept_at(
         }
         merged.insert(key.to_string(), Value::Array(entities));
     }
+    sync_tally.log();
 
     let incoming_settings_are_accepted = incoming.get("settings").is_some_and(Value::is_object)
         && match baseline_entities {
@@ -3888,6 +3960,7 @@ fn replace_prepared_data_in_transaction(
             task.get("reminderPolicy").and_then(Value::as_str).filter(|policy| matches!(*policy, "inherit" | "send" | "skip" | "start" | "due")),
             task.get("dueReminderLeadMinutes").and_then(Value::as_i64).filter(|minutes| (0..=10080).contains(minutes)),
             task.get("startReminderLeadMinutes").and_then(Value::as_i64).filter(|minutes| matches!(minutes, 0 | 5 | 15 | 30 | 60)),
+                task.get("waitingSince").and_then(Value::as_str),
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -4505,9 +4578,9 @@ fn load_data_snapshot_with_source(app: &tauri::AppHandle) -> Result<(Value, &'st
     ensure_data_file(app)?;
     let data_path = get_data_path(app);
     let backup_path = data_json_backup_path(&data_path);
-    let mut conn = open_sqlite(app)?;
+    let mut conn = open_sqlite(app).map_err(record_load_error)?;
 
-    if !sqlite_has_any_data(&conn)? && data_path.exists() {
+    if !sqlite_has_any_data(&conn).map_err(record_load_error)? && data_path.exists() {
         if let Ok(value) = read_json_with_retries(&data_path, 2) {
             let _ = fs::copy(&data_path, &backup_path);
 
@@ -4521,8 +4594,11 @@ fn load_data_snapshot_with_source(app: &tauri::AppHandle) -> Result<(Value, &'st
         }
     }
 
-    match read_sqlite_snapshot(&conn) {
-        Ok(value) => Ok((value, "sqlite")),
+    match read_sqlite_snapshot(&conn).map_err(record_load_error) {
+        Ok(value) => {
+            DATABASE_DAMAGED_AT_LAST_LOAD.store(false, Ordering::SeqCst);
+            Ok((value, "sqlite"))
+        }
         Err(primary_err) => {
             if data_path.exists() {
                 if let Ok(value) = read_json_with_retries(&data_path, 2) {
@@ -4870,13 +4946,16 @@ fn load_scoped_area(
     stats.statements += 1;
     let area = conn
         .query_row(
-            "SELECT id, name, deletedAt FROM areas WHERE id = ?1",
+            "SELECT id, name, color, deletedAt FROM areas WHERE id = ?1",
             [area_id],
             |row| {
                 let mut area = Map::new();
                 area.insert("id".to_string(), Value::String(row.get("id")?));
                 if let Some(name) = row.get::<_, Option<String>>("name")? {
                     area.insert("name".to_string(), Value::String(name));
+                }
+                if let Some(color) = row.get::<_, Option<String>>("color")? {
+                    area.insert("color".to_string(), Value::String(color));
                 }
                 if let Some(deleted_at) = row.get::<_, Option<String>>("deletedAt")? {
                     area.insert("deletedAt".to_string(), Value::String(deleted_at));
@@ -5685,7 +5764,9 @@ where
         .map_err(|e| e.to_string())?;
     let result = (|| {
         let (mut canonical, read_stats) = read_project_mutation_data(conn, scope)?;
-        let (result, changed) = mutate(&mut canonical)?;
+        let stored = canonical.clone();
+        let (result, mut changed) = mutate(&mut canonical)?;
+        crate::local_api::drop_empty_writes(&stored, &mut canonical, &mut changed);
         for area in changed.areas {
             upsert_project_mutation_area_row(conn, &area)?;
         }
@@ -6268,18 +6349,20 @@ fn list_snapshot_entries(snapshot_dir: &Path) -> Vec<(String, PathBuf, SystemTim
     entries
 }
 
-fn prune_data_snapshots(snapshot_dir: &Path) {
+fn prune_data_snapshots(snapshot_dir: &Path, just_returned: Option<&str>) {
     let now = SystemTime::now();
     let max_age_secs = SNAPSHOT_RETENTION_MAX_AGE_SECS;
     let entries = list_snapshot_entries(snapshot_dir);
 
     let mut fresh: Vec<(String, PathBuf, u64)> = Vec::new();
-    for (name, path, modified) in entries {
+    for (index, (name, path, modified)) in entries.into_iter().enumerate() {
         let age_secs = now
             .duration_since(modified)
             .unwrap_or(Duration::from_secs(0))
             .as_secs();
-        if age_secs > max_age_secs {
+        let always_kept =
+            index < SNAPSHOT_RETENTION_RECENT_COUNT || just_returned == Some(name.as_str());
+        if age_secs > max_age_secs && !always_kept {
             let _ = fs::remove_file(&path);
             continue;
         }
@@ -6290,17 +6373,16 @@ fn prune_data_snapshots(snapshot_dir: &Path) {
         return;
     }
 
-    let recent_keep = SNAPSHOT_RETENTION_RECENT_COUNT
-        .min(SNAPSHOT_RETENTION_MAX_COUNT)
-        .min(fresh.len());
-    let mut keep = vec![false; fresh.len()];
-    let mut kept_count = 0usize;
-    for flag in keep.iter_mut().take(recent_keep) {
-        *flag = true;
-        kept_count += 1;
-    }
+    let mut keep: Vec<bool> = fresh
+        .iter()
+        .enumerate()
+        .map(|(index, (name, _, _))| {
+            index < SNAPSHOT_RETENTION_RECENT_COUNT || just_returned == Some(name.as_str())
+        })
+        .collect();
+    let mut kept_count = keep.iter().filter(|kept| **kept).count();
 
-    let extra_slots = SNAPSHOT_RETENTION_MAX_COUNT.saturating_sub(recent_keep);
+    let extra_slots = SNAPSHOT_RETENTION_MAX_COUNT.saturating_sub(kept_count);
     if extra_slots > 0 {
         for slot in 1..=extra_slots {
             let target_age = (slot as u64 * max_age_secs) / (extra_slots as u64);
@@ -6357,13 +6439,13 @@ fn create_data_snapshot_from_connection(
     fs::create_dir_all(snapshot_dir).map_err(|e| e.to_string())?;
     if let Some((latest_name, latest_path, _)) = list_snapshot_entries(snapshot_dir).first() {
         if snapshot_matches_data(latest_path, &canonical) {
-            prune_data_snapshots(snapshot_dir);
+            prune_data_snapshots(snapshot_dir, Some(latest_name));
             return Ok(latest_name.clone());
         }
     }
 
     let file_name = write_new_data_snapshot(snapshot_dir, &canonical, now)?;
-    prune_data_snapshots(snapshot_dir);
+    prune_data_snapshots(snapshot_dir, Some(&file_name));
     Ok(file_name)
 }
 
@@ -6383,7 +6465,7 @@ pub(crate) fn list_data_snapshots(app: tauri::AppHandle) -> Result<Vec<String>, 
     if !snapshot_dir.exists() {
         return Ok(Vec::new());
     }
-    prune_data_snapshots(&snapshot_dir);
+    prune_data_snapshots(&snapshot_dir, None);
     let names = list_snapshot_entries(&snapshot_dir)
         .into_iter()
         .map(|(name, _, _)| name)
@@ -7703,6 +7785,36 @@ mod tests {
             )
             .unwrap();
         assert!(invalid.get("startReminderLeadMinutes").is_none());
+    }
+
+    #[test]
+    fn waiting_since_migrates_a_release_140_database_and_round_trips() {
+        use serde_json::json;
+        let mut conn = Connection::open_in_memory().unwrap();
+        let legacy_schema = SQLITE_SCHEMA.replace("  waitingSince TEXT,\n", "");
+        assert_ne!(legacy_schema, SQLITE_SCHEMA);
+        conn.execute_batch(&legacy_schema).unwrap();
+        assert!(!has_column(&conn, "tasks", "waitingSince").unwrap());
+        let generation = sqlite_schema_generation(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO storage_schema_state (id, storage_version, schema_generation) VALUES (1, 20, ?1)",
+            [generation],
+        )
+        .unwrap();
+        initialize_sqlite_schema(&mut conn).unwrap();
+        assert!(has_column(&conn, "tasks", "waitingSince").unwrap());
+        let task = json!({"id":"waiting", "title":"Reply from Ana", "status":"waiting", "tags":[], "contexts":[],
+            "createdAt":"2026-11-01T09:00:00.000Z", "updatedAt":"2026-12-01T09:00:00.000Z",
+            "waitingSince":"2026-12-01T09:00:00.000Z"});
+        replace_task_row(&conn, &task).unwrap();
+        let read = conn
+            .query_row(
+                "SELECT * FROM tasks WHERE id='waiting'",
+                [],
+                row_to_task_value,
+            )
+            .unwrap();
+        assert_eq!(read["waitingSince"], "2026-12-01T09:00:00.000Z");
     }
 
     #[test]
@@ -11389,6 +11501,184 @@ mod tests {
     }
 
     #[test]
+    fn only_a_damaged_file_counts_as_a_damaged_database() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = temp.path().join("mindwtr.db");
+        let load_error = |path: &Path| {
+            open_sqlite_path(path)
+                .and_then(|conn| read_sqlite_snapshot(&conn))
+                .expect_err("load must fail")
+        };
+        let page_size = {
+            let conn = open_sqlite_path(&db_path).expect("create database");
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .expect("checkpoint");
+            conn.query_row("PRAGMA page_size", [], |row| row.get::<_, u32>(0))
+                .expect("page size") as usize
+        };
+        let healthy = fs::read(&db_path).expect("read database");
+        let damage_from = |start: usize| {
+            for suffix in ["-wal", "-shm"] {
+                let _ = fs::remove_file(temp.path().join(format!("mindwtr.db{suffix}")));
+            }
+            let mut bytes = healthy.clone();
+            bytes[start..].fill(0xde);
+            fs::write(&db_path, bytes).expect("damage database");
+        };
+
+        damage_from(0);
+        let not_a_database = load_error(&db_path);
+        assert!(
+            is_damaged_database_error(&not_a_database),
+            "{not_a_database}"
+        );
+        damage_from(page_size);
+        let corrupt = load_error(&db_path);
+        assert!(is_damaged_database_error(&corrupt), "{corrupt}");
+
+        let directory = temp.path().join("directory.db");
+        fs::create_dir(&directory).expect("directory");
+        let cannot_open = load_error(&directory);
+        assert!(!is_damaged_database_error(&cannot_open), "{cannot_open}");
+        for code in [
+            rusqlite::ffi::SQLITE_BUSY,
+            rusqlite::ffi::SQLITE_LOCKED,
+            rusqlite::ffi::SQLITE_PERM,
+            rusqlite::ffi::SQLITE_READONLY,
+            rusqlite::ffi::SQLITE_IOERR,
+            rusqlite::ffi::SQLITE_FULL,
+            rusqlite::ffi::SQLITE_CANTOPEN,
+        ] {
+            let message =
+                rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None).to_string();
+            assert!(!is_damaged_database_error(&message), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_load_error_marks_the_database_as_damaged_only_when_the_file_is_damaged() {
+        for (error, damaged) in [
+            ("database is locked", false),
+            ("file is not a database", true),
+        ] {
+            DATABASE_DAMAGED_AT_LAST_LOAD.store(false, Ordering::SeqCst);
+            assert_eq!(record_load_error(error.to_string()), error);
+            assert_eq!(is_database_damaged(), damaged, "{error}");
+        }
+        DATABASE_DAMAGED_AT_LAST_LOAD.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_snapshot_is_restored_only_after_the_damaged_database_is_moved_away() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = temp.path().join("mindwtr.db");
+        let snapshot_dir = temp.path().join("snapshots");
+        let library = serde_json::json!({
+            "tasks": [{
+                "id": "old",
+                "title": "Old",
+                "status": "inbox",
+                "createdAt": "2026-08-09T12:00:00.000Z",
+                "updatedAt": "2026-08-09T12:00:00.000Z",
+            }],
+            "projects": [],
+            "settings": {},
+        });
+        let snapshot_name = {
+            let mut conn = open_sqlite_path(&db_path).expect("create database");
+            merge_json_to_sqlite(&mut conn, &library, None).expect("save library");
+            create_data_snapshot_from_connection(&conn, &snapshot_dir, OffsetDateTime::now_utc())
+                .expect("snapshot")
+        };
+        let restore = || {
+            let mut conn = open_sqlite_path(&db_path)?;
+            let current = read_sqlite_snapshot(&conn)?;
+            let snapshot = read_json_with_retries(&snapshot_dir.join(&snapshot_name), 1)?;
+            replace_json_in_sqlite_if_unchanged(&mut conn, &snapshot, Some(&current))
+        };
+        for suffix in ["-wal", "-shm"] {
+            let _ = fs::remove_file(temp.path().join(format!("mindwtr.db{suffix}")));
+        }
+        fs::write(&db_path, vec![0xde; 8192]).expect("damage database");
+
+        let refused = restore().expect_err("restore into a damaged database");
+        assert!(is_damaged_database_error(&refused), "{refused}");
+
+        fs::rename(&db_path, temp.path().join("kept.db")).expect("move database away");
+        let restored = restore().expect("restore into a new database");
+        assert_eq!(restored["tasks"][0]["id"], "old");
+    }
+
+    fn set_snapshot_time(path: &Path, modified: SystemTime) {
+        File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(modified))
+            .expect("set snapshot time");
+    }
+
+    fn write_snapshot_from(snapshot_dir: &Path, modified: SystemTime) -> String {
+        let name = format_snapshot_file_name(OffsetDateTime::from(modified), 0);
+        let path = snapshot_dir.join(&name);
+        fs::write(&path, b"{}").expect("write snapshot");
+        set_snapshot_time(&path, modified);
+        name
+    }
+
+    fn snapshot_names(snapshot_dir: &Path) -> Vec<String> {
+        list_snapshot_entries(snapshot_dir)
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect()
+    }
+
+    const SNAPSHOT_TEST_DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+    #[test]
+    fn the_age_limit_keeps_the_two_newest_snapshots() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let now = SystemTime::now();
+        let names: Vec<String> = [8, 20, 30]
+            .into_iter()
+            .map(|days| write_snapshot_from(temp.path(), now - SNAPSHOT_TEST_DAY * days))
+            .collect();
+
+        prune_data_snapshots(temp.path(), None);
+        assert_eq!(snapshot_names(temp.path()), names[..2]);
+
+        let fresh = write_snapshot_from(temp.path(), now - SNAPSHOT_TEST_DAY);
+        prune_data_snapshots(temp.path(), None);
+        assert_eq!(snapshot_names(temp.path()), [fresh, names[0].clone()]);
+    }
+
+    #[test]
+    fn the_returned_snapshot_still_exists_after_pruning() {
+        let conn = Connection::open_in_memory().expect("should open in-memory db");
+        conn.execute_batch(SQLITE_SCHEMA)
+            .expect("should create schema");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path();
+        let now = SystemTime::now();
+        let create = || {
+            create_data_snapshot_from_connection(&conn, dir, OffsetDateTime::now_utc())
+                .expect("create snapshot")
+        };
+
+        let first = create();
+        set_snapshot_time(&dir.join(&first), now - SNAPSHOT_TEST_DAY * 30);
+        assert_eq!(create(), first);
+        assert_eq!(snapshot_names(dir), [first.as_str()]);
+
+        for days in 1..=5 {
+            write_snapshot_from(dir, now + SNAPSHOT_TEST_DAY * days);
+        }
+        let after_clock_jump = create();
+        assert_ne!(after_clock_jump, first);
+        assert!(dir.join(&after_clock_jump).is_file());
+        assert_eq!(snapshot_names(dir).len(), SNAPSHOT_RETENTION_MAX_COUNT);
+    }
+
+    #[test]
     fn concurrent_data_json_publications_never_share_a_temp_file() {
         let temp = tempfile::tempdir().expect("tempdir");
         let data_path = std::sync::Arc::new(temp.path().join("data.json"));
@@ -13161,6 +13451,294 @@ mod tests {
         assert_eq!(task["priority"], "high");
         assert_eq!(task["description"], "Outside notes 1");
         assert_eq!(task["rev"], 4);
+    }
+
+    fn synced_row_from(baseline: &Value, rev: i64) -> Value {
+        let mut synced = baseline.clone();
+        synced["title"] = Value::String("Remote title".to_string());
+        synced["rev"] = serde_json::json!(rev);
+        synced["revBy"] = Value::String("phone".to_string());
+        synced["updatedAt"] = Value::String("2026-12-01T12:00:00Z".to_string());
+        synced
+    }
+
+    fn sync_save_baseline(baseline: &Value) -> Value {
+        serde_json::json!({
+            "tasks": [baseline],
+            "observedEntityIds": { "tasks": ["task-1"] },
+            "mergeSyncTaskEdits": true
+        })
+    }
+
+    fn sync_save(conn: &mut Connection, synced: &Value, baseline: &Value) -> Value {
+        let data = snapshot_with_task(conn, synced);
+        merge_json_to_sqlite(conn, &data, Some(&sync_save_baseline(baseline))).expect("sync save")
+    }
+
+    #[test]
+    fn sync_save_keeps_an_outside_change_to_another_field() {
+        let (_temp, mut conn, baseline) = stale_editor_save_fixture(1);
+
+        let saved = sync_save(&mut conn, &synced_row_from(&baseline, 2), &baseline);
+
+        let task = &saved["tasks"][0];
+        assert_eq!(task["title"], "Remote title");
+        assert_eq!(task["description"], "Outside notes 1");
+        assert_eq!(task["rev"], 3);
+    }
+
+    #[test]
+    fn sync_save_keeps_its_own_change_when_the_outside_row_is_ahead() {
+        let (_temp, mut conn, baseline) = stale_editor_save_fixture(2);
+
+        let saved = sync_save(&mut conn, &synced_row_from(&baseline, 2), &baseline);
+
+        let task = &saved["tasks"][0];
+        assert_eq!(task["title"], "Remote title");
+        assert_eq!(task["description"], "Outside notes 2");
+        assert_eq!(task["rev"], 4);
+    }
+
+    #[test]
+    fn sync_save_resolves_a_same_field_change_by_the_revision_rule() {
+        let (_temp, mut conn, baseline) = stale_editor_save_fixture(2);
+        let mut behind = synced_row_from(&baseline, 2);
+        behind["description"] = Value::String("Remote notes".to_string());
+
+        let saved = sync_save(&mut conn, &behind, &baseline);
+        let task = &saved["tasks"][0];
+        assert_eq!(task["title"], "Remote title");
+        assert_eq!(task["description"], "Outside notes 2");
+        assert_eq!(task["rev"], 4);
+
+        let (_temp, mut conn, baseline) = stale_editor_save_fixture(1);
+        let mut ahead = synced_row_from(&baseline, 3);
+        ahead["description"] = Value::String("Remote notes".to_string());
+
+        let saved = sync_save(&mut conn, &ahead, &baseline);
+        let task = &saved["tasks"][0];
+        assert_eq!(task["description"], "Remote notes");
+        assert_eq!(task["rev"], 3);
+        assert_eq!(task["revBy"], "phone");
+    }
+
+    fn assert_sync_save_keeps_the_revision_rule(
+        conn: &Connection,
+        synced: &Value,
+        baseline: &Value,
+    ) {
+        let current = read_sqlite_snapshot(conn).expect("current snapshot");
+        let incoming = snapshot_with_task(conn, synced);
+        let mut without_merge = sync_save_baseline(baseline);
+        without_merge
+            .as_object_mut()
+            .expect("baseline object")
+            .remove("mergeSyncTaskEdits");
+
+        assert_eq!(
+            merge_data_snapshots(&current, &incoming, Some(&sync_save_baseline(baseline)))["tasks"],
+            merge_data_snapshots(&current, &incoming, Some(&without_merge))["tasks"]
+        );
+    }
+
+    #[test]
+    fn sync_tombstone_against_an_outside_edit_keeps_the_revision_rule() {
+        let (_temp, conn, baseline) = stale_editor_save_fixture(1);
+        let mut tombstone = synced_row_from(&baseline, 2);
+        tombstone["title"] = baseline["title"].clone();
+        tombstone["deletedAt"] = Value::String("2026-12-01T12:00:00Z".to_string());
+
+        assert_sync_save_keeps_the_revision_rule(&conn, &tombstone, &baseline);
+    }
+
+    #[test]
+    fn sync_edit_against_an_outside_delete_keeps_the_revision_rule() {
+        let (temp, conn, baseline) = stale_editor_save_fixture(0);
+        let mut deleted = baseline.clone();
+        deleted["deletedAt"] = Value::String("2026-12-01T11:01:00Z".to_string());
+        deleted["rev"] = serde_json::json!(2);
+        deleted["revBy"] = Value::String("local-api".to_string());
+        deleted["updatedAt"] = Value::String("2026-12-01T11:01:00Z".to_string());
+        persist_task_snapshot(&conn, &deleted, &temp.path().join("data.json"), None)
+            .expect("outside delete");
+
+        assert_sync_save_keeps_the_revision_rule(&conn, &synced_row_from(&baseline, 3), &baseline);
+    }
+
+    #[test]
+    fn sync_status_change_against_an_outside_status_change_keeps_the_revision_rule() {
+        let (temp, conn, baseline) = stale_editor_save_fixture(0);
+        let mut completed = baseline.clone();
+        completed["status"] = Value::String("done".to_string());
+        completed["completedAt"] = Value::String("2026-12-01T11:01:00Z".to_string());
+        completed["rev"] = serde_json::json!(2);
+        completed["revBy"] = Value::String("local-api".to_string());
+        completed["updatedAt"] = Value::String("2026-12-01T11:01:00Z".to_string());
+        persist_task_snapshot(&conn, &completed, &temp.path().join("data.json"), None)
+            .expect("outside completion");
+        let mut waiting = synced_row_from(&baseline, 3);
+        waiting["status"] = Value::String("waiting".to_string());
+        waiting["waitingSince"] = Value::String("2026-12-01T12:00:00Z".to_string());
+
+        assert_sync_save_keeps_the_revision_rule(&conn, &waiting, &baseline);
+    }
+
+    #[test]
+    fn sync_save_after_a_field_merge_converges() {
+        let (_temp, mut conn, baseline) = stale_editor_save_fixture(1);
+        let synced = synced_row_from(&baseline, 2);
+        let first = sync_save(&mut conn, &synced, &baseline);
+        let merged = first["tasks"][0].clone();
+
+        let second = sync_save(&mut conn, &merged, &synced);
+        assert_eq!(second["tasks"], first["tasks"]);
+
+        let third = sync_save(&mut conn, &merged, &merged);
+        assert_eq!(third["tasks"], first["tasks"]);
+        assert_eq!(third["tasks"][0]["rev"], 3);
+    }
+
+    #[test]
+    fn sync_save_that_already_carries_the_outside_change_keeps_its_revision() {
+        let (_temp, mut conn, baseline) = stale_editor_save_fixture(1);
+        let current = read_sqlite_snapshot(&conn).expect("current snapshot");
+        let mut synced = current["tasks"][0].clone();
+        synced["title"] = Value::String("Remote title".to_string());
+        synced["rev"] = serde_json::json!(3);
+        synced["revBy"] = Value::String("phone".to_string());
+        synced["updatedAt"] = Value::String("2026-12-01T12:00:00Z".to_string());
+
+        let saved = sync_save(&mut conn, &synced, &baseline);
+
+        let task = &saved["tasks"][0];
+        assert_eq!(task["title"], "Remote title");
+        assert_eq!(task["description"], "Outside notes 1");
+        assert_eq!(task["rev"], 3);
+        assert_eq!(task["revBy"], "phone");
+    }
+
+    fn sync_fixture_with(task: Value) -> (tempfile::TempDir, Connection, Value) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let conn = Connection::open(temp.path().join("data.db")).expect("open database");
+        conn.execute_batch(SQLITE_SCHEMA).expect("create schema");
+        persist_task_snapshot(&conn, &task, &temp.path().join("data.json"), None)
+            .expect("initial save");
+        let baseline = read_sqlite_snapshot(&conn).expect("baseline snapshot")["tasks"][0].clone();
+        (temp, conn, baseline)
+    }
+
+    fn outside_write(
+        conn: &Connection,
+        temp: &tempfile::TempDir,
+        at: &str,
+        edit: impl Fn(&mut serde_json::Map<String, Value>),
+    ) {
+        let mut row = read_sqlite_snapshot(conn).expect("current snapshot")["tasks"][0].clone();
+        edit(row.as_object_mut().expect("task object"));
+        row["rev"] = serde_json::json!(entity_revision(&row) + 1);
+        row["revBy"] = Value::String("local-api".to_string());
+        row["updatedAt"] = Value::String(at.to_string());
+        persist_task_snapshot(conn, &row, &temp.path().join("data.json"), None)
+            .expect("outside save");
+    }
+
+    #[test]
+    fn second_sync_save_of_a_run_keeps_an_outside_undo_made_after_the_first() {
+        let (temp, mut conn, baseline) = stale_editor_save_fixture(0);
+        outside_write(&conn, &temp, "2026-12-01T11:01:00Z", |task| {
+            task.insert("status".to_string(), Value::String("done".to_string()));
+            task.insert(
+                "completedAt".to_string(),
+                Value::String("2026-12-01T11:01:00Z".to_string()),
+            );
+        });
+        let attempted = synced_row_from(&baseline, 2);
+        let first = sync_save(&mut conn, &attempted, &baseline)["tasks"][0].clone();
+        assert_eq!(first["status"], "done");
+        outside_write(&conn, &temp, "2026-12-01T12:05:00Z", |task| {
+            task.insert("status".to_string(), Value::String("next".to_string()));
+            task.remove("completedAt");
+        });
+
+        let data = snapshot_with_task(&conn, &first);
+        let second_baseline = serde_json::json!({
+            "tasks": [attempted],
+            "observedEntityIds": { "tasks": ["task-1"] }
+        });
+        let second =
+            merge_json_to_sqlite(&mut conn, &data, Some(&second_baseline)).expect("second save");
+
+        let task = &second["tasks"][0];
+        assert_eq!(task["status"], "next");
+        assert!(task.get("completedAt").map_or(true, Value::is_null));
+        assert_eq!(task["title"], "Remote title");
+    }
+
+    #[test]
+    fn sync_waiting_since_against_an_outside_status_change_keeps_the_revision_rule() {
+        let (temp, conn, baseline) = sync_fixture_with(serde_json::json!({
+            "id": "task-1", "title": "Original", "status": "waiting",
+            "waitingSince": "2026-11-01T00:00:00Z", "rev": 1, "revBy": "desktop",
+            "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-01T10:00:00Z"
+        }));
+        outside_write(&conn, &temp, "2026-12-01T11:01:00Z", |task| {
+            task.insert("status".to_string(), Value::String("next".to_string()));
+            task.remove("waitingSince");
+        });
+        let mut synced = synced_row_from(&baseline, 3);
+        synced["waitingSince"] = Value::String("2026-12-01T11:30:00Z".to_string());
+
+        assert_sync_save_keeps_the_revision_rule(&conn, &synced, &baseline);
+    }
+
+    #[test]
+    fn sync_save_that_did_not_move_the_row_keeps_the_revision_rule() {
+        let (_temp, conn, baseline) = stale_editor_save_fixture(1);
+        let mut unstamped = baseline.clone();
+        unstamped["title"] = Value::String("Attachment pass title".to_string());
+
+        assert_sync_save_keeps_the_revision_rule(&conn, &unstamped, &baseline);
+    }
+
+    fn assert_removed_baseline_keeps_the_revision_rule(removed: &[(&str, &str)]) {
+        let mut task = serde_json::json!({
+            "id": "task-1", "title": "Original", "status": "next", "rev": 1, "revBy": "desktop",
+            "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-01T10:00:00Z"
+        });
+        for (field, at) in removed {
+            task[*field] = Value::String(at.to_string());
+        }
+        let (temp, conn, baseline) = sync_fixture_with(task);
+        let restored_fields: Vec<String> =
+            removed.iter().map(|(field, _)| field.to_string()).collect();
+        outside_write(&conn, &temp, "2026-12-01T11:01:00Z", |task| {
+            for field in &restored_fields {
+                task.remove(field);
+            }
+            task.insert(
+                "description".to_string(),
+                Value::String("Outside notes".to_string()),
+            );
+        });
+        let mut restored = synced_row_from(&baseline, 3);
+        for field in &restored_fields {
+            restored.as_object_mut().expect("task object").remove(field);
+        }
+
+        assert_sync_save_keeps_the_revision_rule(&conn, &restored, &baseline);
+    }
+
+    #[test]
+    fn sync_save_over_a_deleted_baseline_keeps_the_revision_rule() {
+        assert_removed_baseline_keeps_the_revision_rule(&[("deletedAt", "2026-12-01T09:00:00Z")]);
+    }
+
+    #[test]
+    fn sync_save_over_a_purged_baseline_keeps_the_revision_rule() {
+        assert_removed_baseline_keeps_the_revision_rule(&[
+            ("deletedAt", "2026-12-01T09:00:00Z"),
+            ("purgedAt", "2026-12-01T09:30:00Z"),
+        ]);
     }
 
     #[test]

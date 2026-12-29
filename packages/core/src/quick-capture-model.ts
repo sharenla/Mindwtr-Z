@@ -10,6 +10,7 @@ import {
     filterCaptureProjects,
     hasExactCaptureAreaMatch,
     hasExactCaptureProjectMatch,
+    isSomedayProjectDefault,
     planCaptureTask,
     prepareCaptureTask,
     type CaptureAssemblyInput,
@@ -28,14 +29,14 @@ import { resolveFeatureFlags } from './resolve-feature-flags';
 import type { StoreActionResult } from './store-types';
 import { getQuickDateLabel } from './task-editor-schedule';
 import { getRetainedTaskContexts, getTaskContextMatches } from './task-token-usage';
-import type { AppSettings, Area, Project, Section, Task, TaskPriority } from './types';
+import type { AppSettings, Area, DefaultProjectTaskStatus, Project, Section, Task, TaskPriority, TaskStatus } from './types';
 
 
 export type QuickCaptureOptions = {
     destination?: CaptureDestination;
     audioDestination?: CaptureDestinationSnapshot;
     sectionId?: string;
-    status?: 'next';
+    status?: DefaultProjectTaskStatus;
 
     note: string;
 
@@ -382,7 +383,7 @@ export function getQuickCaptureFocusLabel(t: TranslateFn, focus: { on: boolean; 
 }
 
 
-export function getQuickCaptureText(t: TranslateFn, flags: { priorities: boolean; timeEstimates: boolean }) {
+export function getQuickCaptureText(t: TranslateFn, flags: { priorities: boolean; timeEstimates: boolean; matrix?: boolean }) {
     return {
         title: t('nav.addTask'),
         close: t('common.close'),
@@ -394,7 +395,7 @@ export function getQuickCaptureText(t: TranslateFn, flags: { priorities: boolean
         notePlaceholder: t('taskEdit.descriptionPlaceholder'),
         focusChip: tFallback(t, 'agenda.title', 'Focus'),
         syntaxHelp: t('quickAdd.syntaxHelp'),
-        syntaxHelpText: formatQuickAddHelp(t('quickAdd.help'), flags),
+        syntaxHelpText: formatQuickAddHelp(t('quickAdd.help'), flags, t('quickAdd.matrixHelp')),
 
         customDate: t('recurrence.custom').replace(/[\s.…]+$/u, ''),
         addAnother: t('quickAdd.addAnother'),
@@ -444,6 +445,7 @@ export function getQuickCaptureBulkConfirm(lines: readonly string[], t: Translat
         title: tFallback(t, 'quickAdd.bulkConfirmTitle', 'Create {{count}} tasks?').replace('{{count}}', String(lines.length)),
         message: `${preview}${suffix}`,
         confirmLabel: tFallback(t, 'quickAdd.bulkConfirmCreate', 'Create tasks'),
+        oneTaskLabel: tFallback(t, 'quickAdd.bulkConfirmOneTask', 'Create as one task'),
         cancelLabel: t('common.cancel'),
     };
 }
@@ -530,6 +532,7 @@ export function buildQuickCaptureRequest(
             fallbackTitle: input.fallbackTitle,
             projects,
             initialProps: options.status ? { ...preset, status: options.status } : preset,
+            ...(options.status ? { statusIsProjectDefault: true } : {}),
             extraProps: input.extraProps,
             selectedAreaId: options.audioDestination ? (options.audioDestination.destination.kind === 'area' ? options.audioDestination.destination.id : null) : options.areaId,
             destination: resolvedDestination.projectToCreate && resolvedDestination.available ? undefined : resolvedDestination.destination,
@@ -563,11 +566,17 @@ export function buildQuickCaptureRequest(
 }
 
 
+export const isQuickCaptureSomedayProjectDefault = (
+    text: string,
+    options: Pick<QuickCaptureOptions, 'status'>,
+    savedStatus: TaskStatus | undefined,
+): boolean => isSomedayProjectDefault({ parsed: parseQuickAdd(text), statusIsProjectDefault: options.status === 'someday' }, savedStatus);
+
 export function planQuickCaptureTask(
-    input: { text: string; options: QuickCaptureOptions; projects?: readonly Project[] },
+    input: { text: string; fallbackTitle?: string; options: QuickCaptureOptions; projects?: readonly Project[] },
     context: Parameters<typeof buildQuickCaptureRequest>[1],
 ): ReturnType<typeof planCaptureTask> {
-    const request = buildQuickCaptureRequest({ text: input.text, fallbackTitle: input.text.trim(), options: input.options, projects: input.projects }, context);
+    const request = buildQuickCaptureRequest({ text: input.text, fallbackTitle: input.fallbackTitle ?? input.text.trim(), options: input.options, projects: input.projects }, context);
     return planCaptureTask(request.input, request.options);
 }
 
@@ -708,7 +717,7 @@ export type QuickCaptureView = {
 export function buildQuickCaptureView(text: string, options: QuickCaptureOptions, context: QuickCaptureContext): QuickCaptureView {
     const { t } = context;
     const labels = getQuickCaptureLabels(options, context);
-    const copy = getQuickCaptureText(t, { priorities: labels.prioritiesEnabled, timeEstimates: resolveFeatureFlags(context.settings).timeEstimates });
+    const copy = getQuickCaptureText(t, { priorities: labels.prioritiesEnabled, timeEstimates: resolveFeatureFlags(context.settings).timeEstimates, matrix: resolveFeatureFlags(context.settings).matrix });
     const dueDate = options.dueDate ? new Date(options.dueDate) : null;
     const resolved = resolveQuickCaptureDestination(text, options, context);
     const destination = resolved.destination;
