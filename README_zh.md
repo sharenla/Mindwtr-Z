@@ -1,3 +1,5 @@
+> 以下为上游 Mindwtr 的中文说明。当前非官方 macOS 分支的功能、限制及构建步骤见 [Mindwtr Z](README.md)。
+
 <div align="center">
 
 <a href="https://mindwtr.app"><img src="apps/mobile/assets/images/icon.png" width="120" alt="Mindwtr Logo"></a>
