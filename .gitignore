@@ -122,3 +122,17 @@ docs/superpowers/
 
 # CMake build caches from native module builds; Metro's watcher crashes on their transient dirs
 apps/mobile/modules/*/android/.cxx/
+
+# Mindwtr Z runtime data and local exports
+source-snapshot*.json
+mindwtr.db*
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+/z-full/data/
+/z-mac/data/
+/z-full/*.zip
+/z-full/*.app/
+/z-full/*.json
+/z-mac/tasks.json
