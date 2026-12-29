@@ -86,6 +86,7 @@ const { seed } = require("../apps/desktop/src/z/seed.ts");
                 titleCenter: title.top + title.height / 2 - box.top,
                 metaHeight: meta?.offsetHeight,
                 noteHeight: note?.offsetHeight,
+                addItemHeight: el.querySelector("[data-task-checklist-add]")?.offsetHeight ?? 0,
             };
         });
         const closed = await measure(rows.first());
@@ -130,7 +131,9 @@ const { seed } = require("../apps/desktop/src/z/seed.ts");
         console.log("任务行尺寸", { closed, opened });
         assert.ok(Math.abs(opened.titleCenter - closed.titleCenter) <= 1, "展开时标题不应跳动");
         if (opened.metaHeight === 16 * scale && opened.noteHeight === 15 * scale) {
-            assert.ok(Math.abs(opened.height - 62 * scale) <= 1, "展开一行备注后应为 62px");
+            // 上游 v1.4.1 起，展开的任务末尾有一行「添加条目」：行高 20px，上方留 2px。
+            assert.equal(opened.addItemHeight, 20 * scale, "添加条目应为 20px 的紧凑行");
+            assert.ok(Math.abs(opened.height - 84 * scale) <= 1, "展开一行备注和添加条目后应为 84px");
         }
         await trackMotion();
         await rows.nth(1).click({ position: { x: 3, y: 10 } });
@@ -159,7 +162,7 @@ const { seed } = require("../apps/desktop/src/z/seed.ts");
         console.log("PASS 逐帧展开、同步切换、收起、双击编辑、减少动态效果");
         const click = (t) =>
             p.getByRole("button", { name: t, exact: true }).first().click();
-        await p.locator("[data-sidebar-item]").filter({ hasText: "日程" }).first().click();
+        await p.locator('[data-sidebar-item][data-view="agenda"]').click();
         const focus = p.getByTestId("todays-focus-section").locator(".z-dashboard__rows > *").first();
         const checkFocusFrame = async () => {
             const frame = await focus.evaluate(async (el) => {
@@ -172,7 +175,7 @@ const { seed } = require("../apps/desktop/src/z/seed.ts");
                 const title = row.querySelector(".task-item-display__title").getBoundingClientRect();
                 return {
                     shadow: inner.boxShadow,
-                    radius: parseFloat(outer.borderRadius) - parseFloat(outer.borderTopWidth),
+                    frame: [outer.borderTopWidth, outer.backgroundColor],
                     fill: parseFloat(inner.borderRadius),
                     ring: getComputedStyle(ring.querySelector("svg")).color,
                     target: ring.offsetHeight,
@@ -180,13 +183,23 @@ const { seed } = require("../apps/desktop/src/z/seed.ts");
                 };
             });
             assert.equal(frame.shadow, "none", "今日焦点不叠加内框");
-            assert.equal(frame.fill, frame.radius, "填充圆角应与外框相切");
+            assert.deepEqual(frame.frame, ["0px", "rgba(0, 0, 0, 0)"], "今日焦点的任务行外不应再有边框或底色");
+            assert.equal(frame.fill, 6 * scale, "填充圆角应为 6px");
             assert.equal(frame.ring, "rgb(249, 115, 22)", "完成圆环应显示高优先级颜色");
             assert.equal(frame.target, 24 * scale, "完成按钮应保留 24px 点击区域");
             assert.ok(Math.abs(frame.offset) <= 1, "完成圆环应与标题居中对齐");
         };
         await focus.locator("[data-priority-ring]").waitFor();
         await checkFocusFrame();
+        const ring = focus.locator("[data-priority-ring]");
+        await ring.hover();
+        const wash = await ring.evaluate(async (el) => {
+            const svg = el.querySelector("svg");
+            await Promise.all(svg.getAnimations({ subtree: true }).map(animation => animation.finished));
+            const circle = getComputedStyle(svg.querySelector("circle"));
+            return [circle.fill, circle.fillOpacity];
+        });
+        assert.deepEqual(wash, ["rgb(249, 115, 22)", "0.24"], "悬停时完成圆环应填充优先级颜色");
         const checkStar = async () => {
             const position = await focus.evaluate((el) => {
                 const row = el.querySelector("[data-task-id]").getBoundingClientRect();

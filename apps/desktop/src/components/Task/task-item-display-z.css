@@ -79,6 +79,11 @@
     fill-opacity: 0.24;
 }
 
+/* Upstream fills the circle itself on hover. Both washes together would be too faint to see. */
+[data-task-id] [data-task-complete]:is(:hover, :focus-visible) svg circle {
+    fill: inherit;
+}
+
 [data-task-id] [data-priority-ring] svg {
     color: var(--task-priority);
     stroke-width: var(--ring-weight);
@@ -148,6 +153,7 @@
 
 :is(.task-item--z-row, .task-item--z-expanded) .task-item-display__content {
     padding-block: 0;
+    padding-inline-end: 0;
 }
 
 :is(.task-item--z-row, .task-item--z-expanded) .task-item-display__toggle {
@@ -232,6 +238,17 @@
 
 .task-item--z-expanded .task-item-display__details > .select-text p {
     line-height: inherit;
+}
+
+/* The checklist lines up with the note above it and keeps the same rhythm. */
+.task-item--z-expanded .task-item-display__checklist {
+    margin-block-start: 0.125rem;
+    padding-inline-start: 0;
+}
+
+.task-item--z-expanded .task-item-display__checklist > * {
+    margin-block: 0;
+    padding: 0.125rem 0;
 }
 
 .task-item--z-expanded .task-item-display__details > .select-text p:first-child {

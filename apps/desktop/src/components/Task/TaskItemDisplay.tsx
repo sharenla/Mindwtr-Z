@@ -1315,7 +1315,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
 
                             {showChecklistSection && (
                                 <div
-                                    className="mt-3 space-y-1 pl-1"
+                                    className="task-item-display__checklist mt-3 space-y-1 pl-1"
                                     onPointerDown={(e) => e.stopPropagation()}
                                     onClick={(e) => e.stopPropagation()}
                                     onDoubleClick={(e) => e.stopPropagation()}
@@ -1391,6 +1391,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                                     )}
                                     {canAddChecklistItem && (
                                         <div
+                                            data-task-checklist-add
                                             className="flex items-center gap-2 rounded px-1.5 py-1"
                                             onPointerDown={(event) => event.stopPropagation()}
                                             onClick={(event) => event.stopPropagation()}
