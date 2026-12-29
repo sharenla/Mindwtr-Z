@@ -1,13 +1,17 @@
 import { getProjectAccentColor, type Area } from '@mindwtr/core';
-import type { ReactNode } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import { safeFormatDate, type Project, tFallback } from '@mindwtr/core';
-import { ChevronDown, ChevronRight, Folder, type LucideIcon } from 'lucide-react';
+import { ChevronDown, Folder, Plus, type LucideIcon } from 'lucide-react';
 
-import { cn } from '../../../lib/utils';
+import '../../../z-dashboard.css';
+import './agenda-z.css';
+
+// Each value names a theme color token, without the leading dashes.
+type SectionAccent = 'muted-foreground' | 'status-reference' | 'status-someday' | 'warning';
 
 type AgendaCollapsibleSectionProps = {
     children: ReactNode;
-    color: string;
+    accent: SectionAccent;
     controlsId: string;
     count: number;
     expanded: boolean;
@@ -16,9 +20,18 @@ type AgendaCollapsibleSectionProps = {
     title: string;
 };
 
+/** Screen readers hear "Today (3)". On screen the badge shows only the number. */
+export function SectionCount({ children }: { children: ReactNode }) {
+    return (
+        <span className="z-dashboard__count">
+            <span className="sr-only">(</span>{children}<span className="sr-only">)</span>
+        </span>
+    );
+}
+
 export function AgendaCollapsibleSection({
     children,
-    color,
+    accent,
     controlsId,
     count,
     expanded,
@@ -27,36 +40,56 @@ export function AgendaCollapsibleSection({
     title,
 }: AgendaCollapsibleSectionProps) {
     return (
-        <div className="space-y-3">
+        <section className="z-dashboard__section" style={{ '--z-dashboard-accent': `var(--${accent})` } as CSSProperties}>
             <h3>
                 <button
                     type="button"
                     onClick={onToggle}
                     aria-expanded={expanded}
                     aria-controls={controlsId}
-                    className={cn(
-                        'flex w-full items-center gap-2 rounded-md text-left font-semibold transition-colors',
-                        'focus:outline-none focus:ring-2 focus:ring-primary/30',
-                        color,
-                    )}
+                    className="z-dashboard__section-toggle"
                 >
-                    {expanded ? (
-                        <ChevronDown className="h-4 w-4 text-muted-foreground" />
-                    ) : (
-                        <ChevronRight className="h-4 w-4 text-muted-foreground" />
-                    )}
-                    <Icon className="h-5 w-5" />
-                    <span>{title}</span>
-                    <span className="font-normal text-muted-foreground">({count})</span>
+                    <span className="z-dashboard__icon"><Icon aria-hidden="true" /></span>
+                    <span className="z-dashboard__section-title">{title}</span>
+                    <SectionCount>{count}</SectionCount>
+                    <ChevronDown className="z-dashboard__chevron" aria-hidden="true" />
                 </button>
             </h3>
             {expanded ? <div id={controlsId}>{children}</div> : null}
-        </div>
+        </section>
+    );
+}
+
+type AgendaDaySectionProps = {
+    addLabel: string;
+    children?: ReactNode;
+    count: number;
+    emptyText: string;
+    icon: LucideIcon;
+    onAdd: () => void;
+    title: string;
+};
+
+/** The card for a day chosen in the forecast strip. Today's tasks stay in their own sections below it. */
+export function AgendaDaySection({ addLabel, children, count, emptyText, icon: Icon, onAdd, title }: AgendaDaySectionProps) {
+    return (
+        <section className="z-dashboard__section z-agenda__day-section" data-testid="forecast-day-section">
+            <h3 className="z-agenda__day-heading">
+                <span className="z-dashboard__icon"><Icon aria-hidden="true" /></span>
+                <span className="z-dashboard__section-title">{title}</span>
+                <SectionCount>{count}</SectionCount>
+            </h3>
+            <button type="button" onClick={onAdd} className="z-agenda__day-add">
+                <Plus aria-hidden="true" />
+                {addLabel}
+            </button>
+            {count > 0 ? children : <p className="z-dashboard__empty">{emptyText}</p>}
+        </section>
     );
 }
 
 type AgendaProjectSectionProps = {
-    color: string;
+    accent: SectionAccent;
     controlsId: string;
     expanded: boolean;
     icon: LucideIcon;
@@ -70,7 +103,7 @@ type AgendaProjectSectionProps = {
 };
 
 export function AgendaProjectSection({
-    color,
+    accent,
     controlsId,
     expanded,
     icon: Icon,
@@ -86,7 +119,7 @@ export function AgendaProjectSection({
 
     return (
         <AgendaCollapsibleSection
-            color={color}
+            accent={accent}
             controlsId={controlsId}
             count={projects.length}
             expanded={expanded}
@@ -94,31 +127,21 @@ export function AgendaProjectSection({
             onToggle={onToggle}
             title={title}
         >
-            <div className="space-y-2">
+            <div className="z-dashboard__rows">
                 {projects.map((project) => (
-                    <button
-                        key={project.id}
-                        type="button"
-                        aria-label={`${tFallback(t, 'common.open', 'Open')} ${project.title}`}
-                        onClick={() => onProjectPress(project.id)}
-                        className={cn(
-                            'flex w-full items-center justify-between rounded-lg border border-border bg-card/80 px-3 py-2 text-left',
-                            'transition-colors hover:bg-muted/40 focus:outline-none focus:ring-2 focus:ring-primary/30',
-                        )}
-                    >
-                        <div className="flex items-center gap-2">
-                            <Folder className="h-4 w-4" style={{ color: getProjectAccentColor(project, areaById, theme) }} />
-                            <span className="text-sm font-medium text-foreground">{project.title}</span>
-                            <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
-                                {t(`status.${project.status}`)}
-                            </span>
-                        </div>
-                        {project.reviewAt && (
-                            <span className="text-xs text-muted-foreground">
-                                {safeFormatDate(project.reviewAt, 'P')}
-                            </span>
-                        )}
-                    </button>
+                    <div key={project.id}>
+                        <button
+                            type="button"
+                            aria-label={`${tFallback(t, 'common.open', 'Open')} ${project.title}`}
+                            onClick={() => onProjectPress(project.id)}
+                            className="z-agenda__project-row"
+                        >
+                            <Folder aria-hidden="true" style={{ color: getProjectAccentColor(project, areaById, theme) }} />
+                            <span className="z-agenda__project-title">{project.title}</span>
+                            <span>{t(`status.${project.status}`)}</span>
+                            {project.reviewAt && <span>{safeFormatDate(project.reviewAt, 'P')}</span>}
+                        </button>
+                    </div>
                 ))}
             </div>
         </AgendaCollapsibleSection>

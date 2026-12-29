@@ -95,6 +95,8 @@ interface TaskItemProps {
     showProjectBadgeInMetadata?: boolean;
     actionsOverlay?: boolean;
     dragHandle?: ReactNode;
+    /** Lets the row itself be dragged to a date even though it also has a reorder handle. */
+    dragRowWithHandle?: boolean;
     focusToggle?: {
         isFocused: boolean;
         canToggle: boolean;
@@ -129,6 +131,7 @@ export const TaskItem = memo(function TaskItem({
     showProjectBadgeInMetadata = true,
     actionsOverlay = false,
     dragHandle,
+    dragRowWithHandle = false,
     focusToggle,
     readOnly = false,
     interactionDisabled = false,
@@ -369,7 +372,7 @@ export const TaskItem = memo(function TaskItem({
     }, [pomodoroAutoStartBreaks, pomodoroAutoStartFocus, pomodoroQuickStartEligible, pomodoroSessionCount, task.id]);
 
 
-    const canCalendarDrag = !actionsOverlay && !dragHandle && !selectionMode && !isEditing && !effectiveReadOnly && !isTaskExpanded;
+    const canCalendarDrag = !actionsOverlay && (!dragHandle || dragRowWithHandle) && !selectionMode && !isEditing && !effectiveReadOnly && !isTaskExpanded;
 
 
     const resolveFocusStar = useCallback((options?: { allowUnclarified?: boolean }) => resolveFocusStarAction(task, {

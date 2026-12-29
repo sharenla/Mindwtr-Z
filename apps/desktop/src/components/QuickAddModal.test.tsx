@@ -152,6 +152,18 @@ beforeEach(() => {
 });
 
 describe('QuickAddModal', () => {
+    it.each([
+        [{ startTime: '2027-01-03' }, /^Schedule: 0?1\/0?3\/2027$/],
+        [{ startTime: '2027-01-03T09:30' }, /^Schedule: 0?1\/0?3\/2027, 0?9:30/],
+        [{ dueDate: '2027-01-03' }, /^Due Date: 0?1\/0?3\/2027$/],
+    ])('shows the date a new task will get, with a time only when there is one (%o)', async (dates, label) => {
+        const { findByText } = renderQuickAddModal();
+        act(() => {
+            window.dispatchEvent(new CustomEvent('mindwtr:quick-add', { detail: { initialProps: { status: 'next', ...dates } } }));
+        });
+        expect(await findByText(label)).toBeInTheDocument();
+    });
+
     it.each([['Tab', '/next'], ['Enter', '/done']])('inserts the selected slash command with %s', async (key, command) => {
         const addTask = vi.fn(async () => ({ success: true, id: 'captured' }));
         act(() => useTaskStore.setState({ addTask }));

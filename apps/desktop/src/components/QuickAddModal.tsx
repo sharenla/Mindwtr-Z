@@ -29,6 +29,7 @@ import {
     AREA_FILTER_NONE,
     areaFilterSelectionToValue,
     resolveAreaFilterSelection,
+    hasTimeComponent,
     safeFormatDate,
     generateUUID,
     splitQuickAddBulkLines,
@@ -1291,8 +1292,10 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
     };
 
     const scheduledLabel = initialProps?.startTime
-        ? safeFormatDate(initialProps.startTime, 'Pp')
-        : null;
+        ? `${t('calendar.scheduleAction')}: ${safeFormatDate(initialProps.startTime, hasTimeComponent(initialProps.startTime) ? 'Pp' : 'P')}`
+        : initialProps?.dueDate
+            ? `${tFallback(t, 'taskEdit.dueDateLabel', 'Due Date')}: ${safeFormatDate(initialProps.dueDate, hasTimeComponent(initialProps.dueDate) ? 'Pp' : 'P')}`
+            : null;
     const loadingLabel = tFallback(t, 'common.loading', 'Loading...');
     const audioButtonLabel = recordingBusy
         ? loadingLabel
@@ -1518,7 +1521,7 @@ export function QuickAddModal({ standaloneWindow = false }: QuickAddModalProps) 
                         </details>
                         {scheduledLabel && (
                             <p className="text-xs text-muted-foreground">
-                                {t('calendar.scheduleAction')}: {scheduledLabel}
+                                {scheduledLabel}
                             </p>
                         )}
                         <div className="flex justify-end gap-2 pt-1">

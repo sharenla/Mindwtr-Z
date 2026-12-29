@@ -362,4 +362,12 @@ describe('desktop sandbox session handoff', () => {
         expect(storage.getItem(DESKTOP_SANDBOX_BOOT_REQUEST_KEY)).toBeNull();
         expect(reload).toHaveBeenCalledTimes(2);
     });
+
+    it('leaves the demo address on exit so the reload opens the personal workspace', () => {
+        window.history.replaceState(null, '', '/?demo=dark&view=agenda');
+        const searchAtReload: string[] = [];
+        exitDesktopSandbox({ storage: makeStorage(), reload: () => searchAtReload.push(window.location.search) });
+        expect(searchAtReload).toEqual(['?view=agenda']);
+        window.history.replaceState(null, '', '/');
+    });
 });

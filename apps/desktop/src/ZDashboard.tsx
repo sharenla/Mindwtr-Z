@@ -204,7 +204,7 @@ export default function ZDashboard({ mode }: { mode: DashboardMode }) {
                             key={section}
                             section={section}
                             open={open[section]}
-                            count={section === 'focus' ? `${visible.focus.length} / ${focusLimit}` : visible[section].length}
+                            count={section === 'focus' ? `${visible.focus.length}/${focusLimit}` : visible[section].length}
                             onToggle={() => setOpen((current) => ({ ...current, [section]: !current[section] }))}
                         >
                             {open[section] ? renderRows(section) : null}

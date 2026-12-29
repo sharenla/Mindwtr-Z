@@ -818,7 +818,7 @@ export function Layout({
         <div className={cn(
             "flex h-screen overflow-hidden bg-background text-foreground",
             sandboxMode && "pt-10",
-        )}>
+        )} data-task-dragging={taskDragActive || undefined}>
             <SandboxBanner />
             <a
                 href="#main-content"

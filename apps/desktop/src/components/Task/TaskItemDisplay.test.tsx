@@ -60,6 +60,24 @@ describe('TaskItemDisplay', () => {
         showQuickDone={false} readOnly={false} showTaskAge={showTaskAge} t={(key) => key}
     /></LanguageProvider>;
 
+    it('drops the section date when it repeats the due date, and keeps it otherwise', () => {
+        const dueDate = '2026-03-05';
+        const repeated = safeFormatDate(dueDate, 'P');
+        const row = (appearsAtLabel: string) => <LanguageProvider><TaskItemDisplay
+            task={{ ...baseTask, status: 'next', dueDate }} language="en" selectionMode={false} isViewOpen={false}
+            actions={{ onToggleView: vi.fn(), onEdit: vi.fn(), onDelete: vi.fn(),
+                onDuplicate: vi.fn(), onStatusChange: vi.fn(), openAttachment: vi.fn() }}
+            visibleAttachments={[]} recurrenceRule="" recurrenceStrategy="strict" appearsAtLabel={appearsAtLabel}
+            prioritiesEnabled={false} timeEstimatesEnabled={false} isStagnant={false}
+            showQuickDone={false} readOnly={false} t={(key) => key}
+        /></LanguageProvider>;
+        const view = render(row(repeated));
+        expect(view.getAllByText(repeated)).toHaveLength(1);
+        view.rerender(row('Friday'));
+        expect(view.getByText(repeated)).toBeInTheDocument();
+        expect(view.getByText('Friday')).toBeInTheDocument();
+    });
+
     it.each(['light', 'eink'])('renders project and area dots safely on %s', (theme) => {
         const props: ComponentProps<typeof TaskItemDisplay> = {
             task: baseTask, language: 'en', selectionMode: false, isViewOpen: true,
@@ -1822,7 +1840,7 @@ describe('TaskItemDisplay', () => {
         expect(getByText('Client work')).toBeInTheDocument();
         expect(queryByText('Assigned to: Ada')).not.toBeInTheDocument();
         expect(queryByText('#vendor')).not.toBeInTheDocument();
-        expect(container.querySelector('[data-priority-strip]')).toBeNull();
+        expect(container.querySelector('[data-priority-ring], [data-priority-flag]')).toBeNull();
         expect(queryByRole('combobox', { name: 'task.aria.status' })).not.toBeInTheDocument();
         expect(getByText('@phone')).toBeInTheDocument();
         expect(queryByText('Office')).not.toBeInTheDocument();
@@ -2007,11 +2025,11 @@ describe('TaskItemDisplay', () => {
         expect(later).toContain('text-muted-foreground');
     });
 
-    describe('priority strip', () => {
+    describe('priority marker', () => {
         const renderRow = (
             task: Task,
             prioritiesEnabled: boolean,
-            compactMetaEnabled = true,
+            { compactMetaEnabled = true, showQuickDone = true }: { compactMetaEnabled?: boolean; showQuickDone?: boolean } = {},
         ) => {
             const { container, unmount } = render(
                 <LanguageProvider>
@@ -2035,73 +2053,78 @@ describe('TaskItemDisplay', () => {
                         compactMetaEnabled={compactMetaEnabled}
                         timeEstimatesEnabled={false}
                         isStagnant={false}
-                        showQuickDone={false}
+                        showQuickDone={showQuickDone}
                         readOnly={false}
                         t={(key: string) => key}
                     />
                 </LanguageProvider>
             );
-            const strip = container.querySelector<HTMLElement>('[data-priority-strip]');
+            const ring = container.querySelector<HTMLElement>('[data-priority-ring]');
+            const flag = container.querySelector<SVGElement>('[data-priority-flag]');
             const titleToggle = container.querySelector<HTMLElement>('[data-task-view-toggle]');
             const result = {
-                strip: strip && {
-                    priority: strip.dataset.priorityStrip,
-                    background: strip.style.backgroundColor,
-                    className: strip.className,
-                    ariaHidden: strip.getAttribute('aria-hidden'),
-                    role: strip.getAttribute('role'),
+                ring: ring && {
+                    priority: ring.dataset.priorityRing,
+                    color: ring.style.getPropertyValue('--task-priority'),
+                    completes: ring.hasAttribute('data-task-complete'),
+                },
+                flag: flag && {
+                    priority: flag.getAttribute('data-priority-flag'),
+                    color: flag.getAttribute('stroke'),
+                    ariaHidden: flag.getAttribute('aria-hidden'),
+                    followsTitle: flag.previousSibling?.textContent === task.title,
                 },
                 titleToggleLabel: titleToggle?.getAttribute('aria-label'),
             };
             unmount();
             return result;
         };
-        const renderStrip = (task: Task, prioritiesEnabled: boolean) => (
-            renderRow(task, prioritiesEnabled).strip
-        );
 
-        it('paints one strip per priority', () => {
-            expect(renderStrip({ ...baseTask, priority: 'urgent' }, true)).toMatchObject({
-                priority: 'urgent',
-                background: 'rgb(220, 38, 38)',
+        it.each([
+            ['urgent', '#dc2626'],
+            ['high', '#f97316'],
+            ['medium', '#ca8a04'],
+            ['low', '#3b82f6'],
+        ] as const)('colors the completion ring for %s priority', (priority, color) => {
+            expect(renderRow({ ...baseTask, priority }, true)).toMatchObject({
+                ring: { priority, color, completes: true },
+                flag: null,
             });
-            expect(renderStrip({ ...baseTask, priority: 'high' }, true)?.background).toBe('rgb(249, 115, 22)');
-            expect(renderStrip({ ...baseTask, priority: 'medium' }, true)?.background).toBe('rgb(202, 138, 4)');
-            expect(renderStrip({ ...baseTask, priority: 'low' }, true)?.background).toBe('rgb(59, 130, 246)');
         });
 
-        it('sits out of flow on the leading edge so priority-less rows do not shift', () => {
-            const strip = renderStrip({ ...baseTask, priority: 'high' }, true);
-            expect(strip?.className).toContain('absolute');
-            expect(strip?.className).toContain('-start-1.5');
+        it('falls back to a decorative flag after the title when the row has no completion ring', () => {
+            const { ring, flag } = renderRow({ ...baseTask, priority: 'urgent' }, true, { showQuickDone: false });
+            expect(ring).toBeNull();
+            expect(flag).toEqual({ priority: 'urgent', color: '#dc2626', ariaHidden: 'true', followsTitle: true });
         });
 
-
-        it('is decorative: aria-hidden with no role', () => {
-            const strip = renderStrip({ ...baseTask, priority: 'urgent' }, true);
-            expect(strip?.ariaHidden).toBe('true');
-            expect(strip?.role).toBeNull();
+        it('uses the flag on Someday rows, where the leading button promotes the task', () => {
+            const { ring, flag } = renderRow({ ...baseTask, status: 'someday', priority: 'high' }, true);
+            expect(ring).toBeNull();
+            expect(flag?.priority).toBe('high');
         });
 
         it('includes localized priority text in the collapsed row name when compact metadata is hidden', () => {
-            expect(renderRow({ ...baseTask, priority: 'urgent' }, true, false).titleToggleLabel)
+            expect(renderRow({ ...baseTask, priority: 'urgent' }, true, { compactMetaEnabled: false }).titleToggleLabel)
                 .toContain('Priority: priority.urgent');
         });
 
         it('omits priority from the collapsed row name when the feature is disabled', () => {
-            expect(renderRow({ ...baseTask, priority: 'urgent' }, false, false).titleToggleLabel)
+            expect(renderRow({ ...baseTask, priority: 'urgent' }, false, { compactMetaEnabled: false }).titleToggleLabel)
                 .not.toContain('priority.urgent');
         });
 
-        it('renders no strip when the priorities feature is off or the task has none', () => {
-            expect(renderStrip({ ...baseTask, priority: 'urgent' }, false)).toBeNull();
-            expect(renderStrip(baseTask, true)).toBeNull();
+        it('renders no marker when the priorities feature is off or the task has none', () => {
+            for (const showQuickDone of [true, false]) {
+                expect(renderRow({ ...baseTask, priority: 'urgent' }, false, { showQuickDone })).toMatchObject({ ring: null, flag: null });
+                expect(renderRow(baseTask, true, { showQuickDone })).toMatchObject({ ring: null, flag: null });
+            }
         });
 
-
         it('keeps the priority color on a completed task', () => {
-            expect(renderStrip({ ...baseTask, status: 'done', priority: 'low' }, true)?.background)
-                .toBe('rgb(59, 130, 246)');
+            const { ring, flag } = renderRow({ ...baseTask, status: 'done', priority: 'low' }, true);
+            expect(ring).toBeNull();
+            expect(flag?.color).toBe('#3b82f6');
         });
     });
 
