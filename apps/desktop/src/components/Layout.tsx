@@ -43,6 +43,7 @@ import { SidebarWorkspaceSwitcher } from './workspaces/SidebarWorkspaceSwitcher'
 import { getCalendarTaskDragTaskId, hasCalendarTaskDragData } from '../lib/calendar-task-drag';
 import { stageCalendarDropLanding } from '../lib/calendar-view-params';
 import { SandboxBanner } from './sandbox/SandboxBanner';
+import { useMacTitlebar } from '../lib/mac-titlebar';
 import { TaskEditorPane } from './Task/TaskEditorPane';
 import { TaskEditorPaneContext } from './Task/task-editor-pane-context';
 import { taskEditorPaneFits } from './Task/task-editor-pane-layout';
@@ -217,6 +218,10 @@ export function Layout({
     const isCollapsed = userSidebarCollapsed || compactViewport;
     const calendarDragNavTimeoutRef = useRef<number | null>(null);
     const isFocusMode = useUiStore((state) => state.isFocusMode);
+    const titlebar = useMacTitlebar();
+    // The sandbox banner spans the window, so there the buttons sit in it.
+    const pageHoldsTitlebar = titlebar.draggable && !sandboxMode;
+    const buttonsOnPage = titlebar.buttons && !sandboxMode;
     const editorContentRef = useRef<HTMLDivElement | null>(null);
     const [editorPaneFits, setEditorPaneFits] = useState(false);
     useEffect(() => {
@@ -829,13 +834,26 @@ export function Layout({
             .catch((error) => reportError('Failed to update area filter', error));
     };
 
+    const sidebarToggle = (
+        <button
+            onClick={toggleSidebar}
+            className={cn(
+                "inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
+                compactViewport && "hidden"
+            )}
+            title={t('keybindings.toggleSidebar')}
+            aria-label={t('keybindings.toggleSidebar')}
+        >
+            {isCollapsed ? <ChevronsRight className="w-4 h-4" /> : <ChevronsLeft className="w-4 h-4" />}
+        </button>
+    );
 
     return (
         <div className={cn(
             "flex h-screen overflow-hidden bg-background text-foreground",
-            sandboxMode && "pt-10",
+            sandboxMode && (titlebar.buttons ? "pt-[52px]" : "pt-10"),
         )} data-task-dragging={taskDragActive || undefined}>
-            <SandboxBanner />
+            <SandboxBanner titlebar={titlebar} />
             <a
                 href="#main-content"
                 className="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:z-50 focus:px-3 focus:py-2 focus:rounded-md focus:bg-primary focus:text-primary-foreground"
@@ -844,10 +862,26 @@ export function Layout({
             </a>
             {             }
             {!isFocusMode && (
-                <aside data-z-sidebar className={cn(
+                <aside data-z-sidebar data-z-titlebar={titlebar.integrated || undefined} className={cn(
                     "border-r border-border bg-card flex flex-col",
-                    isCollapsed ? "w-16 shrink-0 p-2" : "w-64 shrink-0 px-3 pt-5 pb-3"
+                    isCollapsed ? "w-16 shrink-0 p-2" : "w-64 shrink-0 px-3 pt-5 pb-3",
+                    titlebar.integrated && "pt-0",
+                    // Wide enough for the three window buttons, with the icons centered under them.
+                    isCollapsed && buttonsOnPage && "w-[86px]"
                 )}>
+                {titlebar.integrated ? (
+                    <div
+                        className={cn(
+                            "flex shrink-0 items-center",
+                            isCollapsed ? "-mx-2 flex-col" : "-mx-3 h-[52px] justify-end px-3",
+                            isCollapsed && !buttonsOnPage && "pt-2"
+                        )}
+                        data-tauri-drag-region
+                    >
+                        {isCollapsed && buttonsOnPage && <div className="h-[52px] w-full" data-tauri-drag-region />}
+                        {sidebarToggle}
+                    </div>
+                ) : (
                 <div className={cn(
                     "flex items-center gap-2 px-1.5 mb-6",
                     isCollapsed && "flex-col justify-center"
@@ -861,19 +895,10 @@ export function Layout({
                     )}
                     {!isCollapsed && <h1 className="text-base font-semibold tracking-tight">{t('app.name')} Z</h1>}
                     <div className={cn("ml-auto flex items-center gap-1", isCollapsed && "ml-0 flex-col")}>
-                        <button
-                            onClick={toggleSidebar}
-                            className={cn(
-                                "inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
-                                compactViewport && "hidden"
-                            )}
-                            title={t('keybindings.toggleSidebar')}
-                            aria-label={t('keybindings.toggleSidebar')}
-                        >
-                            {isCollapsed ? <ChevronsRight className="w-4 h-4" /> : <ChevronsLeft className="w-4 h-4" />}
-                        </button>
+                        {sidebarToggle}
                     </div>
                 </div>
+                )}
 
                 {                   }
                 <button
@@ -925,7 +950,7 @@ export function Layout({
                     />
                 </div>
 
-                <div className="flex-1 min-h-0 overflow-y-auto pr-1">
+                <div className={cn("flex-1 min-h-0 overflow-y-auto", !isCollapsed && "pr-1")}>
                     <div data-z-shortcuts className="mb-3 space-y-0.5 border-b border-border pb-3">
                         {!isCollapsed && <div className="px-2 pb-2 text-xs text-muted-foreground">独立测试库 · 同步已关闭</div>}
                         {zViews.map(([id,label,Icon]) => <button key={id} title={label} onClick={()=>onViewChange(id)} className={cn("flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted",currentView===id && "bg-primary/10 text-primary font-semibold")}>
@@ -1150,7 +1175,15 @@ export function Layout({
                 </aside>
             )}
 
-            <div ref={editorContentRef} className="relative flex min-w-0 flex-1 overflow-hidden">
+            <div className="flex min-w-0 flex-1 flex-col">
+            {pageHoldsTitlebar && (
+                <div
+                    className={cn("shrink-0", isFocusMode && buttonsOnPage ? "h-[52px]" : "h-7")}
+                    data-tauri-drag-region
+                    data-titlebar-strip
+                />
+            )}
+            <div ref={editorContentRef} className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
             <main
                 id="main-content"
 
@@ -1163,6 +1196,8 @@ export function Layout({
             >
                 <div className={cn(
                     (contentView === 'projects' || contentView === 'contexts') ? "mx-auto h-full" : "mx-auto h-full px-4 pt-4 lg:px-6 lg:pt-6 2xl:px-8 2xl:pt-8",
+                    // The strip above already leaves this space, and it does not scroll away.
+                    pageHoldsTitlebar && "pt-0 lg:pt-0 2xl:pt-0",
                     isFocusMode
                         ? "max-w-[800px]"
                         : isFullWidthView
@@ -1218,6 +1253,7 @@ export function Layout({
                 </div>
             </main>
             <TaskEditorPane contentRef={editorContentRef} contentView={contentView} available={editorPaneAvailable} />
+            </div>
             </div>
             <ProjectNextActionPromptHost />
             <ToastHost />

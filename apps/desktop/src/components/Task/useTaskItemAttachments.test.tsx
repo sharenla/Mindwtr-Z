@@ -53,6 +53,7 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
 
 vi.mock('../../lib/runtime', () => ({
     isTauriRuntime: () => true,
+    isMacRuntime: () => false,
 }));
 
 const logWarnMock = vi.fn();

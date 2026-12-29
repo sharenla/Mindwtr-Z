@@ -11,7 +11,8 @@ static void mindwtr_apply_title_bar_contents(NSWindow *window) {
     for (NSNumber *button in @[@(NSWindowCloseButton), @(NSWindowMiniaturizeButton), @(NSWindowZoomButton)]) {
         [[window standardWindowButton:(NSWindowButton)button.integerValue] setHidden:hidden];
     }
-    window.titleVisibility = hidden ? NSWindowTitleHidden : NSWindowTitleVisible;
+    // The page fills the title bar area, so a visible title would draw over it.
+    window.titleVisibility = NSWindowTitleHidden;
 }
 
 static void mindwtr_reapply_title_bar_contents_after_full_screen(NSWindow *window) {

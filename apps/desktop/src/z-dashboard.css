@@ -233,6 +233,16 @@
     margin-block-end: 0.5rem;
 }
 
+/* macOS: one tinted column from the top edge, holding the window buttons. */
+[data-z-sidebar][data-z-titlebar] {
+    background: color-mix(in srgb, hsl(var(--muted)) 55%, hsl(var(--background)));
+    border-right-color: hsl(var(--border) / 0.6);
+}
+
+[data-z-sidebar][data-z-titlebar] > div:first-child {
+    margin-block-end: 0.25rem;
+}
+
 [data-z-sidebar] > button {
     padding-block: 0.3125rem;
     font-size: 0.8125rem;

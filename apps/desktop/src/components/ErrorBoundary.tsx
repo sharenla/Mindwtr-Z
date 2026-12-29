@@ -3,6 +3,7 @@ import { AlertTriangle } from 'lucide-react';
 import { logError } from '../lib/app-log';
 import { useLanguage } from '../contexts/language-context';
 import { Button } from './ui/Button';
+import { MacTitlebarDragStrip } from './ui/MacTitlebarDragStrip';
 
 interface Props {
     children: ReactNode;
@@ -44,6 +45,7 @@ class BaseErrorBoundary extends Component<Props, State> {
 
             return (
                 <div className="min-h-screen flex items-center justify-center bg-background" role="alert" aria-live="assertive">
+                    <MacTitlebarDragStrip className="fixed inset-x-0 top-0 h-[52px]" />
                     <div className="max-w-md p-8 text-center space-y-4">
                         <AlertTriangle className="w-14 h-14 mx-auto text-destructive" aria-hidden="true" strokeWidth={1.5} />
                         <h1 className="text-2xl font-bold text-foreground">{this.props.strings?.title ?? 'Something went wrong'}</h1>

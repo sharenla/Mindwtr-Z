@@ -13,6 +13,7 @@ import {
     type AppLockOutcome,
 } from '../lib/app-lock';
 import { isMacRuntime, isTauriRuntime } from '../lib/runtime';
+import { MacTitlebarDragStrip } from './ui/MacTitlebarDragStrip';
 
 
 export function isAppLockShortcut(event: Pick<KeyboardEvent, 'altKey' | 'code' | 'ctrlKey' | 'metaKey' | 'shiftKey'>): boolean {
@@ -182,6 +183,7 @@ export function AppLockGate() {
             className="fixed inset-0 flex flex-col items-center justify-center gap-4 bg-background text-foreground outline-none"
             style={{ zIndex: 2147483647 }}
         >
+            <MacTitlebarDragStrip className="absolute inset-x-0 top-0 h-[52px]" />
             <img src="/logo.png" alt="" className="h-14 w-14 rounded-xl" />
             <h1 id="app-lock-title" className="text-lg font-semibold">{t('appLock.title')}</h1>
             <button

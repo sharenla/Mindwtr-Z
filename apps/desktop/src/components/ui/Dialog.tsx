@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 import { cn } from '../../lib/utils';
 import { isImeComposing } from '../../lib/ime';
 import { TaskEditorPaneContext } from '../Task/task-editor-pane-context';
+import { MacTitlebarDragStrip } from './MacTitlebarDragStrip';
 
 const FOCUSABLE_SELECTOR = 'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
 
@@ -131,6 +132,8 @@ export function Dialog({
                 onClose();
             }}
         >
+            {/* Behind the panel, so the window can still be moved while a dialog is open. */}
+            <MacTitlebarDragStrip className="absolute inset-x-0 top-0 -z-10 h-7" />
             <div
                 ref={panel}
                 role="dialog"

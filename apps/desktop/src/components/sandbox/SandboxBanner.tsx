@@ -3,8 +3,10 @@ import { isSandboxMode, useTaskStore } from '@mindwtr/core';
 import { useState } from 'react';
 import { useLanguage } from '../../contexts/language-context';
 import { exitDesktopSandbox, resetDesktopSandbox } from '../../lib/sandbox-session';
+import type { MacTitlebar } from '../../lib/mac-titlebar';
+import { cn } from '../../lib/utils';
 
-export function SandboxBanner() {
+export function SandboxBanner({ titlebar }: { titlebar?: MacTitlebar }) {
     const { t } = useLanguage();
     const settings = useTaskStore((state) => state.settings);
     const [error, setError] = useState<string | null>(null);
@@ -21,7 +23,11 @@ export function SandboxBanner() {
 
     return (
         <div
-            className="fixed inset-x-0 top-0 z-40 flex h-10 items-center justify-between gap-3 border-b border-primary/30 bg-primary px-3 text-sm text-primary-foreground shadow-sm"
+            className={cn(
+                "fixed inset-x-0 top-0 z-40 flex h-10 items-center justify-between gap-3 border-b border-primary/30 bg-primary px-3 text-sm text-primary-foreground shadow-sm",
+                titlebar?.buttons && "h-[52px] pl-[86px]",
+            )}
+            data-tauri-drag-region={titlebar?.draggable || undefined}
             role="status"
             aria-live="polite"
             data-sandbox-banner
