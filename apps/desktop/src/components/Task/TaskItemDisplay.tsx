@@ -1,4 +1,4 @@
-import { AlertTriangle, AlignLeft, Folder, Calendar as CalendarIcon, Tag, Trash2, ArrowRight, Repeat, Check, Circle, CheckCircle2, Clock, Timer, Link2, ListChecks, Paperclip, RotateCcw, Copy, MapPin, History, Hourglass, Play, Zap, MoreHorizontal, XCircle, ChevronDown } from 'lucide-react';
+import { AlertTriangle, AlignLeft, Folder, Calendar as CalendarIcon, Tag, Trash2, ArrowRight, Repeat, Check, Circle, CheckCircle2, Clock, Timer, Link2, ListChecks, Paperclip, RotateCcw, Copy, Flag, MapPin, History, Hourglass, Play, Zap, MoreHorizontal, XCircle, ChevronDown } from 'lucide-react';
 import type { AppTheme, Area, Attachment, Project, RangeSelectionOptions, Section, Task, TaskStatus, RecurrenceRule, RecurrenceStrategy, Language } from '@mindwtr/core';
 import { DEFAULT_AREA_COLOR, getTaskPriorityColors, resolveThemeStatusPreset, themeAccentDisplayColor, formatRecurrenceLabel, formatTimeEstimateLabel, formatTimeSpentLabel, getChecklistProgress, getContextColor, getInlineMarkdownPreview, getRecurringTaskPreviewDate, getTaskAgeLabel, getTaskDateCoherenceIssues, getTaskStaleness, getTaskUrgency, hasTimeComponent, formatTaskScheduleDisplay, getDateFormattingConfig, isTaskActionable, isTaskCancelled, isTaskCompleted, isTaskFinished, isNeverUploadedAttachmentRefusedHere, safeFormatDate, resolveTaskTextDirection, tFallback } from '@mindwtr/core';
 import { cn } from '../../lib/utils';
@@ -10,10 +10,11 @@ import { MetadataBadge } from '../ui/MetadataBadge';
 import { AttachmentProgressIndicator } from '../AttachmentProgressIndicator';
 import { RichMarkdown } from '../RichMarkdown';
 import { InlineMarkdown } from '../Markdown';
-import type { KeyboardEvent, MouseEvent, ReactNode } from 'react';
+import type { CSSProperties, KeyboardEvent, MouseEvent, ReactNode } from 'react';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { isImageAttachment } from './task-item-attachment-utils';
 import { AttachmentImage } from './AttachmentImage';
+import { PriorityFlag } from './PriorityFlag';
 import { FocusStarIcon } from '../FocusStarIcon';
 import { ToolbarSelect } from '../views/list/ToolbarSelect';
 import { useTaskDisplayClock } from '../../hooks/useTaskDisplayClock';
@@ -193,6 +194,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
     const isBareFileReference = useBareFileReferenceCheck();
     const isSummaryRow = !isViewOpen && !actionsOverlay;
     const showCompactMeta = compactMetaEnabled && !isViewOpen;
+    const showsProjectBadge = showProjectBadgeInMetadata || showProjectBadgeInActions;
     const collapsedPriorityAccessibilityLabel = !isReference
         && !compactMetaEnabled
         && !isViewOpen
@@ -508,6 +510,11 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
         && task.startTime
         && safeFormatDate(task.startTime, 'P') === appearsAtLabel,
     );
+    // The section label can repeat the time or due date that is already shown.
+    const appearsAtRepeatsDate = Boolean(appearsAtLabel) && (
+        (hasTimedStart && safeFormatDate(task.startTime, 'p') === appearsAtLabel)
+        || (Boolean(task.dueDate) && safeFormatDate(task.dueDate, 'P') === appearsAtLabel)
+    );
     const renderAssignedToBadge = () => assignedTo && (
         <MetadataBadge
             variant="info"
@@ -522,12 +529,12 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
             ariaLabel={`${t('checklist.progress')}: ${checklistProgress.completed}/${checklistProgress.total}`}
         />
     );
-    const renderAreaBadge = () => area && (
+    const renderAreaBadge = (showDot = true) => area && (
         <MetadataBadge
             variant="project"
             label={area.name}
             title={area.name}
-            dotColor={themeAccentDisplayColor(area.color || DEFAULT_AREA_COLOR, resolvedThemePreset)}
+            dotColor={showDot ? themeAccentDisplayColor(area.color || DEFAULT_AREA_COLOR, resolvedThemePreset) : undefined}
         />
     );
     const showUpcomingDateAsStart = isSummaryRow && hasTimedStart && appearsAtDuplicatesStart;
@@ -559,7 +566,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                     className={cn("task-item-display__due-date", getUrgencyColor(task), isStagnant && "text-muted-foreground/70")}
                 />
             )}
-            {(showUpcomingDateAsStart || !appearsAtDuplicatesStart) && renderAppearsAtMetadataBadge()}
+            {(showUpcomingDateAsStart || !(appearsAtDuplicatesStart || appearsAtRepeatsDate)) && renderAppearsAtMetadataBadge()}
             {renderProjectDeadlineMetadataBadge()}
         </>
     );
@@ -601,6 +608,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
             {!isReference && prioritiesEnabled && task.priority && (
                 <MetadataBadge
                     variant="priority"
+                    icon={Flag}
                     label={t(`priority.${task.priority}`)}
                 />
             )}
@@ -689,11 +697,17 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
 
 
     const quickActionIsPromote = task.status === 'someday';
+    const activePriority = !isReference && prioritiesEnabled ? task.priority : undefined;
+    const ringPriority = showQuickDoneButton && !quickActionIsPromote ? activePriority : undefined;
     const canBackdateComplete = !quickActionIsPromote && Boolean(onRequestBackdatedComplete);
     const quickDoneButton = (
         <button
             type="button"
             data-task-complete={!quickActionIsPromote || undefined}
+            data-priority-ring={ringPriority}
+            style={ringPriority
+                ? { '--task-priority': getTaskPriorityColors(resolvedThemePreset)[ringPriority] } as CSSProperties
+                : undefined}
             onClick={(event) => {
                 event.stopPropagation();
                 onStatusChange(quickActionIsPromote ? 'next' : 'done');
@@ -730,14 +744,6 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
 
 
                 }
-            {!isReference && prioritiesEnabled && task.priority && (
-                <span
-                    aria-hidden="true"
-                    data-priority-strip={task.priority}
-                    className="pointer-events-none absolute inset-y-0 -start-1.5 w-[3px] rounded-full"
-                    style={{ backgroundColor: getTaskPriorityColors(resolvedThemePreset)[task.priority] }}
-                />
-            )}
             {overlayDragHandle && (
                 <div
                     className="absolute left-0 top-2 flex items-center -translate-x-2 z-10"
@@ -853,6 +859,9 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                             )}
                         >
                             {task.title}
+                            {activePriority && !ringPriority && (
+                                <PriorityFlag priority={activePriority} className="ms-1 inline-block h-3.5 w-3.5 align-[-2px]" />
+                            )}
                             {!isViewOpen && !showCompactMeta && !isReference && recurrenceLabel && (
                                 <span title={recurrenceLabel} className="ms-1 inline-block align-[-2px]">
                                     <Repeat aria-hidden="true" className="h-3.5 w-3.5" />
@@ -880,8 +889,8 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                             {isSummaryRow && (
                                 <>
                                     {renderDateBadges()}
-                                    {(showProjectBadgeInMetadata || showProjectBadgeInActions) && renderProjectBadge()}
-                                    {renderAreaBadge()}
+                                    {showsProjectBadge && renderProjectBadge()}
+                                    {renderAreaBadge(!(showsProjectBadge && project))}
                                 </>
                             )}
                             {(showCompactMeta || isReference) && descriptionPreview && (

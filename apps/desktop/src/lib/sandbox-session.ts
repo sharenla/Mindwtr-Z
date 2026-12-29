@@ -12,6 +12,7 @@ import { logInfo } from './app-log';
 import { isTauriRuntime } from './runtime';
 
 export const DESKTOP_SANDBOX_BOOT_REQUEST_KEY = 'mindwtr:sandbox:boot-request:v1';
+export const DEMO_URL_PARAM = 'demo';
 const WORKSPACE_TRANSITION_TIMEOUT_MS = 15_000;
 
 export class DesktopSandboxBootRequestCleanupError extends Error {
@@ -238,5 +239,10 @@ export function exitDesktopSandbox(
     const defaults = defaultDependencies();
     const deps = { storage: overrides.storage ?? defaults.storage, reload: overrides.reload ?? defaults.reload };
     deps.storage.removeItem(DESKTOP_SANDBOX_BOOT_REQUEST_KEY);
+    const url = new URL(window.location.href);
+    if (url.searchParams.has(DEMO_URL_PARAM)) {
+        url.searchParams.delete(DEMO_URL_PARAM);
+        window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+    }
     deps.reload();
 }

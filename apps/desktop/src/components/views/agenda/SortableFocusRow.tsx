@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { GripVertical } from 'lucide-react';
@@ -11,6 +12,8 @@ export function SortableFocusRow({
     const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
         id: storeTaskItemProps.taskId,
     });
+    // The grip reorders. Dragging anywhere else on the row moves the task, as in every other list.
+    const pressedGrip = useRef(false);
     const style = {
         transform: CSS.Transform.toString(transform),
         transition,
@@ -18,12 +21,26 @@ export function SortableFocusRow({
     };
 
     return (
-        <div ref={setNodeRef} style={style} data-focus-row className="rounded-lg">
+        <div
+            ref={setNodeRef}
+            style={style}
+            data-focus-row
+            onPointerDownCapture={(event) => {
+                pressedGrip.current = event.target instanceof Element && event.target.closest('[data-focus-drag-handle]') !== null;
+            }}
+            onDragStartCapture={(event) => {
+                if (!pressedGrip.current) return;
+                event.preventDefault();
+                event.stopPropagation();
+            }}
+        >
             <StoreTaskItem
                 {...storeTaskItemProps}
+                dragRowWithHandle
                 dragHandle={(
                     <button
                         type="button"
+                        data-focus-drag-handle
                         {...attributes}
                         {...listeners}
                         onClick={(event) => event.stopPropagation()}

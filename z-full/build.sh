@@ -7,11 +7,11 @@ if [[ "${1-}" != --rust-only ]];then
  (cd apps/desktop; ../../node_modules/.bin/vite build)
 fi
 cd apps/desktop/src-tauri
-flags=()
+cargo_args=(--locked --release --features tauri/custom-protocol)
 if [[ -n "${Z_VENDOR:-}" ]];then
-flags=(--offline --config 'source.crates-io.replace-with="local-vendor"' --config "source.local-vendor.directory=\"$Z_VENDOR\"")
+cargo_args+=(--offline --config 'source.crates-io.replace-with="local-vendor"' --config "source.local-vendor.directory=\"$Z_VENDOR\"")
 fi
-cargo build --locked --release --features tauri/custom-protocol "${flags[@]}"
+cargo build "${cargo_args[@]}"
 out="$base/z-full/dist/Mindwtr Z Full.app"
 mkdir -p "$out/Contents/MacOS" "$out/Contents/Resources"
 cp target/release/mindwtr "$out/Contents/MacOS/MindwtrZFull"

@@ -262,9 +262,10 @@ describe('AgendaView', () => {
     it('uses a neutral surface for today focus in dark mode', () => {
         const { getByTestId } = renderAgenda();
 
-        const sectionClassName = getByTestId('todays-focus-section').className;
-        expect(sectionClassName).toContain('bg-card/70');
-        expect(sectionClassName).toContain('border-l-[hsl(var(--focus-star))]');
+        const section = getByTestId('todays-focus-section');
+        const sectionClassName = section.className;
+        expect(section).toHaveClass('z-dashboard__section');
+        expect(section).toHaveAttribute('data-section', 'focus');
         expect(sectionClassName).not.toContain('dark:from-yellow');
         expect(sectionClassName).not.toContain('dark:to-amber');
     });
@@ -896,13 +897,16 @@ describe('AgendaView', () => {
             highlightTaskId: null,
         });
 
-        const { getAllByText, getByRole, getByText, getByLabelText, queryByRole, queryByText } = renderAgenda();
+        const { getAllByText, getByRole, getByLabelText, queryByRole, queryByText } = renderAgenda();
 
         const scheduleSection = document.getElementById('agenda-section-schedule');
         expect(scheduleSection).not.toBeNull();
         expect(getByRole('heading', { name: /^later today$/i })).toBeInTheDocument();
         const appearsAtLabel = safeFormatDate(new Date(2026, 1, 28, 17, 0, 0, 0), 'p');
-        expect(scheduleSection).toContainElement(getByText(appearsAtLabel));
+        // The start badge carries the time, so the section label must not repeat it.
+        const timeLabels = getAllByText((text) => text.includes(appearsAtLabel));
+        expect(timeLabels).toHaveLength(1);
+        expect(scheduleSection).toContainElement(timeLabels[0]);
 
 
         const star = getByLabelText("Add to today's focus");

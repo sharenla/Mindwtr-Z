@@ -188,11 +188,18 @@ async function bootstrap() {
     installFileDropNavigationGuard();
 
 
-    const sandboxSettings = isQuickAddWindow ? null : consumeDesktopSandboxBootRequest();
+    // The mock workspace is for reviewing UI work. Production builds drop it.
+    const demoData = import.meta.env.DEV && !isQuickAddWindow && !isTauriRuntime()
+        ? (await import('./z/demo')).readDemoWorkspace()
+        : null;
+    const sandboxRequest = isQuickAddWindow ? null : consumeDesktopSandboxBootRequest();
+    const sandboxSettings = demoData ? { ...demoData.settings, ...sandboxRequest } : sandboxRequest;
     const sandboxMode = sandboxSettings !== null;
     initializeSandboxRuntime(sandboxMode);
     if (sandboxMode) {
-        setStorageAdapter(createSandboxStorage(createSandboxData({ settings: sandboxSettings })));
+        setStorageAdapter(createSandboxStorage(demoData
+            ? { ...demoData, settings: sandboxSettings }
+            : createSandboxData({ settings: sandboxSettings })));
         void logInfo('Sandbox workspace bootstrap complete', {
             scope: 'sandbox',
             force: true,

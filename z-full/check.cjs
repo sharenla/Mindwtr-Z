@@ -14,6 +14,8 @@ const { seed } = require("../apps/desktop/src/z/seed.ts");
         const p = await b.newPage({
             viewport: { width: 1270, height: 840 },
             locale: "zh-CN",
+            // Its requests skip the route below and would reach a preview server on this port.
+            serviceWorkers: "block",
         });
         const errors = [];
         p.on("pageerror", (e) => errors.push(e.message.slice(0, 100)));
@@ -165,21 +167,25 @@ const { seed } = require("../apps/desktop/src/z/seed.ts");
                 await Promise.all(row.getAnimations().map(animation => animation.finished));
                 const outer = getComputedStyle(el);
                 const inner = getComputedStyle(row);
-                const box = el.getBoundingClientRect();
-                const strip = row.querySelector("[data-priority-strip]").getBoundingClientRect();
+                const ring = row.querySelector("[data-priority-ring]");
+                const circle = ring.querySelector("svg").getBoundingClientRect();
+                const title = row.querySelector(".task-item-display__title").getBoundingClientRect();
                 return {
                     shadow: inner.boxShadow,
                     radius: parseFloat(outer.borderRadius) - parseFloat(outer.borderTopWidth),
                     fill: parseFloat(inner.borderRadius),
-                    top: strip.top - box.top,
-                    bottom: box.bottom - strip.bottom,
+                    ring: getComputedStyle(ring.querySelector("svg")).color,
+                    target: ring.offsetHeight,
+                    offset: circle.top + circle.height / 2 - title.top - title.height / 2,
                 };
             });
             assert.equal(frame.shadow, "none", "今日焦点不叠加内框");
             assert.equal(frame.fill, frame.radius, "填充圆角应与外框相切");
-            assert.ok(frame.top >= 8 && Math.abs(frame.top - frame.bottom) < 1, "优先级色条应居中并避开圆角");
+            assert.equal(frame.ring, "rgb(249, 115, 22)", "完成圆环应显示高优先级颜色");
+            assert.equal(frame.target, 24 * scale, "完成按钮应保留 24px 点击区域");
+            assert.ok(Math.abs(frame.offset) <= 1, "完成圆环应与标题居中对齐");
         };
-        await focus.locator("[data-priority-strip]").waitFor();
+        await focus.locator("[data-priority-ring]").waitFor();
         await checkFocusFrame();
         const checkStar = async () => {
             const position = await focus.evaluate((el) => {
@@ -207,7 +213,7 @@ const { seed } = require("../apps/desktop/src/z/seed.ts");
         }
         await p.setViewportSize({ width: 1270, height: 840 });
         console.log("PASS 宽窄窗口星标和点击区域对齐");
-        console.log("PASS 今日焦点单层边框、圆角和色条居中");
+        console.log("PASS 今日焦点单层边框、圆角和优先级圆环");
         await click("项目首行动");
         await p.locator("[data-mode=first]").waitFor();
         const first = await rows.evaluateAll((xs) =>

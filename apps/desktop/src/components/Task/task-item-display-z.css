@@ -12,36 +12,125 @@
 }
 
 .task-item--z-expanded[data-task-id] {
-    background-color: hsl(var(--primary) / 0.18);
-    border-radius: 1rem;
+    background-color: hsl(var(--primary) / 0.08);
 }
 
-/* The agenda wrapper owns the only outline, including during expansion. */
-[data-focus-row]:has(> :is(.task-item--z-row, .task-item--z-expanded)) {
-    border-radius: 0.75rem;
+.dark .task-item--z-expanded[data-task-id] {
+    background-color: hsl(var(--primary) / 0.14);
 }
 
-[data-focus-row] > :is(.task-item--z-row, .task-item--z-expanded)[data-task-id] {
-    border-radius: calc(0.75rem - var(--focus-row-border));
+.task-item--z-expanded .status-pill {
+    background-color: hsl(var(--card));
+}
+
+/* A mouse click only needs the fill. Keyboard focus keeps its ring, and
+   .ring-2 marks rows that are selected, highlighted or have a menu open. */
+:is(.task-item--z-row, .task-item--z-expanded)[data-task-id]:focus-within:not(.ring-2, :focus-visible, :has(:focus-visible)) {
     box-shadow: none;
 }
 
-[data-focus-row]:has(> [data-task-id]:focus-visible, [data-task-view-toggle]:focus-visible) {
-    border-color: hsl(var(--foreground));
+/* The focus card already groups starred rows, so they stay plain there. In
+   other sections a warm tint matches the star. E-ink and high contrast use an
+   outline instead, because a tint is not visible enough. */
+[data-focus-row] {
+    border-radius: 0.375rem;
 }
 
-/* Leave space around the rounded ends and cap the marker for long notes. */
-:is(.task-item--z-row, .task-item--z-expanded) [data-priority-strip] {
-    inset-inline-start: -0.25rem;
-    inset-block: 0;
-    margin-block: auto;
-    block-size: min(65%, 2rem);
-    translate: 0 calc((var(--row-bottom) - var(--row-top)) / 2);
+[data-focus-row] > :is(.task-item--z-row, .task-item--z-expanded)[data-task-id] {
+    border-radius: calc(0.375rem - var(--focus-row-border));
+    box-shadow: none;
+}
+
+@media not all and (prefers-contrast: more) {
+    :root:not(.theme-eink) [data-focus-row] {
+        --focus-row-border: 0px;
+        background-color: hsl(var(--warning) / 0.07);
+    }
+}
+
+:root:root [data-section='focus'] [data-focus-row] {
+    --focus-row-border: 0px;
+    background-color: transparent;
+}
+
+[data-focus-row]:has(> [data-task-id]:focus-visible, [data-task-view-toggle]:focus-visible) {
+    outline: 2px solid hsl(var(--ring));
+    outline-offset: -2px;
+}
+
+/* The ring carries priority: color for a quick scan, weight so it never
+   depends on color alone. The button keeps a 24px target. */
+:is(.task-item--z-row, .task-item--z-expanded) [data-task-complete] {
+    display: inline-grid;
+    place-items: center;
+    inline-size: 1.5rem;
+    block-size: 1.5rem;
+    padding: 0;
+}
+
+:is(.task-item--z-row, .task-item--z-expanded) [data-task-complete] svg {
+    inline-size: 1.125rem;
+    block-size: 1.125rem;
+    stroke-width: 1.75;
+}
+
+[data-task-complete] svg {
+    fill: currentColor;
+    fill-opacity: var(--ring-fill, 0);
+    transition: fill-opacity 120ms ease;
+}
+
+[data-task-complete]:is(:hover, :focus-visible) svg {
+    fill-opacity: 0.24;
+}
+
+[data-task-id] [data-priority-ring] svg {
+    color: var(--task-priority);
+    stroke-width: var(--ring-weight);
+}
+
+[data-priority-ring='low'] { --ring-weight: 2; --ring-fill: 0; }
+[data-priority-ring='medium'] { --ring-weight: 2.25; --ring-fill: 0.06; }
+[data-priority-ring='high'] { --ring-weight: 2.5; --ring-fill: 0.12; }
+[data-priority-ring='urgent'] { --ring-weight: 3; --ring-fill: 0.2; }
+
+/* Tinted rows would muddy the wash, so give the ring a clean center. */
+:is(.task-item--z-expanded, [data-focus-row]) [data-priority-ring] svg {
+    background: radial-gradient(closest-side, hsl(var(--card)) 84%, transparent 85%);
+}
+
+/* Project lists draw the ring as a border. Match its size, keep the target. */
+.project-workspace--list :is(.task-item--z-row, .task-item--z-expanded) [data-task-complete] {
+    position: relative;
+    inline-size: 1rem;
+    block-size: 1rem;
+    margin: 0.25rem;
+    border-width: 1.3px;
+}
+
+.project-workspace--list :is(.task-item--z-row, .task-item--z-expanded) [data-task-complete]::before {
+    content: '';
+    position: absolute;
+    inset: -0.3125rem;
+}
+
+.project-workspace--list [data-task-id] [data-task-complete][data-priority-ring] {
+    border-color: var(--task-priority);
+    border-width: calc(var(--ring-weight) * 0.75px);
+}
+
+.project-workspace--list [data-priority-ring]::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background: var(--task-priority);
+    opacity: var(--ring-fill);
 }
 
 @media (prefers-reduced-motion: no-preference) {
     :is(.task-item--z-row, .task-item--z-expanded)[data-task-id] {
-        transition: background-color 180ms ease, border-radius 180ms ease;
+        transition: background-color 180ms ease;
     }
 
     .task-item--z-expanded .task-item-display__details > :not(.task-item-display__metadata) {
@@ -84,19 +173,24 @@
 }
 
 :is(.task-item--z-row, .task-item--z-expanded) .metadata-badge {
-    padding: 0 4px;
-    border-radius: 4px;
+    padding: 0;
+    background-color: transparent;
     font-size: 0.6875rem;
     line-height: 1rem;
     letter-spacing: normal;
     font-variant-numeric: tabular-nums;
 }
 
+:is(.task-item--z-row, .task-item--z-expanded) .metadata-badge--interactive .metadata-badge:hover {
+    color: hsl(var(--foreground));
+    opacity: 1;
+}
+
 .task-item-display__summary,
 .task-item--z-expanded .task-item-display__metadata {
     display: flex;
     align-items: center;
-    gap: 0.125rem 0.375rem;
+    gap: 0.125rem 0.625rem;
     margin-block-start: -0.125rem;
 }
 
@@ -131,7 +225,7 @@
 
 .task-item-display__summary .task-item-display__secondary {
     flex-wrap: nowrap;
-    gap: 0.25rem;
+    gap: 0.625rem;
     overflow: hidden;
 }
 
@@ -185,6 +279,10 @@
     inline-size: 24px;
     padding-inline: 0;
     color: hsl(var(--muted-foreground));
+}
+
+.task-item-display--z-row .task-item-display__status-trigger:not(:hover, :focus-visible) {
+    background-color: transparent;
 }
 
 .task-item-display--z-row .task-item-display__status-trigger:hover,
