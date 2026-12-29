@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Mindwtr",
+  "productName": "Mindwtr Z",
   "version": "1.4.0",
-  "identifier": "tech.dongdongbh.mindwtr",
+  "identifier": "local.zane.mindwtrz.full",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173",
@@ -14,7 +14,7 @@
       {
         "label": "main",
         "create": false,
-        "title": "Mindwtr",
+        "title": "Mindwtr Z",
         "width": 1200,
         "height": 800,
         "resizable": true,
@@ -73,7 +73,7 @@
     "deep-link": {
       "desktop": {
         "schemes": [
-          "mindwtr"
+          "mindwtr-z-full"
         ]
       }
     },

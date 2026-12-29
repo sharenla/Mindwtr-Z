@@ -16,6 +16,7 @@ import { ProjectsView as ProjectsViewEager } from './components/views/ProjectsVi
 const ReviewView = lazy(() => import('./components/views/ReviewView').then((m) => ({ default: m.ReviewView })));
 import { HistoryView } from './components/views/HistoryView';
 import { TrashView } from './components/views/TrashView';
+import ZDashboard from './ZDashboard';
 import { AgendaView } from './components/views/AgendaView';
 import { SearchView } from './components/views/SearchView';
 import {
@@ -283,9 +284,7 @@ function App() {
 
 
     const hiddenSidebarViews = useUiStore((state) => state.hiddenSidebarViews);
-    const [startupView] = useState(() => resolveDesktopStartupView(
-        readViewFromUrl(), restoredLastView?.view, hiddenSidebarViews,
-    ));
+    const [startupView] = useState<string>(() => readViewFromUrl() ? resolveDesktopStartupView(readViewFromUrl(), restoredLastView?.view, hiddenSidebarViews) : "z-today");
     const [currentView, setCurrentView] = useState(startupView);
     const [activeView, setActiveView] = useState(startupView);
     const [navigationHistory] = useState(() => {
@@ -1285,6 +1284,9 @@ function App() {
 
 
         switch (renderedView) {
+            case 'z-today': return <ZDashboard mode="today" />;
+            case 'z-team': return <ZDashboard mode="team" />;
+            case 'z-first': return <ZDashboard mode="first" />;
             case 'inbox':
                 return <ListView title={t('list.inbox')} statusFilter="inbox" />;
             case 'agenda':

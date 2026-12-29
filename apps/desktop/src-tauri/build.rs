@@ -56,9 +56,9 @@ fn main() {
 
         let team_id = std::env::var("APPLE_TEAM_ID").unwrap_or_default();
         let app_group = if team_id.trim().is_empty() {
-            "DEVTEAM.tech.dongdongbh.mindwtr".to_string()
+            "DEVTEAM.local.zane.mindwtrz.full".to_string()
         } else {
-            format!("{}.tech.dongdongbh.mindwtr", team_id.trim())
+            format!("{}.local.zane.mindwtrz.full", team_id.trim())
         };
         println!("cargo:rustc-env=MINDWTR_MACOS_APP_GROUP={app_group}");
         println!("cargo:rerun-if-env-changed=APPLE_TEAM_ID");

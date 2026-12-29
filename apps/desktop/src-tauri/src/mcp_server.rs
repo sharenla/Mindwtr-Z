@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-const MCP_PORT: u16 = 8722;
+pub(crate) const MCP_PORT: u16 = 8722;
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[PROTOCOL_VERSION];
 

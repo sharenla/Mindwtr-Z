@@ -262,7 +262,7 @@ interface UiState {
     setOptInSidebarViewShown: (viewId: OptInSidebarViewId, shown: boolean) => void;
 }
 
-export const useUiStore = createWithEqualityFn<UiState>()((set) => ({
+export const useUiStore = createWithEqualityFn<UiState>()((set, get) => ({
     projectNextActionPrompt: null,
     setProjectNextActionPrompt: (value) => set({ projectNextActionPrompt: value }),
     isFocusMode: false,
@@ -325,41 +325,22 @@ export const useUiStore = createWithEqualityFn<UiState>()((set) => ({
             return { listOptions };
         }),
     editingTaskId: null,
-    setEditingTaskId: (value) => set({ editingTaskId: value }),
+    setEditingTaskId: (value) => set(value === null
+        ? { editingTaskId: null }
+        : { editingTaskId: value, expandedTaskIds: {} }),
     expandedTaskIds: {},
     collapseAllTaskDetails: () =>
         set((state) => (Object.keys(state.expandedTaskIds).length === 0 ? state : { expandedTaskIds: {} })),
     setTaskExpanded: (taskId, expanded) =>
         set((state) => {
-            const currentExpanded = Boolean(state.expandedTaskIds[taskId]);
-            if (currentExpanded === expanded) return state;
-            if (expanded) {
-                return {
-                    expandedTaskIds: {
-                        ...state.expandedTaskIds,
-                        [taskId]: true,
-                    },
-                };
-            }
-            const nextExpanded = { ...state.expandedTaskIds };
-            delete nextExpanded[taskId];
-            return { expandedTaskIds: nextExpanded };
+            // A late close from a previous row must leave the current preview intact.
+            if (Boolean(state.expandedTaskIds[taskId]) === expanded) return state;
+            return { expandedTaskIds: expanded ? { [taskId]: true } : {} };
         }),
-    toggleTaskExpanded: (taskId) =>
-        set((state) => {
-            const isExpanded = Boolean(state.expandedTaskIds[taskId]);
-            if (isExpanded) {
-                const nextExpanded = { ...state.expandedTaskIds };
-                delete nextExpanded[taskId];
-                return { expandedTaskIds: nextExpanded };
-            }
-            return {
-                expandedTaskIds: {
-                    ...state.expandedTaskIds,
-                    [taskId]: true,
-                },
-            };
-        }),
+    toggleTaskExpanded: (taskId) => {
+        const state = get();
+        state.setTaskExpanded(taskId, !state.expandedTaskIds[taskId]);
+    },
     boardFilters: {
         criteria: {},
     },

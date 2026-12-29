@@ -554,6 +554,7 @@ describe('ContextsView', () => {
         const dueDate = '2030-01-15';
         const tasks = [makeTask('due-context', {
             title: 'Due context task',
+            description: 'Context preview note',
             contexts: ['@Office'],
             dueDate,
         })];
@@ -562,10 +563,12 @@ describe('ContextsView', () => {
         const formattedDueDate = safeFormatDate(dueDate, 'P');
 
         expect(view.getByRole('button', { name: 'Show details' })).toBeInTheDocument();
-        expect(view.queryByText(formattedDueDate)).not.toBeInTheDocument();
+        expect(view.getByText(formattedDueDate)).toBeInTheDocument();
+        expect(view.queryByText('Context preview note')).not.toBeInTheDocument();
 
         fireEvent.click(view.getByRole('button', { name: 'Show details' }));
 
+        expect(view.getByText('Context preview note')).toBeInTheDocument();
         expect(view.getByRole('button', { name: 'Hide details' })).toBeInTheDocument();
         expect(view.getByText(formattedDueDate)).toBeInTheDocument();
         expect(useUiStore.getState().listOptions.showDetails).toBe(true);

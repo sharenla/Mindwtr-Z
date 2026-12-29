@@ -38,6 +38,7 @@ import { cn } from '../lib/utils';
 import { useObsidianStore } from '../store/obsidian-store';
 import { useLanguage } from '../contexts/language-context';
 import { TaskItemEditor } from './Task/TaskItemEditor';
+import { TaskPreviewMotion } from './Task/TaskPreviewMotion';
 import { TaskItemDisplay } from './Task/TaskItemDisplay';
 import { TaskItemEditorSurface } from './Task/TaskItemEditorSurface';
 import { TaskItemFieldRenderer } from './Task/TaskItemFieldRenderer';
@@ -1471,9 +1472,31 @@ export const TaskItem = memo(function TaskItem({
     );
 
     const selectAriaLabel = tFallback(t, 'task.select', 'Select task');
+    // Keep the second click on the same row when a taller preview above it closes.
+    const previewTimer = useRef<number | null>(null);
+    const cancelPreview = useCallback(() => {
+        if (previewTimer.current !== null) window.clearTimeout(previewTimer.current);
+        previewTimer.current = null;
+        document.removeEventListener('pointerdown', cancelPreview, true);
+        document.removeEventListener('keydown', cancelPreview, true);
+    }, []);
+    useEffect(() => cancelPreview, [cancelPreview, task.id, isEditing, selectionMode]);
+    const togglePreview = useCallback((clickCount: number) => {
+        cancelPreview();
+        if (clickCount === 0) {
+            toggleTaskExpanded(task.id);
+            return;
+        }
+        document.addEventListener('pointerdown', cancelPreview, true);
+        document.addEventListener('keydown', cancelPreview, true);
+        previewTimer.current = window.setTimeout(() => {
+            cancelPreview();
+            toggleTaskExpanded(task.id);
+        }, 110);
+    }, [cancelPreview, task.id, toggleTaskExpanded]);
     const displayActions = useMemo(() => ({
         onToggleSelect,
-        onToggleView: () => toggleTaskExpanded(task.id),
+        onToggleView: togglePreview,
         onEdit: startEditing,
         onRenameTitle: (nextTitle: string) => {
             void updateTask(task.id, { title: nextTitle });
@@ -1507,7 +1530,7 @@ export const TaskItem = memo(function TaskItem({
         requestEditCompletedAt,
         startEditing,
         task.id,
-        toggleTaskExpanded,
+        togglePreview,
         updateTask,
     ]);
     const handleCalendarDragStart = useCallback((event: DragEvent<HTMLDivElement>) => {
@@ -1535,11 +1558,15 @@ export const TaskItem = memo(function TaskItem({
                     onSelect?.();
                 } : undefined}
                 onClick={(event) => {
-                    if (!onToggleSelect || interactionDisabled || event.detail === 0 || event.detail >= 2
-                        || event.altKey || !(event.shiftKey || (IS_MAC_PLATFORM ? event.metaKey : event.ctrlKey))) return;
-                    if (event.target instanceof Element && event.target.closest('button, a, input, select, textarea, [role="button"], [contenteditable], [data-task-row-ignore-double-click]')) return;
-                    event.preventDefault();
-                    onToggleSelect({ range: event.shiftKey });
+                    if (event.defaultPrevented || event.detail >= 2 || event.altKey || isEditing || interactionDisabled
+                        || !event.currentTarget.contains(event.target as Node)) return;
+                    if (event.target instanceof Element && event.target.closest('button, a, input, select, textarea, [role="button"], [role="link"], [contenteditable], [data-task-row-ignore-double-click]')) return;
+                    if (onToggleSelect && event.detail > 0 && (event.shiftKey || (IS_MAC_PLATFORM ? event.metaKey : event.ctrlKey))) {
+                        event.preventDefault();
+                        onToggleSelect({ range: event.shiftKey });
+                    } else if (!selectionMode && !actionsOverlay && !event.shiftKey && !event.metaKey && !event.ctrlKey) {
+                        togglePreview(event.detail);
+                    }
                 }}
                 onDoubleClick={(event) => {
                     if (!enableDoubleClickEdit || selectionMode || effectiveReadOnly || isEditing
@@ -1552,6 +1579,7 @@ export const TaskItem = memo(function TaskItem({
                 onContextMenu={interactionDisabled ? undefined : handleOpenQuickActionMenu}
                 className={cn(
                     "group rounded-lg hover:bg-muted/50 dark:hover:bg-muted/20 transition-colors",
+                    !isEditing && !actionsOverlay && (isTaskExpanded ? "task-item--z-expanded" : "task-item--z-row"),
                     isCondensed ? "px-2.5 py-1.5" : isCompact ? "p-2.5" : "px-3 py-3",
                     "focus-within:ring-2 focus-within:ring-inset focus-within:ring-primary/40 focus-within:bg-primary/5",
                     canCalendarDrag && "cursor-grab active:cursor-grabbing",
@@ -1562,6 +1590,12 @@ export const TaskItem = memo(function TaskItem({
                     quickActionMenu !== null && "ring-2 ring-inset ring-primary/40 bg-primary/5"
                 )}
             >
+                <TaskPreviewMotion
+                    root={taskRootRef}
+                    taskId={task.id}
+                    expanded={isTaskExpanded}
+                    disabled={isEditing || !!actionsOverlay}
+                />
                 <div className={cn("flex items-start", isCondensed ? "gap-1.5" : isCompact ? "gap-2" : "gap-3")}>
                     {selectionMode && !interactionDisabled && (
                         <input

@@ -1,4 +1,4 @@
-import { AlertTriangle, AlignLeft, Folder, Calendar as CalendarIcon, Tag, Trash2, ArrowRight, Repeat, Check, Circle, CheckCircle2, Clock, Timer, Link2, ListChecks, Paperclip, RotateCcw, Copy, MapPin, History, Hourglass, Play, Zap, MoreHorizontal, XCircle } from 'lucide-react';
+import { AlertTriangle, AlignLeft, Folder, Calendar as CalendarIcon, Tag, Trash2, ArrowRight, Repeat, Check, Circle, CheckCircle2, Clock, Timer, Link2, ListChecks, Paperclip, RotateCcw, Copy, MapPin, History, Hourglass, Play, Zap, MoreHorizontal, XCircle, ChevronDown } from 'lucide-react';
 import type { AppTheme, Area, Attachment, Project, RangeSelectionOptions, Section, Task, TaskStatus, RecurrenceRule, RecurrenceStrategy, Language } from '@mindwtr/core';
 import { DEFAULT_AREA_COLOR, getTaskPriorityColors, resolveThemeStatusPreset, themeAccentDisplayColor, formatRecurrenceLabel, formatTimeEstimateLabel, formatTimeSpentLabel, getChecklistProgress, getContextColor, getInlineMarkdownPreview, getRecurringTaskPreviewDate, getTaskAgeLabel, getTaskDateCoherenceIssues, getTaskStaleness, getTaskUrgency, hasTimeComponent, formatTaskScheduleDisplay, getDateFormattingConfig, isTaskActionable, isTaskCancelled, isTaskCompleted, isTaskFinished, isNeverUploadedAttachmentRefusedHere, safeFormatDate, resolveTaskTextDirection, tFallback } from '@mindwtr/core';
 import { cn } from '../../lib/utils';
@@ -18,10 +18,11 @@ import { FocusStarIcon } from '../FocusStarIcon';
 import { ToolbarSelect } from '../views/list/ToolbarSelect';
 import { useTaskDisplayClock } from '../../hooks/useTaskDisplayClock';
 import { copyTaskReference } from '../../lib/task-clipboard';
+import './task-item-display-z.css';
 
 interface TaskItemDisplayActions {
     onToggleSelect?: (options?: RangeSelectionOptions) => void;
-    onToggleView: () => void;
+    onToggleView: (clickCount: number) => void;
     onEdit: () => void;
     onRenameTitle?: (title: string) => void;
     onDelete: () => void;
@@ -190,6 +191,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
     const capturedExactLabel = tFallback(t, 'task.capturedAgo', 'Captured {{time}}')
         .replace('{{time}}', safeFormatDate(task.createdAt, 'Pp', task.createdAt));
     const isBareFileReference = useBareFileReferenceCheck();
+    const isSummaryRow = !isViewOpen && !actionsOverlay;
     const showCompactMeta = compactMetaEnabled && !isViewOpen;
     const collapsedPriorityAccessibilityLabel = !isReference
         && !compactMetaEnabled
@@ -224,6 +226,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
 
 
     const hasTimedStart = Boolean(task.startTime && hasTimeComponent(task.startTime));
+    const canAddDetails = !actionsOverlay && !readOnly && !selectionMode && !interactionDisabled;
     const hasMetadata = isReference
         ? Boolean((showProjectBadgeInMetadata && project) || area || assignedTo || task.tags.length > 0)
         : Boolean(
@@ -247,20 +250,22 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
             || (timeEstimatesEnabled && task.timeEstimate)
         );
     const hasCollapsedMetadata = isReference
-        ? Boolean((showProjectBadgeInMetadata && project) || area)
+        ? Boolean((task.contexts?.length ?? 0) > 0
+            || (!isSummaryRow && ((showProjectBadgeInMetadata && project) || area)))
         : Boolean(
-            (showProjectBadgeInMetadata && project)
-            || area
-            || projectDeadlineLabel
-            || appearsAtLabel
-            || completionLabel
-            || task.startTime
-            || task.dueDate
+            (!isSummaryRow && ((showProjectBadgeInMetadata && project)
+                || area
+                || projectDeadlineLabel
+                || appearsAtLabel
+                || completionLabel
+                || task.startTime
+                || task.dueDate))
             || dateIssueLabel
             || recurrencePreviewLabel
             || (prioritiesEnabled && task.priority)
             || (task.contexts?.length ?? 0) > 0
             || checklistProgress
+            || (isSummaryRow && task.dueDate && isStagnant)
             || waitingAssignee
             || (timeEstimatesEnabled && task.timeEstimate)
             || showAgeBadge
@@ -278,18 +283,6 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
         return attachment.localStatus !== 'missing';
     });
     const otherAttachments = visibleAttachments.filter((attachment) => !imageAttachments.includes(attachment));
-    const clickTimerRef = useRef<number | null>(null);
-    const clearClickTimer = () => {
-        if (clickTimerRef.current !== null) {
-            window.clearTimeout(clickTimerRef.current);
-            clickTimerRef.current = null;
-        }
-    };
-    useEffect(() => {
-        return () => {
-            clearClickTimer();
-        };
-    }, []);
     const [renameDraft, setRenameDraft] = useState<string | null>(null);
     const canInlineRename = !readOnly && !selectionMode && Boolean(onRenameTitle);
 
@@ -311,7 +304,6 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
         if (selectionMode || (event.detail > 0 && !event.altKey
             && (event.shiftKey || (IS_MAC_PLATFORM ? event.metaKey : event.ctrlKey))
             && onToggleSelect && !interactionDisabled)) {
-            clearClickTimer();
             event.stopPropagation();
             if (event.detail >= 2) return;
             event.preventDefault();
@@ -319,27 +311,17 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
             return;
         }
 
-        if (event.detail === 0) {
-            onToggleView();
-            return;
-        }
-        if (!readOnly && event.detail >= 2) {
+        if (event.detail >= 2) {
             event.stopPropagation();
-            clearClickTimer();
-            onEdit();
+            if (!readOnly) onEdit();
             return;
         }
-        clearClickTimer();
-        clickTimerRef.current = window.setTimeout(() => {
-            onToggleView();
-            clickTimerRef.current = null;
-        }, 180);
+        onToggleView(event.detail);
     };
     const handleTitleDoubleClick = (event: MouseEvent<HTMLButtonElement>) => {
         if (selectionMode || readOnly || (onToggleSelect && !event.altKey
             && (event.shiftKey || (IS_MAC_PLATFORM ? event.metaKey : event.ctrlKey)))) return;
         event.stopPropagation();
-        clearClickTimer();
         onEdit();
     };
     const handleProjectClick = (event: MouseEvent<HTMLSpanElement>, projectId: string) => {
@@ -376,6 +358,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                 <MetadataBadge
                     variant="project"
                     label={label}
+                    title={label}
                     dotColor={themeAccentDisplayColor(projectColor || DEFAULT_AREA_COLOR, resolvedThemePreset)}
                 />
             );
@@ -392,6 +375,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                 <MetadataBadge
                     variant="project"
                     label={label}
+                    title={label}
                     dotColor={themeAccentDisplayColor(projectColor || DEFAULT_AREA_COLOR, resolvedThemePreset)}
                 />
             </span>
@@ -463,13 +447,15 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
         : t('waiting.moveToNext');
     const renderCompletionMetadataBadge = () => {
         if (!completionLabel) return null;
+        const label = `${taskIsCancelled
+            ? tFallback(t, 'task.cancelled', 'Cancelled')
+            : tFallback(t, 'list.done', 'Completed')}: ${completionLabel}`;
         const badge = (
             <MetadataBadge
                 variant="info"
                 icon={taskIsCancelled ? XCircle : Check}
-                label={`${taskIsCancelled
-                    ? tFallback(t, 'task.cancelled', 'Cancelled')
-                    : tFallback(t, 'list.done', 'Completed')}: ${completionLabel}`}
+                label={label}
+                title={label}
             />
         );
 
@@ -498,6 +484,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                 variant="info"
                 icon={CalendarIcon}
                 label={appearsAtLabel}
+                title={appearsAtLabel}
                 ariaLabel={`${tFallback(t, 'agenda.upcoming', 'Upcoming')}: ${appearsAtLabel}`}
             />
         );
@@ -509,6 +496,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                 variant="info"
                 icon={CalendarIcon}
                 label={projectDeadlineLabel}
+                title={projectDeadlineLabel}
                 className="text-warning"
             />
         );
@@ -534,46 +522,58 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
             ariaLabel={`${t('checklist.progress')}: ${checklistProgress.completed}/${checklistProgress.total}`}
         />
     );
-    const renderMetadataRow = (className?: string, expanded = false) => (
-        <div className={cn("flex flex-wrap items-center text-xs", className)}>
-            {showProjectBadgeInMetadata && renderProjectBadge()}
-            {!isReference && !appearsAtDuplicatesStart && renderAppearsAtMetadataBadge()}
-            {!isReference && renderProjectDeadlineMetadataBadge()}
-            {(isReference || !project) && area && (
-                <MetadataBadge
-                    variant="project"
-                    label={area.name}
-                    dotColor={themeAccentDisplayColor(area.color || DEFAULT_AREA_COLOR, resolvedThemePreset)}
-                />
-            )}
-            {!isReference && renderCompletionMetadataBadge()}
-            {!isReference && task.startTime && (!relativeScheduleDates || startDisplay) && (
+    const renderAreaBadge = () => area && (
+        <MetadataBadge
+            variant="project"
+            label={area.name}
+            title={area.name}
+            dotColor={themeAccentDisplayColor(area.color || DEFAULT_AREA_COLOR, resolvedThemePreset)}
+        />
+    );
+    const showUpcomingDateAsStart = isSummaryRow && hasTimedStart && appearsAtDuplicatesStart;
+    const scheduleLabel = (value: string) => {
+        const label = safeFormatDate(value, hasTimeComponent(value) ? 'Pp' : 'P');
+        if (!isSummaryRow || !language.startsWith('zh')) return label;
+        const year = new Date().getFullYear();
+        return label.startsWith(year + '/') || label.startsWith(year + '-') ? label.slice(5) : label;
+    };
+    const renderDateBadges = () => !isReference && (
+        <>
+            {renderCompletionMetadataBadge()}
+            {task.startTime && !showUpcomingDateAsStart && (!relativeScheduleDates || startDisplay) && (
                 <MetadataBadge
                     variant="info"
                     icon={ArrowRight}
-                    label={startDisplay?.label ?? safeFormatDate(task.startTime, hasTimeComponent(task.startTime) ? 'Pp' : 'P')}
+                    label={startDisplay?.label ?? scheduleLabel(task.startTime)}
                     ariaLabel={exactStart}
-                    title={exactStart}
+                    title={exactStart ?? safeFormatDate(task.startTime, 'Pp')}
                 />
             )}
-            {!isReference && task.dueDate && (!relativeScheduleDates || dueDisplay) && (
-                <div className="flex items-center gap-2">
-                    <MetadataBadge
-                        variant="info"
-                        icon={CalendarIcon}
-                        label={dueDisplay?.label ?? safeFormatDate(task.dueDate, hasTimeComponent(task.dueDate) ? 'Pp' : 'P')}
-                        ariaLabel={exactDue}
-                        title={exactDue}
-                        className={cn(getUrgencyColor(task), isStagnant && "text-muted-foreground/70")}
-                    />
-                    {isStagnant && (
-                        <MetadataBadge
-                            variant="age"
-                            icon={Hourglass}
-                            label={`${task.pushCount ?? 0}`}
-                        />
-                    )}
-                </div>
+            {task.dueDate && (!relativeScheduleDates || dueDisplay) && (
+                <MetadataBadge
+                    variant="info"
+                    icon={CalendarIcon}
+                    label={dueDisplay?.label ?? scheduleLabel(task.dueDate)}
+                    ariaLabel={exactDue}
+                    title={exactDue ?? safeFormatDate(task.dueDate, 'Pp')}
+                    className={cn("task-item-display__due-date", getUrgencyColor(task), isStagnant && "text-muted-foreground/70")}
+                />
+            )}
+            {(showUpcomingDateAsStart || !appearsAtDuplicatesStart) && renderAppearsAtMetadataBadge()}
+            {renderProjectDeadlineMetadataBadge()}
+        </>
+    );
+    const renderMetadataRow = (className?: string, expanded = false) => (
+        <div className={cn("flex flex-wrap items-center text-xs", className)}>
+            {!(isSummaryRow && !expanded) && (
+                <>
+                    {showProjectBadgeInMetadata && renderProjectBadge()}
+                    {(isReference || !project) && renderAreaBadge()}
+                    {renderDateBadges()}
+                </>
+            )}
+            {!isReference && task.dueDate && isStagnant && (
+                <MetadataBadge variant="age" icon={Hourglass} label={`${task.pushCount ?? 0}`} />
             )}
             {!isReference && dateIssueLabel && (
                 <MetadataBadge
@@ -594,7 +594,8 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                 <MetadataBadge
                     variant="info"
                     icon={Repeat}
-                    label={recurrencePreviewLabel}
+                    label={isSummaryRow ? recurrenceLabel : recurrencePreviewLabel}
+                    title={recurrencePreviewLabel}
                 />
             )}
             {!isReference && prioritiesEnabled && task.priority && (
@@ -724,7 +725,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
     return (
 
 
-        <div className={cn("task-item-display isolate relative flex-1 min-w-0 flex items-start gap-3")}>
+        <div className={cn("task-item-display isolate relative flex-1 min-w-0 flex items-start gap-3", isSummaryRow && "task-item-display--z-row")}>
             {
 
 
@@ -757,7 +758,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                 {inlineLeftControls && (
                     <div
                         className={cn(
-                            "flex items-center gap-1 mt-1 shrink-0",
+                            "task-item-display__leading flex items-center gap-1 mt-1 shrink-0",
                             actionsOverlay && dragHandle && "-ml-2"
                         )}
                     >
@@ -767,7 +768,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                 )}
                 <div
                     className={cn(
-                        "group/content relative rounded -ml-2 pl-2 pr-1 py-1 transition-colors flex-1 min-w-0",
+                        "task-item-display__content group/content relative rounded -ml-2 pl-2 pr-1 py-1 transition-colors flex-1 min-w-0",
                         selectionMode ? "cursor-pointer hover:bg-muted/40" : "cursor-default",
                     )}
                 >
@@ -824,7 +825,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                         onClick={handleTitleClick}
                         onDoubleClick={handleTitleDoubleClick}
                         className={cn(
-                            "block w-full text-left rounded px-0.5 py-0.5 transition-colors focus:outline-none",
+                            "task-item-display__toggle block w-full text-left rounded px-0.5 py-0.5 transition-colors focus:outline-none",
                             selectionMode ? "cursor-pointer" : "cursor-default",
                             isRtl && "text-right"
                         )}
@@ -874,54 +875,84 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                         </div>
                     </button>
                     )}
-                    {(showCompactMeta || isReference) && !isViewOpen && descriptionPreview && (
-                        <div
-                            className={cn(
-                                "task-item-display__description-preview mt-0.5 truncate text-xs font-normal text-muted-foreground",
-                                (overlayDragHandle || overlayQuickDone) && "pl-12",
-                                isRtl && "text-right"
+                    {!isViewOpen && (
+                        <div className={isSummaryRow ? "task-item-display__summary" : "contents"}>
+                            {isSummaryRow && (
+                                <>
+                                    {renderDateBadges()}
+                                    {(showProjectBadgeInMetadata || showProjectBadgeInActions) && renderProjectBadge()}
+                                    {renderAreaBadge()}
+                                </>
                             )}
-                            dir={resolvedDirection}
-                        >
-                            {
-
-                                                                                           }
-                            <InlineMarkdown markdown={descriptionPreview} />
-                        </div>
-                    )}
-                    {(showCompactMeta || isReference) && !isViewOpen && hasCollapsedMetadata && renderMetadataRow(cn(
-                        "gap-2 text-muted-foreground",
-                        dense ? "mt-0.5" : "mt-1",
-                        (overlayDragHandle || overlayQuickDone) && "pl-12"
-                    ))}
-                    {!isReference && !showCompactMeta && !isViewOpen && (completionLabel || projectDeadlineLabel || appearsAtLabel || hasTimedStart || waitingAssignee || checklistProgress) && (
-                        <div className={cn(
-                            "flex flex-wrap items-center gap-2 text-xs text-muted-foreground",
-                            dense ? "mt-0.5" : "mt-1",
-                            (overlayDragHandle || overlayQuickDone) && "pl-12"
-                        )}>
-                            {renderCompletionMetadataBadge()}
-                            {
-                                                                                               }
-                            {renderAppearsAtMetadataBadge()}
-                            {renderProjectDeadlineMetadataBadge()}
-                            {waitingAssignee && renderAssignedToBadge()}
-                            {hasTimedStart && (
-                                <MetadataBadge
-                                    variant="info"
-                                    icon={ArrowRight}
-                                    label={startDisplay?.label ?? safeFormatDate(task.startTime, 'Pp')}
-                                    ariaLabel={exactStart}
-                                    title={exactStart}
-                                />
+                            {(showCompactMeta || isReference) && descriptionPreview && (
+                                <div
+                                    className={cn(
+                                        "task-item-display__description-preview mt-0.5 truncate text-xs font-normal text-muted-foreground",
+                                        (overlayDragHandle || overlayQuickDone) && "pl-12",
+                                        isRtl && "text-right"
+                                    )}
+                                    dir={resolvedDirection}
+                                >
+                                    <InlineMarkdown markdown={descriptionPreview} />
+                                </div>
                             )}
-                            {renderChecklistMetadataBadge()}
+                            {(showCompactMeta || isReference) && hasCollapsedMetadata && renderMetadataRow(cn(
+                                "task-item-display__secondary gap-2 text-muted-foreground",
+                                dense ? "mt-0.5" : "mt-1",
+                                (overlayDragHandle || overlayQuickDone) && "pl-12"
+                            ))}
+                            {!isReference && !showCompactMeta && ((!isSummaryRow && (completionLabel || projectDeadlineLabel || appearsAtLabel || hasTimedStart)) || waitingAssignee || checklistProgress) && (
+                                <div className={cn(
+                                    "task-item-display__secondary flex flex-wrap items-center gap-2 text-xs text-muted-foreground",
+                                    dense ? "mt-0.5" : "mt-1",
+                                    (overlayDragHandle || overlayQuickDone) && "pl-12"
+                                )}>
+                                    {!isSummaryRow && (
+                                        <>
+                                            {renderCompletionMetadataBadge()}
+                                            {renderAppearsAtMetadataBadge()}
+                                            {renderProjectDeadlineMetadataBadge()}
+                                            {hasTimedStart && (
+                                                <MetadataBadge
+                                                    variant="info"
+                                                    icon={ArrowRight}
+                                                    label={startDisplay?.label ?? safeFormatDate(task.startTime, 'Pp')}
+                                                    ariaLabel={exactStart}
+                                                    title={exactStart}
+                                                />
+                                            )}
+                                        </>
+                                    )}
+                                    {waitingAssignee && renderAssignedToBadge()}
+                                    {renderChecklistMetadataBadge()}
+                                </div>
+                            )}
                         </div>
                     )}
 
                     {isViewOpen && (
-                        <div data-task-row-ignore-double-click onClick={(e) => e.stopPropagation()}>
-                            {task.description && (
+                        <div className="task-item-display__details" data-task-row-ignore-double-click onClick={(e) => e.stopPropagation()}>
+                            {hasMetadata && renderMetadataRow("task-item-display__metadata gap-3 mt-2", true)}
+                            {!hasMetadata && canAddDetails && (
+                                <button
+                                    type="button"
+                                    className="task-item-display__metadata text-xs text-muted-foreground hover:text-primary"
+                                    onClick={onEdit}
+                                >
+                                    <Tag aria-hidden="true" className="size-3" />
+                                    {t('task.aria.tags')}
+                                </button>
+                            )}
+                            {!task.description?.trim() && canAddDetails && (
+                                <button
+                                    type="button"
+                                    className="task-item-display__add-note block text-muted-foreground hover:text-primary"
+                                    onClick={onEdit}
+                                >
+                                    {t('taskEdit.descriptionPlaceholder')}
+                                </button>
+                            )}
+                            {task.description?.trim() && (
                                 <div
                                     className={cn(
                                         "font-normal text-muted-foreground mt-1 w-full break-words select-text cursor-text",
@@ -1011,7 +1042,6 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                                     })}
                                 </div>
                             )}
-                            {hasMetadata && renderMetadataRow("gap-3 mt-2", true)}
 
                             {(task.checklist || []).length > 0 && (
                                 <div
@@ -1078,7 +1108,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                     onClick={(e) => e.stopPropagation()}
                 >
                     {showActionTags && (
-                        <div className="flex items-center gap-1 max-w-[240px] overflow-hidden">
+                        <div className="task-item-display__tags flex items-center gap-1 max-w-[240px] overflow-hidden">
                             {task.tags.slice(0, 2).map((tag) => (
                                 <MetadataBadge
                                     key={tag}
@@ -1094,7 +1124,7 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                             )}
                         </div>
                     )}
-                    {!isReference && showProjectBadgeInActions && project && (
+                    {!isSummaryRow && !isReference && showProjectBadgeInActions && project && (
                         <div className="hidden md:flex items-center max-w-[180px]">
                             {renderProjectBadge()}
                         </div>
@@ -1116,29 +1146,6 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                                     {pomodoroQuickStart.sessionCount}
                                 </span>
                             )}
-                        </button>
-                    )}
-                    {!isReference && focusToggle && (
-                        <button
-                            type="button"
-                            onClick={(event) => {
-                                event.stopPropagation();
-                                focusToggle.onToggle();
-                            }}
-                            disabled={!focusToggle.canToggle && !focusToggle.isFocused}
-                            title={focusToggle.title}
-                            aria-label={focusToggle.ariaLabel}
-                            className={cn(
-                                "p-1.5 rounded-full transition-colors",
-                                !focusToggle.alwaysVisible && "opacity-0 group-hover:opacity-100 focus:opacity-100",
-                                focusToggle.isFocused
-                                    ? "text-warning hover:bg-warning/10"
-                                    : focusToggle.canToggle
-                                        ? "text-muted-foreground hover:text-warning hover:bg-muted"
-                                        : "text-muted-foreground/30 cursor-not-allowed"
-                            )}
-                        >
-                            <FocusStarIcon className="w-4 h-4" filled={focusToggle.isFocused} />
                         </button>
                     )}
                     <button
@@ -1210,18 +1217,50 @@ export const TaskItemDisplay = memo(function TaskItemDisplay({
                                     pill
                                     value={task.status}
                                     label={t('task.aria.status')}
+                                    pillIcon={isSummaryRow && task.status === 'next'
+                                        ? <ChevronDown aria-hidden="true" className="h-3.5 w-3.5" />
+                                        : undefined}
                                     onChange={(status) => {
                                         if (status === 'waiting' && task.status !== 'waiting') {
                                             (document.activeElement as HTMLElement | null)?.blur();
                                         }
                                         onStatusChange(status as TaskStatus);
                                     }}
-                                    triggerClassName={cn('status-pill', STATUS_PILL_CLASSES[task.status])}
+                                    triggerClassName={cn(
+                                        'status-pill',
+                                        isSummaryRow && task.status === 'next'
+                                            ? 'task-item-display__status-trigger'
+                                            : STATUS_PILL_CLASSES[task.status],
+                                    )}
                                     options={(['inbox', 'next', 'waiting', 'someday', 'reference', 'done', 'archived'] as TaskStatus[])
                                         .map((status) => ({ value: status, label: t(`status.${status}`) }))}
                                 />
                             )}
                         </>
+                    )}
+                    {!isReference && focusToggle && (
+                        <button
+                            type="button"
+                            data-task-focus-toggle
+                            onClick={(event) => {
+                                event.stopPropagation();
+                                focusToggle.onToggle();
+                            }}
+                            disabled={!focusToggle.canToggle && !focusToggle.isFocused}
+                            title={focusToggle.title}
+                            aria-label={focusToggle.ariaLabel}
+                            className={cn(
+                                "p-1.5 rounded-full transition-colors",
+                                !focusToggle.alwaysVisible && "opacity-0 group-hover:opacity-100 focus:opacity-100",
+                                focusToggle.isFocused
+                                    ? "text-warning hover:bg-warning/10"
+                                    : focusToggle.canToggle
+                                        ? "text-muted-foreground hover:text-warning hover:bg-muted"
+                                        : "text-muted-foreground/30 cursor-not-allowed"
+                            )}
+                        >
+                            <FocusStarIcon className="w-4 h-4" filled={focusToggle.isFocused} />
+                        </button>
                     )}
                 </div>
             )}

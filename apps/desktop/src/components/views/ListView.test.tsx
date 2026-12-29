@@ -1090,7 +1090,7 @@ describe('ListView', () => {
       expect(view.queryByText('Other reference')).not.toBeInTheDocument();
     });
     expect(view.getByText('@missing')).toBeInTheDocument();
-    expect(view.getByText('@blocked')).toBeInTheDocument();
+    expect(view.getByRole('button', { name: /remove.*@blocked/i })).toBeInTheDocument();
     fireEvent.click(view.getByRole('button', { name: 'Contexts & tags' }));
     await waitFor(() => {
       expect(view.getByRole('button', { name: '#reading' })).toHaveAttribute('aria-pressed', 'true');
@@ -1212,8 +1212,8 @@ describe('ListView', () => {
     const { getByRole, queryByText } = renderListView('reference', 'Reference');
 
     expect(getByRole('combobox', { name: 'Group' })).toHaveTextContent('Context');
-    expect(queryByText('@home')).toBeInTheDocument();
-    expect(queryByText('@work')).toBeInTheDocument();
+    expect(getByRole('button', { name: /@home\s*1/i })).toBeInTheDocument();
+    expect(getByRole('button', { name: /@work\s*1/i })).toBeInTheDocument();
     expect(queryByText('No context')).toBeInTheDocument();
   });
 

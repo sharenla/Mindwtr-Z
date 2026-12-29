@@ -87,6 +87,35 @@ describe('TaskItem', () => {
         expect(view.getByRole('combobox', { name: 'Title' })).toHaveValue(second.title);
     });
 
+    it('keeps one preview open across title and row clicks and ignores stale closes', async () => {
+        const second = { ...mockTask, id: '2', title: 'Second task' };
+        const view = render(<LanguageProvider>
+            <TaskItem task={mockTask} />
+            <TaskItem task={second} />
+        </LanguageProvider>);
+        const firstTitle = view.getByText(mockTask.title).closest('button')!;
+        const secondTitle = view.getByText(second.title).closest('button')!;
+        fireEvent.click(firstTitle);
+        expect(firstTitle).toHaveAttribute('aria-expanded', 'true');
+        fireEvent.click(secondTitle.closest('[data-task-id]')!, { detail: 1 });
+        await waitFor(() => expect(secondTitle).toHaveAttribute('aria-expanded', 'true'));
+        expect(firstTitle).toHaveAttribute('aria-expanded', 'false');
+        act(() => useUiStore.getState().setTaskExpanded(mockTask.id, false));
+        expect(useUiStore.getState().expandedTaskIds).toEqual({ '2': true });
+        fireEvent.click(secondTitle);
+        expect(secondTitle).toHaveAttribute('aria-expanded', 'false');
+    });
+
+    it('offers an editor entry when expanding a task without a note', () => {
+        const view = render(<LanguageProvider><TaskItem task={mockTask} /></LanguageProvider>);
+        const note = () => view.container.querySelector('.task-item-display__add-note');
+        expect(note()).toBeNull();
+        fireEvent.click(view.getByText(mockTask.title));
+        expect(note()).toBeVisible();
+        fireEvent.click(note()!);
+        expect(view.getByRole('combobox', { name: 'Title' })).toHaveValue(mockTask.title);
+    });
+
     it('renders task title', () => {
         const { getByText } = render(
             <LanguageProvider>
@@ -219,8 +248,8 @@ describe('TaskItem', () => {
             </LanguageProvider>
         );
 
-        expect(getAllByText('Launch plan · Regular Backups implemented')).toHaveLength(2);
-        expect(getAllByRole('button', { name: /Launch plan · Regular Backups implemented/ })).toHaveLength(2);
+        expect(getAllByText('Launch plan · Regular Backups implemented')).toHaveLength(1);
+        expect(getAllByRole('button', { name: /Launch plan · Regular Backups implemented/ })).toHaveLength(1);
     });
 
     it('opens the quick action menu after the task details are expanded', async () => {

@@ -1,6 +1,7 @@
 import { isSidebarRowHidden } from '../lib/sidebar-views';
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import {
+    Sun, Users, Layers, ChevronRight,
     Calendar,
     GanttChartSquare,
     Kanban,
@@ -805,6 +806,8 @@ export function Layout({
         };
     }, [applyCleartextWarningFromConfiguration, refreshCleartextSyncWarning, sandboxMode]);
 
+    const [closedAreas, setClosedAreas] = useState<string[]>([]);
+    const zViews = [['z-today', '今日工作台', Sun], ['z-team','团队跟进',Users], ['z-first','项目首行动',Layers]] as const;
     const handleAreaFilterChange = (selection: AreaFilterSelection) => {
         updateSettings({ filters: { ...(settings?.filters ?? {}), ...areaFilterSelectionToFilters(selection) } })
             .catch((error) => reportError('Failed to update area filter', error));
@@ -825,7 +828,7 @@ export function Layout({
             </a>
             {             }
             {!isFocusMode && (
-                <aside className={cn(
+                <aside data-z-sidebar className={cn(
                     "border-r border-border bg-card flex flex-col",
                     isCollapsed ? "w-16 shrink-0 p-2" : "w-64 shrink-0 px-3 pt-5 pb-3"
                 )}>
@@ -840,7 +843,7 @@ export function Layout({
                             className="w-7 h-7 rounded-md"
                         />
                     )}
-                    {!isCollapsed && <h1 className="text-base font-semibold tracking-tight">{t('app.name')}</h1>}
+                    {!isCollapsed && <h1 className="text-base font-semibold tracking-tight">{t('app.name')} Z</h1>}
                     <div className={cn("ml-auto flex items-center gap-1", isCollapsed && "ml-0 flex-col")}>
                         <button
                             onClick={toggleSidebar}
@@ -894,6 +897,30 @@ export function Layout({
                 </button>
 
                 <div className="flex-1 min-h-0 overflow-y-auto pr-1">
+                    <div data-z-shortcuts className="mb-3 space-y-0.5 border-b border-border pb-3">
+                        {!isCollapsed && <div className="px-2 pb-2 text-xs text-muted-foreground">独立测试库 · 同步已关闭</div>}
+                        {zViews.map(([id,label,Icon]) => <button key={id} title={label} onClick={()=>onViewChange(id)} className={cn("flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted",currentView===id && "bg-primary/10 text-primary font-semibold")}>
+                            <Icon size={16}/>{!isCollapsed && label}
+                        </button>)}
+                        {!isCollapsed && <div data-z-projects className="pt-3">
+                            <div className="mb-1 px-2 text-xs text-muted-foreground">领域与项目</div>
+                            {[...areas.filter(a=>!a.deletedAt).sort((a,b)=>a.order-b.order),{id:'',name:'未归类',color:'#8492a6'}].map(a=>{
+                                const items=projects.filter(p=>!p.deletedAt && p.status==='active' && (p.areaId||'')===a.id).sort((p,q)=>p.order-q.order);
+                                if (!items.length && !a.id) return null;
+                                const closed=closedAreas.includes(a.id);
+                                return <div key={a.id}>
+                                    <button onClick={()=>setClosedAreas(prev=>closed?prev.filter(id=>id!==a.id):[...prev,a.id])} className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-sm font-medium hover:bg-muted">
+                                        {closed?<ChevronRight size={13}/>:<ChevronDown size={13}/>}<span className="h-2 w-2 rounded-full" style={{background:a.color||'#8492a6'}}/>{a.name}
+                                    </button>
+                                    {!closed && items.map(p=><button key={p.id} className="flex w-full items-center gap-2 rounded-md py-1 pl-8 pr-2 text-xs text-muted-foreground hover:bg-muted hover:text-foreground" onClick={async()=>{
+                                        if(resolvedAreaFilter.included.length || resolvedAreaFilter.excluded.length) await updateSettings({filters:{...settings?.filters,...areaFilterSelectionToFilters({included:[],excluded:[]})}});
+                                        useUiStore.getState().setProjectView({selectedProjectId:p.id});
+                                        onViewChange('projects');
+                                    }}><Folder size={13} className="shrink-0"/><span className="truncate">{p.title}</span></button>)}
+                                </div>
+                            })}
+                        </div>}
+                    </div>
                     {savedSearches.length > 0 && (
                         <div className={cn("mb-2 space-y-1", isCollapsed && "mb-2")}>
                             {!isCollapsed && (

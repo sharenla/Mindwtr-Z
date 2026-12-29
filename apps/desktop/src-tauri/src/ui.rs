@@ -965,6 +965,10 @@ pub(crate) fn create_quick_add_window(app: &tauri::AppHandle) -> Result<(), Stri
         tauri::WebviewUrl::App(QUICK_ADD_WINDOW_URL.into()),
     );
 
+    #[cfg(target_os = "macos")]
+    if crate::ISOLATED_MAC_PROFILE {
+        builder = builder.data_store_identifier(crate::ISOLATED_MAC_WEBVIEW_STORE);
+    }
     if let Some(webview_dir) = crate::storage::portable_webview_data_dir() {
         let _ = std::fs::create_dir_all(&webview_dir);
         builder = builder.data_directory(webview_dir);

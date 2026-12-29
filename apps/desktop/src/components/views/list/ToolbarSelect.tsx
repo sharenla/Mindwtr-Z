@@ -33,10 +33,11 @@ type ToolbarSelectProps = {
     className?: string;
     compact?: boolean;
     pill?: boolean;
+    pillIcon?: ReactNode;
     triggerClassName?: string;
 };
 
-export function ToolbarSelect({ active = false, label, icon, value, options, onChange, className, compact = false, pill = false, triggerClassName }: ToolbarSelectProps) {
+export function ToolbarSelect({ active = false, label, icon, value, options, onChange, className, compact = false, pill = false, pillIcon, triggerClassName }: ToolbarSelectProps) {
     const [open, setOpen] = useState(false);
     const containerRef = useRef<HTMLDivElement>(null);
     const dropdownRef = useRef<HTMLDivElement>(null);
@@ -142,7 +143,8 @@ export function ToolbarSelect({ active = false, label, icon, value, options, onC
                 aria-expanded={open}
                 aria-controls={open ? listboxId : undefined}
                 aria-label={label}
-                title={compact && !pill ? `${label}: ${selected?.label ?? ''}` : undefined}
+                aria-description={pillIcon ? selected?.label : undefined}
+                title={(compact && !pill) || pillIcon ? `${label}: ${selected?.label ?? ''}` : undefined}
                 onClick={() => setOpen((prev) => !prev)}
                 onKeyDown={(event) => {
                     if (event.key === 'Escape' && open) {
@@ -174,7 +176,9 @@ export function ToolbarSelect({ active = false, label, icon, value, options, onC
                     compact && !pill && 'w-full min-w-0 max-w-full',
                 )}
             >
-                {pill ? <span className="truncate">{selected?.label ?? ''}</span> : <>
+                {pill ? (
+                    pillIcon ?? <span className="truncate">{selected?.label ?? ''}</span>
+                ) : <>
                     {icon}
                     {compact ? (
                         <span className="min-w-0 flex-1 truncate pr-8 text-left">

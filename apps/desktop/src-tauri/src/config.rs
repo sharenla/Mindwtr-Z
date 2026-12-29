@@ -11,7 +11,7 @@ const CONFIG_CREDENTIAL_STATE_FILE_NAME: &str = "config-credential-state.json";
 const CONFIG_CREDENTIAL_STATE_VERSION: u8 = 1;
 
 fn keyring_enabled() -> bool {
-    !crate::storage::is_portable_mode()
+    !crate::ISOLATED_MAC_PROFILE && !crate::storage::is_portable_mode()
 }
 
 #[cfg(target_os = "linux")]
@@ -2155,7 +2155,7 @@ pub(crate) fn set_keyring_secret(
     value: Option<String>,
 ) -> Result<(), String> {
     if !keyring_enabled() {
-        return Err("Portable mode stores secrets in secrets.toml".to_string());
+        return Err("The system keyring is disabled for this profile".to_string());
     }
     #[cfg(target_os = "linux")]
     if uses_secret_portal() {
@@ -2479,6 +2479,16 @@ fn sync_configuration_snapshot_value(
             "rememberToken": false,
         },
     })
+}
+
+pub(crate) fn isolated_sync_configuration_snapshot() -> Value {
+    sync_configuration_snapshot_value(
+        &AppConfigToml::default(),
+        SyncSnapshotSecret::Known(String::new()),
+        SyncSnapshotSecret::Known(String::new()),
+        "selfhosted",
+        "native",
+    )
 }
 
 #[cfg(test)]
@@ -3349,6 +3359,7 @@ pub(crate) fn read_external_calendar_file(
     let config = read_config(&app);
     let path = configured_calendar_file_path(config.external_calendars.as_deref(), &url)
         .ok_or_else(|| format!("Not a subscribed calendar file: {}", url.trim()))?;
+    crate::storage::ensure_outside_legacy_profile(&path)?;
     fs::read_to_string(&path).map_err(|error| format!("Failed to read {}: {error}", path.display()))
 }
 

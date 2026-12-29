@@ -976,7 +976,7 @@ describe('TaskItemDisplay', () => {
         expect(getByText(`Completed: ${completionLabel}`)).toBeInTheDocument();
     });
 
-    it('shows the start chip in the compact-details-off fallback row for a timed start, not a date-only start', () => {
+    it('keeps timed and date-only starts visible when compact details are off', () => {
         const timedStartTask: Task = {
             ...baseTask,
             title: 'Timed start task',
@@ -1021,7 +1021,7 @@ describe('TaskItemDisplay', () => {
         const dateOnlyStartTask: Task = { ...timedStartTask, id: 'task-2', startTime: '2026-05-12' };
         expect(hasTimeComponent(dateOnlyStartTask.startTime)).toBe(false);
         const dateOnly = renderTask(dateOnlyStartTask);
-        expect(dateOnly.queryByText(safeFormatDate(dateOnlyStartTask.startTime, 'P'))).not.toBeInTheDocument();
+        expect(dateOnly.getByText(safeFormatDate(dateOnlyStartTask.startTime, 'P'))).toBeInTheDocument();
     });
 
     it('marks a task with a description when details are hidden (#1287)', () => {

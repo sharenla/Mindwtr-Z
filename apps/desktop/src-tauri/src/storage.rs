@@ -340,6 +340,9 @@ fn detect_storage_mode_from_exe_dir(exe_dir: Option<&Path>) -> StorageMode {
 }
 
 fn detect_storage_mode() -> StorageMode {
+    if crate::ISOLATED_MAC_PROFILE {
+        return StorageMode::Standard;
+    }
     let exe_dir = env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(Path::to_path_buf));
@@ -383,7 +386,70 @@ fn os_data_dir() -> PathBuf {
         .join(APP_NAME)
 }
 
+pub(crate) fn isolated_profile_root() -> PathBuf {
+    dirs::home_dir()
+        .expect("Mindwtr Z requires a macOS user home directory")
+        .join("Library/Application Support")
+        .join(crate::ISOLATED_MAC_IDENTIFIER)
+}
+
+pub(crate) fn ensure_outside_legacy_profile(path: &Path) -> Result<(), String> {
+    if !crate::ISOLATED_MAC_PROFILE {
+        return Ok(());
+    }
+    let home = dirs::home_dir().ok_or("Mindwtr Z requires a macOS user home directory")?;
+    let library = home.join("Library");
+    let legacy_roots = [
+        library.join("Application Support/mindwtr"),
+        library.join("Application Support/tech.dongdongbh.mindwtr"),
+        library.join("Containers/tech.dongdongbh.mindwtr"),
+        library.join("WebKit/tech.dongdongbh.mindwtr"),
+    ];
+    let is_legacy_path = |candidate: &Path| {
+        legacy_roots.iter().any(|legacy| {
+            Path::new(&candidate.to_string_lossy().to_lowercase())
+                .starts_with(legacy.to_string_lossy().to_lowercase())
+        })
+    };
+    if is_legacy_path(path)
+        || path.canonicalize().is_ok_and(|resolved| is_legacy_path(&resolved))
+    {
+        return Err("Mindwtr Z cannot access the original Mindwtr profile".to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_isolated_profile() -> io::Result<()> {
+    let mut pending = vec![isolated_profile_root()];
+    while let Some(path) = pending.pop() {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Mindwtr Z profile contains a symbolic link: {}", path.display()),
+                ));
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                for entry in fs::read_dir(&path)? {
+                    pending.push(entry?.path());
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn standard_dirs(app: Option<&tauri::AppHandle>) -> (PathBuf, PathBuf) {
+    if crate::ISOLATED_MAC_PROFILE {
+        let root = isolated_profile_root();
+        return (
+            root.join(crate::storage_layout::CONFIG_DIR_NAME),
+            root.join(crate::storage_layout::DATA_DIR_NAME),
+        );
+    }
     let (config_dir, data_dir) = match app {
         Some(app) => (
             app.path()
@@ -4310,7 +4376,8 @@ fn bootstrap_storage_layout(app: &tauri::AppHandle) -> Result<(), String> {
     fs::create_dir_all(&config_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
 
-    let import_legacy = crate::workspaces::active_workspace_id().is_none();
+    let import_legacy =
+        !crate::ISOLATED_MAC_PROFILE && crate::workspaces::active_workspace_id().is_none();
     let legacy_config: LegacyAppConfigJson = match import_legacy
         .then(|| fs::read_to_string(get_legacy_config_json_path(app)).ok())
         .flatten()

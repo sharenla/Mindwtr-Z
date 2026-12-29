@@ -894,6 +894,7 @@ pub(crate) fn import_attachment_file(
     max_bytes: Option<u64>,
 ) -> Result<ImportedAttachmentFile, String> {
     let source = PathBuf::from(strip_file_scheme(path.trim())?);
+    crate::storage::ensure_outside_legacy_profile(&source)?;
 
     let dest_dir = get_data_dir(&app).join("attachments");
     let (final_path, size) = import_attachment_into(&dest_dir, &source, &file_name, max_bytes)?;
@@ -1072,7 +1073,7 @@ pub(crate) fn remember_link_folder_access(
 ) -> Result<bool, String> {
     #[cfg(target_os = "macos")]
     {
-        if !crate::install::is_mac_app_store_build() {
+        if crate::ISOLATED_MAC_PROFILE || !crate::install::is_mac_app_store_build() {
             return Ok(false);
         }
         let c_path = CString::new(path).map_err(|e| e.to_string())?;
@@ -1148,12 +1149,15 @@ pub(crate) fn open_path(
     path: String,
     attachment_id: Option<String>,
 ) -> Result<bool, String> {
-    if let Err(error) = strip_file_scheme(path.trim()) {
+    let local_path = strip_file_scheme(path.trim()).map_err(|error| {
         log::warn!("Attachment path refused extra.releaseCheck=v1.3.9/attachment-open-policy outcome=refused-path");
-        return Err(error);
-    }
+        error
+    })?;
+    crate::storage::ensure_outside_legacy_profile(Path::new(&local_path))?;
     #[cfg(target_os = "macos")]
-    if open_through_link_folder_bookmark(&app, &path, attachment_id.as_deref())? {
+    if !crate::ISOLATED_MAC_PROFILE
+        && open_through_link_folder_bookmark(&app, &path, attachment_id.as_deref())?
+    {
         return Ok(true);
     }
     let managed_attachments_dir = get_data_dir(&app).join("attachments");

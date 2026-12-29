@@ -41,16 +41,16 @@
       "identifier": "fs:scope",
       "allow": [
         {
-          "path": "$DATA/mindwtr"
+          "path": "$DATA/local.zane.mindwtrz.full"
         },
         {
-          "path": "$DATA/mindwtr/**"
+          "path": "$DATA/local.zane.mindwtrz.full/**"
         },
         {
-          "path": "$DATA/attachments"
+          "path": "$DATA/local.zane.mindwtrz.full/data/attachments"
         },
         {
-          "path": "$DATA/attachments/**"
+          "path": "$DATA/local.zane.mindwtrz.full/data/attachments/**"
         },
         {
           "path": "$APPDATA"
@@ -59,10 +59,10 @@
           "path": "$APPDATA/**"
         },
         {
-          "path": "$DATA/mindwtr/audio-captures/**"
+          "path": "$DATA/local.zane.mindwtrz.full/audio-captures/**"
         },
         {
-          "path": "$DATA/mindwtr/whisper-models/**"
+          "path": "$DATA/local.zane.mindwtrz.full/whisper-models/**"
         },
         {
           "path": "$RUNTIME/doc"

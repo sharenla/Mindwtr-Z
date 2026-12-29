@@ -740,7 +740,8 @@
 @layer components {
 
   [data-focus-row] {
-    border: 1px solid hsl(var(--primary));
+    --focus-row-border: 1px;
+    border: var(--focus-row-border) solid hsl(var(--primary));
     background-color: hsl(var(--primary) / 0.1);
   }
 
@@ -757,13 +758,13 @@
   }
 
   .theme-eink [data-focus-row] {
-    border-width: 2px;
+    --focus-row-border: 2px;
     background-color: transparent;
   }
 
   @media (prefers-contrast: more) {
     :root [data-focus-row] {
-      border-width: 2px;
+      --focus-row-border: 2px;
       background-color: transparent;
     }
   }

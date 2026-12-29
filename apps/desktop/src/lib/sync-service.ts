@@ -3372,6 +3372,7 @@ export class SyncService {
     }
 
     static async performSync(options: SyncRunOptions = {}): Promise<SyncRunResult> {
+        if (import.meta.env.MODE !== 'test') return { success: true, skipped: 'disabled' };
         if (isWorkspaceTransitionActive()) {
             return { success: true, skipped: 'disabled' };
         }

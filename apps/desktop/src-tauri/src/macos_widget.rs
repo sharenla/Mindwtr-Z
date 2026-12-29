@@ -41,7 +41,7 @@ extern "C" fn handle_macos_widget_capture_request() {
 pub(crate) fn install_macos_widget_capture_listener(app: &tauri::AppHandle) {
     #[cfg(target_os = "macos")]
     {
-        if MACOS_WIDGET_CAPTURE_APP_HANDLE.get().is_some() {
+        if crate::ISOLATED_MAC_PROFILE || MACOS_WIDGET_CAPTURE_APP_HANDLE.get().is_some() {
             return;
         }
         if MACOS_WIDGET_CAPTURE_APP_HANDLE.set(app.clone()).is_err() {
@@ -85,6 +85,9 @@ fn macos_widget_container_dir() -> Option<PathBuf> {
 
 #[cfg(target_os = "macos")]
 fn publish_macos_widget_payload(payload_json: &str) {
+    if crate::ISOLATED_MAC_PROFILE {
+        return;
+    }
     let Some(dir) = macos_widget_container_dir() else {
         log::warn!("macOS widget: App Group container unavailable; skipping payload write");
         return;

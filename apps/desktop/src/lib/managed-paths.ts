@@ -18,7 +18,7 @@ export async function getManagedDataDir(): Promise<string> {
 
                 }
             }
-            return await join(await dataDir(), 'mindwtr');
+            return await join(await dataDir(), 'local.zane.mindwtrz.full', 'data');
         })()
             .then((dir) => {
                 cachedDir = dir;

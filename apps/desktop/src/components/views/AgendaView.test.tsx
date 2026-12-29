@@ -1215,13 +1215,13 @@ describe('AgendaView', () => {
 
     it('surfaces one next action from a project due today before unrelated undated tasks', () => {
         vi.useFakeTimers();
-        vi.setSystemTime(new Date('2026-02-28T12:00:00.000Z'));
+        vi.setSystemTime(new Date(2026, 1, 28, 12));
 
         const project: Project = {
             id: 'due-project',
             title: 'Due project',
             status: 'active',
-            dueDate: '2026-02-28T17:00:00.000Z',
+            dueDate: new Date(2026, 1, 28, 17).toISOString(),
             color: '#123456',
             order: 0,
             tagIds: [],
@@ -1591,7 +1591,7 @@ describe('AgendaView', () => {
         const { getByText } = renderAgenda();
         selectToolbarOption('Group', 'Project');
 
-        expect(getByText('Alpha project')).toBeInTheDocument();
+        expect(getByText('Alpha project', { selector: 'span.truncate' })).toBeInTheDocument();
         expect(getByText('No Project')).toBeInTheDocument();
         expect(getByText('Project task')).toBeInTheDocument();
         expect(getByText('Standalone task')).toBeInTheDocument();

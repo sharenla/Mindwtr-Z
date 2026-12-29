@@ -201,6 +201,12 @@ pub(crate) use sync::expand_tauri_fs_scope;
 use sync::resolve_sync_path_bookmark;
 
 const APP_NAME: &str = "mindwtr";
+const ISOLATED_MAC_PROFILE: bool = cfg!(target_os = "macos");
+const ISOLATED_MAC_IDENTIFIER: &str = "local.zane.mindwtrz.full";
+#[cfg(target_os = "macos")]
+const ISOLATED_MAC_WEBVIEW_STORE: [u8; 16] = [
+    0x5b, 0x35, 0x70, 0xa1, 0xc9, 0x87, 0x4b, 0xbd, 0x98, 0x8d, 0x98, 0x18, 0x84, 0x12, 0xa1, 0x69,
+];
 const CONFIG_FILE_NAME: &str = "config.toml";
 const SECRETS_FILE_NAME: &str = "secrets.toml";
 const SYNC_BACKEND_STATE_FILE_NAME: &str = "sync-backend-state.json";
@@ -229,7 +235,11 @@ const DROPBOX_TOKEN_REFRESH_SKEW_MS: i64 = 60_000;
 const DROPBOX_DEFAULT_TOKEN_LIFETIME_SECS: i64 = 4 * 60 * 60;
 const QUICK_ADD_CLI_FLAG: &str = "--quick-add";
 const WIDGET_QUICK_ADD_CLI_FLAG: &str = "--widget-quick-add";
-pub(crate) const QUICK_CAPTURE_URL: &str = "mindwtr://capture";
+pub(crate) const QUICK_CAPTURE_URL: &str = if ISOLATED_MAC_PROFILE {
+    "mindwtr-z-full://capture"
+} else {
+    "mindwtr://capture"
+};
 
 const STARTUP_LAUNCH_CLI_FLAG: &str = "--startup";
 #[cfg(target_os = "linux")]
@@ -1741,8 +1751,135 @@ pub(crate) fn install_renderer_recovery(window: &tauri::WebviewWindow) {
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn install_renderer_recovery(_window: &tauri::WebviewWindow) {}
 
+fn recover_dropbox_on_startup(app: &tauri::AppHandle) -> std::io::Result<()> {
+    match recover_dropbox_credentials_on_startup(app) {
+        Ok(DropboxStartupRecoveryOutcome::Ready) => {}
+        Ok(DropboxStartupRecoveryOutcome::SyncDisabled { warning }) => {
+            log::error!(
+                "Dropbox credential recovery required fail-closed containment: {warning}"
+            );
+            append_native_log_line(
+                app,
+                &format!(
+                    "Dropbox credential recovery required fail-closed containment: {warning}"
+                ),
+            );
+        }
+        Err(error) => {
+            log::error!("Dropbox credential recovery could not be contained: {error}");
+            append_native_log_line(
+                app,
+                &format!(
+                    "Startup aborted: Dropbox credential recovery could not be contained: {error}"
+                ),
+            );
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, error));
+        }
+    }
+    Ok(())
+}
+
+fn isolated_profile_response(command: &str) -> Option<Result<Value, &'static str>> {
+    let response = match command {
+        "get_install_source" => serde_json::json!("direct"),
+        "get_sync_backend" => serde_json::json!("off"),
+        "get_sync_encryption_status" => serde_json::json!({"state": "off", "hasKey": false}),
+        "get_sync_path" | "get_webdav_password" => serde_json::json!(""),
+        "get_sync_cloud_provider" => serde_json::json!("selfhosted"),
+        "get_sync_cloud_provider_state" => serde_json::json!({
+            "provider": "selfhosted", "authority": "native"
+        }),
+        "get_sync_configuration_snapshot" => config::isolated_sync_configuration_snapshot(),
+        "get_webdav_config" => serde_json::json!({
+            "url": "", "username": "", "hasPassword": false,
+            "allowInsecureHttp": false, "allowWeakFingerprint": true
+        }),
+        "get_cloud_config" => serde_json::json!({"url": "", "token": "", "allowInsecureHttp": false}),
+        "recover_dropbox_credentials_before_sync_configuration" => serde_json::json!(true),
+        "is_dropbox_connected" | "cloudkit_consume_pending_remote_change" => serde_json::json!(false),
+        "cloudkit_account_status" | "get_macos_calendar_permission_status" => {
+            serde_json::json!("unsupported")
+        }
+        "get_mcp_server_status" => serde_json::json!({
+            "enabled": false, "running": false, "allowWrite": false,
+            "allowArchive": false, "allowDelete": false, "port": mcp_server::MCP_PORT,
+            "url": null, "token": null, "error": null
+        }),
+        "get_local_api_server_status" => serde_json::json!({
+            "enabled": false, "running": false, "port": local_api::DEFAULT_LOCAL_API_PORT,
+            "url": null, "token": null, "error": null
+        }),
+        "set_global_quick_add_shortcut" => serde_json::json!({
+            "shortcut": GLOBAL_QUICK_ADD_SHORTCUT_DISABLED, "warning": null
+        }),
+        "migrate_portable_attachments" => serde_json::json!({
+            "isPortable": false, "legacyAttachmentsDir": "",
+            "managedAttachmentsDir": "", "migratedFileNames": []
+        }),
+        "set_mcp_server_config"
+        | "set_local_api_server_config"
+        | "set_webdav_config"
+        | "set_cloud_config"
+        | "set_network_proxy"
+        | "get_dropbox_redirect_uri"
+        | "connect_dropbox"
+        | "disconnect_dropbox"
+        | "request_macos_calendar_permission"
+        | "get_macos_calendar_events"
+        | "get_macos_writable_calendars"
+        | "ensure_macos_mindwtr_calendar"
+        | "create_macos_calendar_event"
+        | "update_macos_calendar_event"
+        | "delete_macos_calendar_event" => {
+            return Some(Err("This integration is disabled in Mindwtr Z"));
+        }
+        command if [
+            "sync_", "clear_sync_", "set_sync_", "get_sync_", "mark_sync_", "restore_sync_",
+            "test_sync_", "read_sync_", "write_sync_", "acquire_file_sync_", "release_file_sync_",
+            "file_sync_", "enable_sync_", "disable_sync_", "change_sync_", "provide_sync_",
+            "derive_sync_", "cloudkit_", "webdav_", "cloud_", "local_webdav_", "get_dropbox_",
+            "promote_staged_dropbox_", "rollback_staged_dropbox_", "finalize_staged_dropbox_",
+            "discard_staged_dropbox_",
+        ].iter().any(|prefix| command.starts_with(*prefix)) => {
+            return Some(Err("Sync is disabled in Mindwtr Z"));
+        }
+        _ => return None,
+    };
+    Some(Ok(response))
+}
+
+fn isolated_invoke_handler<R: tauri::Runtime>(
+    handler: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        if ISOLATED_MAC_PROFILE {
+            match isolated_profile_response(invoke.message.command()) {
+                Some(Ok(value)) => {
+                    invoke.resolver.resolve(value);
+                    return true;
+                }
+                Some(Err(error)) => {
+                    invoke.resolver.reject(error);
+                    return true;
+                }
+                None => {}
+            }
+        }
+        handler(invoke)
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
+    if ISOLATED_MAC_PROFILE {
+        assert_eq!(
+            context.config().identifier,
+            ISOLATED_MAC_IDENTIFIER,
+            "Mindwtr Z requires its isolated bundle identifier",
+        );
+        storage::verify_isolated_profile().expect("could not verify the Mindwtr Z profile");
+    }
     if windows_widget::launch_requests_widgets_board_provider(env::args()) {
         #[cfg(target_os = "windows")]
         windows_widget::serve_widgets_board_provider();
@@ -1794,7 +1931,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_autostart::Builder::new()
-                .app_name("Mindwtr")
+                .app_name(if ISOLATED_MAC_PROFILE { "Mindwtr Z" } else { "Mindwtr" })
                 .args([STARTUP_LAUNCH_CLI_FLAG])
                 .build(),
         )
@@ -1939,9 +2076,17 @@ pub fn run() {
         .setup(move |app| {
             let diagnostics_enabled = diagnostics_enabled();
             let plugin_logger = if cfg!(debug_assertions) || diagnostics_enabled {
-                let (plugin, _, logger) = tauri_plugin_log::Builder::default()
-                    .level(log::LevelFilter::Info)
-                    .split(app.handle())?;
+                let mut logger_builder =
+                    tauri_plugin_log::Builder::default().level(log::LevelFilter::Info);
+                if ISOLATED_MAC_PROFILE {
+                    logger_builder = logger_builder.clear_targets().target(
+                        tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Folder {
+                            path: storage::get_device_data_dir(app.handle()).join("logs"),
+                            file_name: Some("mindwtr-native".to_string()),
+                        }),
+                    );
+                }
+                let (plugin, _, logger) = logger_builder.split(app.handle())?;
                 app.handle().plugin(plugin)?;
                 Some(logger)
             } else {
@@ -2011,7 +2156,11 @@ pub fn run() {
             });
             #[cfg(target_os = "macos")]
             let _ = RENDERER_RECOVERY_APP.set(app.handle().clone());
-            ensure_data_file(&app.handle()).ok();
+            if ISOLATED_MAC_PROFILE {
+                ensure_data_file(app.handle()).map_err(std::io::Error::other)?;
+            } else {
+                ensure_data_file(app.handle()).ok();
+            }
 
 
             #[cfg(target_os = "windows")]
@@ -2022,31 +2171,8 @@ pub fn run() {
                 );
             }
 
-            match recover_dropbox_credentials_on_startup(&app.handle()) {
-                Ok(DropboxStartupRecoveryOutcome::Ready) => {}
-                Ok(DropboxStartupRecoveryOutcome::SyncDisabled { warning }) => {
-                    log::error!(
-                        "Dropbox credential recovery required fail-closed containment: {warning}"
-                    );
-                    append_native_log_line(
-                        &app.handle(),
-                        &format!(
-                            "Dropbox credential recovery required fail-closed containment: {warning}"
-                        ),
-                    );
-                }
-                Err(error) => {
-
-
-                    log::error!("Dropbox credential recovery could not be contained: {error}");
-                    append_native_log_line(
-                        &app.handle(),
-                        &format!(
-                            "Startup aborted: Dropbox credential recovery could not be contained: {error}"
-                        ),
-                    );
-                    return Err(std::io::Error::new(std::io::ErrorKind::Other, error).into());
-                }
+            if !ISOLATED_MAC_PROFILE {
+                recover_dropbox_on_startup(app.handle())?;
             }
 
             #[cfg(target_os = "windows")]
@@ -2054,9 +2180,9 @@ pub fn run() {
 
             let config = read_config(&app.handle());
 
-
-            autostart::migrate_autostart_entry_if_pending(&app.handle());
-
+            if !ISOLATED_MAC_PROFILE {
+                autostart::migrate_autostart_entry_if_pending(&app.handle());
+            }
 
             let tray_icon_available = resolve_tray_icon(&app.handle()).is_some();
             let start_hidden =
@@ -2078,11 +2204,12 @@ pub fn run() {
 
             let handle = app.handle();
             let shortcut_state = app.state::<GlobalQuickAddShortcutState>();
-            let default_shortcut = if cfg!(target_os = "linux") && is_flatpak() {
-                GLOBAL_QUICK_ADD_SHORTCUT_DISABLED
-            } else {
-                default_global_quick_add_shortcut()
-            };
+            let default_shortcut =
+                if ISOLATED_MAC_PROFILE || (cfg!(target_os = "linux") && is_flatpak()) {
+                    GLOBAL_QUICK_ADD_SHORTCUT_DISABLED
+                } else {
+                    default_global_quick_add_shortcut()
+                };
             if let Err(error) =
                 apply_global_quick_add_shortcut(&handle, &shortcut_state, Some(default_shortcut))
             {
@@ -2104,6 +2231,11 @@ pub fn run() {
                 let mut main_window_builder =
                     tauri::WebviewWindowBuilder::from_config(app.handle(), &main_window_config)?
                         .enable_clipboard_access();
+                #[cfg(target_os = "macos")]
+                if ISOLATED_MAC_PROFILE {
+                    main_window_builder =
+                        main_window_builder.data_store_identifier(ISOLATED_MAC_WEBVIEW_STORE);
+                }
                 if let Some(webview_dir) = crate::storage::portable_webview_data_dir() {
                     let _ = std::fs::create_dir_all(&webview_dir);
                     main_window_builder = main_window_builder.data_directory(webview_dir);
@@ -2131,17 +2263,18 @@ pub fn run() {
             }
 
             {
-                #[cfg(target_os = "macos")]
-                if let Some(ref bookmark) = config.sync_path_bookmark {
-                    if let Some(resolved) = resolve_sync_path_bookmark(bookmark) {
-                        expand_tauri_fs_scope(&app.handle(), &resolved);
+                if !ISOLATED_MAC_PROFILE {
+                    #[cfg(target_os = "macos")]
+                    if let Some(ref bookmark) = config.sync_path_bookmark {
+                        if let Some(resolved) = resolve_sync_path_bookmark(bookmark) {
+                            expand_tauri_fs_scope(&app.handle(), &resolved);
+                        }
                     }
-                }
-
-                if let Some(ref sp) = config.sync_path {
-                    let p = PathBuf::from(sp);
-                    if p.exists() {
-                        expand_tauri_fs_scope(&app.handle(), &p);
+                    if let Some(ref sp) = config.sync_path {
+                        let p = PathBuf::from(sp);
+                        if p.exists() {
+                            expand_tauri_fs_scope(&app.handle(), &p);
+                        }
                     }
                 }
 
@@ -2299,7 +2432,7 @@ pub fn run() {
                 }
             }
 
-            {
+            if !ISOLATED_MAC_PROFILE {
                 let local_api_state = app.state::<LocalApiServerState>();
                 start_configured_local_api_server(&handle, &local_api_state);
             }
@@ -2316,18 +2449,20 @@ pub fn run() {
             crate::workspaces::log_workspace_opened(&handle);
 
 
-            let mcp_app = handle.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let state = mcp_app.state::<McpServerState>();
-                let local_api = mcp_app.state::<LocalApiServerState>();
-                start_configured_mcp_server(&mcp_app, &state, &local_api);
-            });
+            if !ISOLATED_MAC_PROFILE {
+                let mcp_app = handle.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let state = mcp_app.state::<McpServerState>();
+                    let local_api = mcp_app.state::<LocalApiServerState>();
+                    start_configured_mcp_server(&mcp_app, &state, &local_api);
+                });
+            }
             Ok(())
         })
         .manage(AudioRecorderState::default())
         .manage(LinuxNotificationState::default())
         .manage(ObsidianWatcherState::default())
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(isolated_invoke_handler(tauri::generate_handler![
             notify_ui_ready,
             set_window_decorations,
             list_system_fonts,
@@ -2527,8 +2662,8 @@ pub fn run() {
             workspaces::delete_workspace,
             workspaces::switch_workspace,
             quit_app
-        ])
-        .build(tauri::generate_context!())
+        ]))
+        .build(context)
         .expect("error while running tauri application")
         .run(|app, event| {
             #[cfg(target_os = "macos")]
@@ -2706,12 +2841,12 @@ arch=x86_64
 
     #[test]
     fn quick_capture_link_requests_quick_add() {
-        assert!(launch_requests_quick_add(["mindwtr", "mindwtr://capture"]));
-        assert!(launch_requests_quick_add(["mindwtr", "mindwtr://capture/"]));
-        assert!(launch_requests_quick_add(["mindwtr", "MINDWTR://Capture"]));
+        assert!(launch_requests_quick_add(["mindwtr", QUICK_CAPTURE_URL]));
+        assert!(launch_requests_quick_add(["mindwtr", &format!("{QUICK_CAPTURE_URL}/")]));
+        assert!(launch_requests_quick_add(["mindwtr", &QUICK_CAPTURE_URL.to_uppercase()]));
         assert!(!launch_requests_quick_add([
             "mindwtr",
-            "mindwtr://capture?title=Milk"
+            &format!("{QUICK_CAPTURE_URL}?title=Milk")
         ]));
         assert!(!launch_requests_quick_add([
             "mindwtr",
@@ -2725,7 +2860,7 @@ arch=x86_64
             second_instance_request(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
         };
         assert_eq!(
-            request(&["mindwtr", "mindwtr://capture"]),
+            request(&["mindwtr", QUICK_CAPTURE_URL]),
             SecondInstanceRequest::QuickCaptureLink
         );
         assert_eq!(
